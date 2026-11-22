@@ -86,8 +86,9 @@ It will never tell you a coin is "safe". The best it can say is that these check
 
 ### What it doesn't check (yet)
 
-- Contract traps the sell simulation can't reach: it needs a Uniswap v2-style pool against the wrapped native coin, and
-  owner functions are found by selector, so a renamed function is missed.
+- Contract traps the sell simulation can't reach: it runs on Uniswap v2 and PancakeSwap v2 pairs against the wrapped
+  native coin (Ethereum, Base, BNB Chain, Robinhood Chain), and owner functions are found by selector, so a renamed
+  function is missed.
 - Aerodrome and other non-Uniswap pool designs, and any pool DexScreener doesn't list.
 - **Who controls Solana pool liquidity.** Pulls from PumpSwap, Meteora and Raydium CPMM pools are checked; who could
   pull them isn't.

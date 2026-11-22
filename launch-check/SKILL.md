@@ -261,7 +261,10 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   over generic early-buyer membership so sold volume is counted once. Only listed pools, known routers and their swap
   logs are covered.
 - **Contract traps (EVM):** a simulated sell that reverts (honeypot) or loses a measured share (sell tax), and owner
-  functions that can mint, blacklist or pause. Lead with a failed sell. **Token traps (Solana):** mint or freeze
+  functions that can mint, blacklist or pause. Lead with a failed sell. The sell is simulated on Uniswap v2 and
+  PancakeSwap v2 pairs against the wrapped native coin (Ethereum, Base, BNB Chain, Robinhood Chain); on other pools,
+  or a pool holding under $100 of real money, the report lists the sell as not simulated. Never lead with "sells in
+  simulation": a passing sell is not safety. **Token traps (Solana):** mint or freeze
   authority still set, and Token-2022 extensions that can block transfers or take fees.
 - **FDV far above liquidity:** a market cap the pool can't support; selling even a small share moves the price a lot.
   It is measured against the real money in the pools (the listed liquidity minus the coin's own tokens) when

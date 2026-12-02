@@ -94,7 +94,7 @@ MONO = time.monotonic
 MAX_HUMAN_SPAN_S = 30 * 86400
 
 
-def http_json(url, body=None, tries=7, deadline=None):
+def http_json(url, body=None, tries=7, deadline=None, retry_hook=None):
     data = json.dumps(body).encode() if body is not None else None
     for i in range(tries):
         if deadline is None:
@@ -104,6 +104,8 @@ def http_json(url, body=None, tries=7, deadline=None):
             if left <= 0:
                 raise TimeoutError("RPC deadline reached")
             timeout = max(min(left, 60), 0.05)
+        if i and retry_hook is not None:
+            retry_hook(1)
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data, UA), timeout=timeout) as r:
                 return json.load(r)
@@ -151,13 +153,15 @@ class Rpc:
         self.url, self.chunk, self.workers, self.batch_size = url, chunk, workers, batch_size
         self.rps, self._next, self._lock = rps, 0.0, threading.Lock()
 
-    def _pace(self, n):
+    def _pace(self, n, deadline=None):
         """Hold requests to the RPC's published rate; a batch of n calls counts as n requests (Conduit, Helius)."""
         if not self.rps:
             return
         with self._lock:
-            now = time.monotonic()
+            now = MONO()
             start = max(now, self._next)
+            if deadline is not None and start >= deadline:
+                raise TimeoutError("RPC deadline reached")
             self._next = start + n / self.rps
         time.sleep(max(start - now, 0))
 
@@ -183,8 +187,10 @@ class Rpc:
         return any(k in msg for k in ("historical state", "missing trie node", "header not found", "state not available"))
 
     @staticmethod
-    def _request(url, body, deadline=None):
-        return http_json(url, body, deadline=deadline)
+    def _request(url, body, deadline=None, retry_hook=None):
+        if retry_hook is None:
+            return http_json(url, body, deadline=deadline)
+        return http_json(url, body, deadline=deadline, retry_hook=retry_hook)
 
     @staticmethod
     def _retry_sleep(i, deadline=None):
@@ -203,8 +209,14 @@ class Rpc:
                 raise TimeoutError("RPC deadline reached")
             if request_hook is not None:
                 request_hook(1)
-            self._pace(1)
-            d = self._request(self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, deadline=deadline)
+            self._pace(1, deadline=deadline)
+            request_kwargs = {"deadline": deadline}
+            if request_hook is not None:
+                request_kwargs["retry_hook"] = request_hook
+            d = self._request(
+                self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                **request_kwargs,
+            )
             if "error" not in d:
                 return d["result"]
             err = d["error"]
@@ -220,7 +232,7 @@ class Rpc:
             self._retry_sleep(i, deadline)
 
     def call_once(self, method, params, deadline=None):
-        self._pace(1)
+        self._pace(1, deadline=deadline)
         d = self._request(
             self.url,
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
@@ -245,7 +257,7 @@ class Rpc:
         body = [{"jsonrpc": "2.0", "id": j, "method": m, "params": p} for j, (m, p) in enumerate(part)]
         last = None
         for i in range(6):
-            self._pace(len(part))
+            self._pace(len(part), deadline=deadline)
             res = self._request(self.url, body, deadline=deadline)
             if not isinstance(res, list):  # some RPCs don't take batches
                 return [self._call_or_none(m, p, deadline=deadline) for m, p in part]

@@ -86,7 +86,6 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
         targets = list(range(first_nonce, nonce_count))
         pinned = {}
         archive_confirmed = False
-        first_round = True
 
         def bracket(nonce):
             lo = None
@@ -127,10 +126,8 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
                     for block in probe_blocks
                 ])
             except RuntimeError as error:
-                if first_round:
-                    nonce_failure(error)
-                    break
                 nonce_failure(error)
+                state["capped"] = state["capped"] or archive_confirmed
                 break
             except TimeoutError as error:
                 capped(error)
@@ -139,7 +136,6 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
                 counts[block] = _int(answer)
             known_blocks = sorted(counts)
             archive_confirmed = archive_confirmed or 0 in probe_blocks
-            first_round = False
 
         pinned_blocks = sorted(set(pinned.values()))
         block_rows = {}
@@ -167,7 +163,7 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
                     (tx.get("from") or "").lower() == wallet and _int(tx.get("type")) == 4
                     and any(authorization.get("nonce") is not None
                             and _int(authorization["nonce"]) == nonce
-                            for authorization in tx.get("authorizationList", []))
+                            for authorization in (tx.get("authorizationList") or []))
                     for tx in transactions
                 )
                 if authorized:

@@ -334,6 +334,27 @@ class HttpJson(unittest.TestCase):
         with self.assertRaises(cc.urllib.error.HTTPError):
             cc.http_json("https://rpc.example", {})
 
+    def test_rpc_charge_hook_counts_http_transport_retries(self):
+        import io
+
+        replies = [cc.urllib.error.URLError("reset"), io.BytesIO(b'{"result":"0x1"}')]
+
+        def open_reply(req, timeout=None):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        cc.urllib.request.urlopen = open_reply
+        charges = []
+        self.assertEqual(
+            cc.Rpc("https://rpc.example", 100, 1).call(
+                "eth_blockNumber", [], request_hook=charges.append,
+            ),
+            "0x1",
+        )
+        self.assertEqual(charges, [1, 1])
+
 
 class NoArchive(unittest.TestCase):
     """publicnode Base/BNB without a token (Nov 11): an old token's first pool is past the RPC's recent state."""
@@ -1078,7 +1099,7 @@ class LogRanges(unittest.TestCase):
         ticks = iter((0, 0, 2, 2, 2, 2, 2, 2))
         r = cc.Rpc("u", 100, 1)
 
-        def request(url, body, deadline=None):
+        def request(url, body, deadline=None, retry_hook=None):
             flt = body["params"][0]
             a, b = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
             return ({"error": {"code": -32000, "message": "block range too large"}}
@@ -1092,7 +1113,7 @@ class LogRanges(unittest.TestCase):
     def test_request_hook_stops_split_log_requests_at_call_cap(self):
         r = cc.Rpc("u", 100, 1)
 
-        def request(url, body, deadline=None):
+        def request(url, body, deadline=None, retry_hook=None):
             flt = body["params"][0]
             a, b = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
             return ({"error": {"code": -32000, "message": "block range too large"}}
@@ -1710,6 +1731,15 @@ class Pacing(unittest.TestCase):
         finally:
             cc.time.sleep = real
         self.assertGreaterEqual(slept[-1], 0.9)  # the second batch of 20 waits ~1s
+
+    def test_pacing_does_not_sleep_past_deadline(self):
+        r = cc.Rpc("u", 1000, 1, rps=1)
+        r._next = 10
+        with mock.patch.object(cc, "MONO", return_value=1), \
+                mock.patch.object(cc.time, "sleep") as sleep:
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                r._pace(1, deadline=5)
+        sleep.assert_not_called()
 
 
 class LiquidityPulls(unittest.TestCase):

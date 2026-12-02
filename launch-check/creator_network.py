@@ -260,9 +260,14 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
                 }])
                 callers = {(trace.get("action") or {}).get("from") for trace in traces or []}
                 caller_count = len(callers - {None})
-            except RuntimeError:
+            except RuntimeError as error:
                 if trace_unavailable is not None:
-                    trace_unavailable.add(destination)
+                    message = str(error).lower()
+                    trace_unavailable[destination] = (
+                        "-32601" in message or "method not found" in message
+                        or "trace_filter" in message
+                        and ("does not exist" in message or "not available" in message)
+                    )
         if destination in routers:
             label = "swap via router"
         elif destination == hop1:
@@ -309,9 +314,10 @@ def _claims(rpc, creator, transactions, unit, token=None, routers=None, failures
                 continue
             logs = receipt.get("logs") or []
             if any(
-                (log.get("topics") or [""])[0].lower() == WETH_WITHDRAWAL_TOPIC
+                len(log.get("topics") or []) >= 2
+                and (log["topics"][0] or "").lower() == WETH_WITHDRAWAL_TOPIC
+                and (log["topics"][1] or "").lower() == creator_topic
                 for log in logs
-                if log.get("topics")
             ):
                 continue
             if any(
@@ -483,22 +489,18 @@ def _read_contracts(rpc, candidates, network_labels, head):
                     role_hashes[(key[0], answer.lower())] = key[1]
 
             account_topics = ["0x" + "00" * 12 + wallet[2:] for wallet in network_labels]
-            starts = collections.defaultdict(list)
-            for contract in timelocks:
-                candidate = candidates[contract]
-                starts[candidate.get("deployment_block", candidate["block"])].append(contract)
             logs = []
             try:
-                for start in sorted(starts):
-                    contracts_at_start = starts[start]
-                    log_filter = {
-                        "address": (contracts_at_start[0] if len(contracts_at_start) == 1
-                                    else contracts_at_start),
-                        "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
-                    }
-                    part, _ = rpc.logs(log_filter, start, head)
-                    logs.extend(part)
-            except (RuntimeError, TimeoutError) as error:
+                start = min(
+                    candidates[contract].get("deployment_block", candidates[contract]["block"])
+                    for contract in timelocks
+                )
+                log_filter = {
+                    "address": timelocks[0] if len(timelocks) == 1 else timelocks,
+                    "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
+                }
+                logs, _ = rpc.logs(log_filter, start, head)
+            except (RuntimeError, TimeoutError, OSError) as error:
                 errors.append(error)
             else:
                 roles = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -560,11 +562,15 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
     budget = BudgetRpc(rpc, fee_deadline, early_call_cap, result, clock)
     history_state = {"calls": 0, "capped": False, "cant_check": []}
     contract_stage_reasons = []
-    trace_unavailable = set()
+    trace_unavailable = {}
 
     def stage_error(stage, error):
         if stage == "related/controlled contracts":
-            for reason in str(error).split(";"):
+            reasons = (
+                str(error).split(";") if isinstance(error, (RuntimeError, TimeoutError))
+                else [f"{type(error).__name__}: {str(error)[:160]}"]
+            )
+            for reason in reasons:
                 reason = reason.strip()
                 if "contract reads failed" in reason:
                     count = reason.split()[0]
@@ -830,10 +836,18 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
             stage_error("related/controlled contracts", error)
     finally:
         if trace_unavailable:
-            result["cant_check"].append(
-                f"couldn't check whether {len(trace_unavailable)} contract destinations are busy contracts "
-                "(no trace_filter)"
-            )
+            missing = sum(trace_unavailable.values())
+            failed = len(trace_unavailable) - missing
+            if missing:
+                result["cant_check"].append(
+                    f"couldn't check whether {missing} contract destinations are busy contracts "
+                    "(no trace_filter)"
+                )
+            if failed:
+                result["cant_check"].append(
+                    f"couldn't check whether {failed} contract destinations are busy contracts "
+                    "(trace reads failed)"
+                )
         result["capped"] = result["capped"] or bool(history_state["capped"])
         result["cant_check"] += [x for x in history_state["cant_check"] if x not in result["cant_check"]]
         result["cant_check"] = list(dict.fromkeys(result["cant_check"]))

@@ -253,6 +253,30 @@ class EvmWalletHistory(unittest.TestCase):
         self.assertEqual([row["nonce"] for row in got], [0])
         self.assertEqual(state["cant_check"], [])
 
+    def test_null_authorization_list_does_not_crash_resolution(self):
+        class NullAuthorizationRpc(self.Rpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getBlockByNumber":
+                    block = int(params[0], 16)
+                    return {"timestamp": hex(block), "transactions": [{
+                        "from": EvmWalletHistory.WALLET,
+                        "to": addr(9),
+                        "nonce": "0x0",
+                        "value": "0x1",
+                        "input": "0x",
+                        "hash": "0x" + "01" * 32,
+                        "type": "0x4",
+                        "authorizationList": None,
+                    }]}
+                return super().call(method, params, deadline=deadline)
+
+        state = {}
+        got = wallet_history.evm_sent_transactions(
+            NullAuthorizationRpc([10, 10]), self.WALLET, state=state,
+        )
+        self.assertEqual([row["nonce"] for row in got], [0])
+        self.assertTrue(any("pinned nonce" in note for note in state["cant_check"]))
+
     def test_later_pruned_round_returns_pinned_rows_with_note(self):
         import launch_check
 
@@ -292,6 +316,27 @@ class EvmWalletHistory(unittest.TestCase):
         got = wallet_history.evm_sent_transactions(FailedRpc(), self.WALLET, state=state)
         self.assertEqual([row["nonce"] for row in got], [0])
         self.assertEqual(state["cant_check"], ["couldn't check: nonce history read failed: nonce backend failed"])
+        self.assertTrue(state["capped"])
+
+    def test_later_nonce_failure_is_capped_even_before_any_nonce_is_pinned(self):
+        class FailedRpc(self.Rpc):
+            def __init__(self):
+                super().__init__([99], head=100)
+                self.historical_batches = 0
+
+            def batch(self, calls, deadline=None):
+                if any(method == "eth_getTransactionCount" and params[1] != "latest"
+                       for method, params in calls):
+                    self.historical_batches += 1
+                    if self.historical_batches == 2:
+                        raise RuntimeError("nonce backend failed")
+                return super().batch(calls, deadline=deadline)
+
+        state = {}
+        got = wallet_history.evm_sent_transactions(FailedRpc(), self.WALLET, state=state)
+        self.assertEqual(got, [])
+        self.assertEqual(state["cant_check"], ["couldn't check: nonce history read failed: nonce backend failed"])
+        self.assertTrue(state["capped"])
 
     def test_type_error_is_not_retried_without_deadline(self):
         class TypeErrorRpc(self.Rpc):

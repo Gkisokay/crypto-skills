@@ -11,20 +11,21 @@ class Rule:
 
 
 # Ordered rows: add one row for each new flag family.
-# Severity order (1 highest): liquidity pulled/can pull, honeypot/sell blocked, bundle/farm, taxes/mint/freeze, rest.
+# Severity order (1 highest): liquidity pulled/can pull; honeypot/sell blocked; snipers, BUNDLE,
+# SERIAL_NET, SELF_SEED, BUSY_CLUSTER and wallet farms; taxes/mint/freeze; rest.
 RULES = [
     Rule("LP_PULLED", r"^liquidity pulled\b", 1, "liquidity was pulled from a pool"),
     Rule("LP_CAN_PULL", r"^liquidity can be pulled\b", 1, "one wallet can remove most pool liquidity"),
     Rule("HONEYPOT_OR_SELL_BLOCKED", r"^selling reverts in simulation|^permanent delegate is set|^transfer hook is enabled"
          r"|^pausable extension is enabled|^default account state is frozen|^freeze authority is still set", 2,
          "selling can fail or be blocked"),
-    Rule("SERIAL_NET", r"^serial launcher:", 2.5, "the creator's funding source is linked to other token launches"),
+    Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),
+    Rule("BUNDLE", r"^likely bundle:|^early group:|of supply in the first .+ of trading", 3, "a group of wallets took a large share at launch"),
+    Rule("SERIAL_NET", r"^serial launcher:", 3, "a launch funding source is linked to other token launches"),
     Rule("SELF_SEED", r"^the creator's funder(?:'s funder| and its funder)? also funded", 3,
          "the creator's funding side also funded the launch crowd"),
     Rule("BUSY_CLUSTER", r"^one busy wallet .* funded \d+ of \d+ first-window buyers", 3,
          "one busy wallet funded many first-window buyers"),
-    Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),
-    Rule("BUNDLE", r"^likely bundle:|^early group:|of supply in the first .+ of trading", 3, "a group of wallets took a large share at launch"),
     Rule("WALLET_FARM", r"in near-equal slices", 3, "a wallet farm holds a large share in equal slices"),
     Rule("TOKEN_CONTROL_TRAP", r"^selling loses about|^tax getter|^transfers pay|^transfer fee authority|^transfers use a fixed fee"
          r"|^mint authority is still set|^owner 0x[0-9a-f]+ can call|getter .* reports .* of total supply|^has .* functions;", 4,
@@ -82,7 +83,11 @@ def primary_flag(flags):
             verdict_text += f" ({text})"
         row = {"code": rule.code, "severity": rule.severity, "text": text,
                "verdict": verdict_text}
-        if best is None or row["severity"] < best["severity"] or (row["severity"] == best["severity"] and i < best["index"]):
+        if best is None or row["severity"] < best["severity"] or (
+            row["severity"] == best["severity"]
+            and best["code"] == "SERIAL_NET"
+            and row["code"] == "BUNDLE"
+        ):
             row["index"] = i
             best = row
     if best:
@@ -114,8 +119,6 @@ def main_verdict(flags, launch_checks_ran=True, notes=(), unresolved_funder_shar
     if not flags:
         if not launch_checks_ran:
             return "No red flags found by these checks, but the launch checks didn't run; this says little."
-        if serial_complete is False:
-            return "Serial-launcher check incomplete; this result cannot rule out a serial-launcher network."
         if launch_checks_ran and unresolved_funder_share is None:
             return "The funder-cluster check couldn't run because no early buyers were found."
         if launch_checks_ran and unresolved_funder_share >= 0.5:

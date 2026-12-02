@@ -29,7 +29,7 @@ python3 -m unittest discover -s tests -q                            # from repo 
 ```
 
 It takes from a few seconds to about two minutes on Base and from one to several minutes on other chains or busy
-tokens. Tell the user it's
+tokens; Elysium's serial-launcher step can add up to ~2 minutes. Tell the user it's
 running. It sends the token address and the wallet addresses it looks up to DexScreener, GeckoTerminal and the
 chain's RPC endpoint; say so if the user asks what is shared.
 
@@ -82,8 +82,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
 - **Serial launcher:** on every EVM report, including old coins and runs where launch history is unavailable, checks
   when possible whether the creator's two-hop funding sources or the busiest
   early-buyer funder also funded creators of other tokens in the last 7 or 30 days. Elysium uses Agora's launch
-  index, sampling the top 400 coins by volume and trades plus actively traded coins from the newest 24 hours; this
-  is not every Elysium launch. Other chains need `trace_filter`. Without eligible sources it reports that it could
+  index, checking the 60 launches nearest this coin's launch time from a sample of the top 400 coins by volume and
+  trades plus actively traded coins from at most 30 newest pages; this is not every Elysium launch. Other chains
+  need `trace_filter`. Without eligible sources it reports that it could
   not check. Solana is unchanged and does not run this check.
 - **Liquidity can be pulled:** on Uniswap v2/v3/v4-style pools, if one plain wallet controls most removable
   liquidity, it can be withdrawn at any time. That is a risk, not something that has happened. If the liquidity sits
@@ -126,7 +127,7 @@ What works with no keys, what needs a free key, and what we've actually tested:
 | Base | ✅ new launches, tested Nov 11–12 2026 on coins minutes to hours old (publicnode), 3–10 s; 40–110 s on a busier one Nov 15. Older coins: the launch checks are skipped with a note (publicnode refuses old state without a token) | PublicNode token: older launches and more funders |
 | BNB Chain | ⚠️ launch, holder and liquidity checks work (publicnode, ~1 min); tracing who funded the first buyers often runs out of its 60 s budget, and the report says so | PublicNode token: older launches and more funders |
 | Robinhood Chain | ⚠️ same as BNB Chain (official RPC), 1–3 min on new launches | your own RPC is faster (not tested) |
-| Elysium | ⚠️ Kinetiq's official public RPC works but is slow (1–2 min) and funder tracing runs out of time | Conduit API key (free tier at app.conduit.xyz, not tested yet) |
+| Elysium | ⚠️ Kinetiq's official public RPC works but is slow (1–2 min), funder tracing runs out of time, and serial-launcher discovery can add up to ~2 min | Conduit API key (free tier at app.conduit.xyz, not tested yet) |
 | Ethereum | ❌ publicnode doesn't serve the history without a token; the report says the launch checks didn't run | ✅ PublicNode token, tested Nov 10 2026, ~15 s |
 | HyperEVM | not tested without a key (Hyperliquid's own RPC rate-limits too hard) | ✅ PublicNode token, tested Nov 10 2026, ~35 s |
 | Solana | ❌ public RPC rate-limits | ✅ Helius free key, tested Nov 10 2026, reaches launch on busy coins. Liquidity pulls checked; pool control isn't |

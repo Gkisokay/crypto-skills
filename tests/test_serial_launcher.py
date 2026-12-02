@@ -1,4 +1,5 @@
 import json
+import http.client
 import os
 import stat
 import sys
@@ -118,7 +119,7 @@ class SerialLauncherTests(unittest.TestCase):
             funders[mid] = {"funder": self.HOP2, "how": "direct native transfer", "block": 700}
         r, _, _, _, _ = self.run_agora(funders)
         self.assertEqual(r["serial"]["siblings_30d"], 3)
-        self.assertTrue(any("creator's funding source also funded" in flag for flag in r["extra_flags"]))
+        self.assertTrue(any("creator's funder's funder also funded" in flag for flag in r["extra_flags"]))
 
         hop1 = {
             creator: {"funder": self.HOP1, "how": "direct native transfer", "block": 800}
@@ -159,7 +160,7 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(traces)
         self.assertTrue(all(0 < budget <= sl.SERIAL_MAX_SECONDS for wallet, budget in traces), traces)
 
-    def test_budget_cut_is_partial_with_at_least_wording(self):
+    def test_budget_cut_reports_checked_counts(self):
         creators = [addr(150 + i) for i in range(3)]
         funders = {
             creator: {"funder": self.HOP1, "how": "direct native transfer", "block": 800}
@@ -173,7 +174,7 @@ class SerialLauncherTests(unittest.TestCase):
         finally:
             sl.SERIAL_MAX_NEW_CREATORS = old
         self.assertTrue(r["serial"]["partial"])
-        self.assertIn("partial: at least 1 siblings found so far", line)
+        self.assertIn("partial: 1 siblings found in 1 of 3 checked", line)
 
     def test_agora_candidate_union_is_bounded_and_filters_new_firehose(self):
         recent = self.NOW - 3600
@@ -218,7 +219,7 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertEqual(sum("sort=trades" in url for url in calls), 2)
         self.assertEqual(sum("sort=new" in url for url in calls), 1)
         line = " ".join(sl.card_lines(r))
-        self.assertIn("checked 4 of 4 active coins", line)
+        self.assertIn("checked 4 of 4 nearest active coins", line)
         self.assertIn("top 400 by volume and by trades, plus new coins with trades in 24 h", line)
 
     def test_creator_traces_are_ordered_by_launch_time_then_volume(self):
@@ -301,6 +302,9 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertEqual(r["serial"]["traced"], 1)
         self.assertTrue(r["serial"]["partial"])
         self.assertNotIn("error", r["serial"])
+        line = " ".join(sl.card_lines(r))
+        self.assertIn("partial: 1 siblings found in 1 of 2 checked", line)
+        self.assertNotIn("at least", line)
 
     def test_serial_step_reports_its_own_seconds(self):
         r = self.report()
@@ -310,6 +314,104 @@ class SerialLauncherTests(unittest.TestCase):
         )
         self.assertIn("seconds", r["serial"])
         self.assertGreaterEqual(r["serial"]["seconds"], 0)
+
+    def test_http_and_attribute_errors_become_couldnt_check(self):
+        saved_http = cc.http_json
+
+        def truncated(*args, **kwargs):
+            raise http.client.IncompleteRead(b"x", 10)
+
+        cc.http_json = truncated
+        try:
+            r = self.report()
+            cant = sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW)
+        finally:
+            cc.http_json = saved_http
+        self.assertTrue(cant)
+        self.assertIn("couldn't check", sl.card_lines(r)[0])
+
+        class AttributeRpc(AgoraRpc):
+            def batch(self, calls, deadline=None):
+                raise AttributeError("bad block")
+
+        r = self.report()
+        cant = sl.check(
+            cc, AttributeRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": []},
+        )
+        self.assertTrue(cant)
+        self.assertIn("couldn't check", sl.card_lines(r)[0])
+
+    def test_sibling_records_and_flag_name_the_exact_matching_source(self):
+        funders = {
+            addr(150 + i): {"funder": self.CLUSTER, "how": "direct native transfer", "block": 800}
+            for i in range(3)
+        }
+        r, _, _, _, _ = self.run_agora(funders, count=3)
+        self.assertEqual(len(r["serial"]["siblings"]), 3)
+        self.assertTrue(all(row["source"] == self.CLUSTER for row in r["serial"]["siblings"]))
+        self.assertTrue(all(row["source_label"] == "the wallet that funded 4 early buyers"
+                            for row in r["serial"]["siblings"]))
+        flag = next(flag for flag in r["extra_flags"] if flag.startswith("Serial launcher:"))
+        self.assertIn("the wallet that funded 4 early buyers", flag)
+
+    def test_exact_creator_hop_labels_are_available(self):
+        r = self.report()
+        labels = sl.source_labels(r)
+        self.assertEqual(labels[self.HOP1], "the creator's funder")
+        self.assertEqual(labels[self.HOP2], "the creator's funder's funder")
+        self.assertEqual(labels[self.CLUSTER], "the wallet that funded 4 early buyers")
+
+    def test_unresolved_creator_hops_are_disclosed(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        cc.first_funder = lambda *args, **kwargs: None
+        cant = sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": []},
+        )
+        self.assertTrue(any("creator funder hop 1" in line for line in cant), cant)
+        self.assertTrue(any("creator funder hop 2" in line for line in cant), cant)
+        self.assertTrue(any("creator funder hop 1" in note for note in r["notes"]), r["notes"])
+
+    def test_agora_limits_nearest_candidates_new_pages_and_block_boundaries(self):
+        launch_ts = self.NOW - 1000
+        rows = [
+            {"address": addr(i), "symbol": f"T{i}", "createdAt": (launch_ts + i) * 1000,
+             "stats": {"volume": {"24h": i + 1}}}
+            for i in range(80, 160)
+        ]
+        creators = {row["address"]: addr((i % 80) + 160) for i, row in enumerate(rows)}
+        new_pages = {"count": 0}
+
+        def fetch(url, deadline=None):
+            if "/api/tokens/" in url:
+                token = url.split("/api/tokens/", 1)[1].split("?", 1)[0]
+                return {"creator": creators[token]}
+            if "sort=new" in url:
+                new_pages["count"] += 1
+                return {"tokens": [{
+                    "address": addr(220), "symbol": "NEW", "createdAt": (self.NOW - 10) * 1000,
+                    "stats": {"volume": {"24h": 1}, "trades24h": 20},
+                }]}
+            return {"tokens": rows if "sort=volume" in url and "offset=0" in url else []}
+
+        cc.first_funder = lambda *args, **kwargs: {
+            "funder": self.HOP1, "how": "direct native transfer", "block": 800,
+        }
+        rpc = CountingAgoraRpc(self.NOW)
+        r = self.report()
+        r["launch"]["ts"] = launch_ts
+        sl.check(cc, rpc, r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
+        self.assertEqual(r["serial"]["total"], 60)
+        self.assertEqual(new_pages["count"], 30)
+        self.assertLess(rpc.block_reads, 25)
+
+    def test_token0_only_marks_a_successful_address_word_as_pair(self):
+        self.assertFalse(sl.is_pair_token0(None))
+        self.assertFalse(sl.is_pair_token0("0x"))
+        self.assertFalse(sl.is_pair_token0("0x1234"))
+        self.assertTrue(sl.is_pair_token0("0x" + "0" * 24 + addr(9)[2:]))
 
     def test_malformed_agora_row_is_skipped_counted_and_success_cache_is_saved(self):
         launches = self.launches(2)
@@ -415,14 +517,18 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertEqual((r["serial"]["traced"], r["serial"]["total"]), (50, 55))
         self.assertIn("sampled 50 of 55 funded wallets", line)
         self.assertNotIn("launches in 30 d", line)
+        self.assertIn("partial: 0 siblings found in 50 of 55 checked", line)
+        self.assertNotIn("Elysium, Agora", line)
+        self.assertNotIn("at least 0", line)
 
     def test_serial_sentence_appears_once_in_formatted_card(self):
         serial_result = {
             "sources": [self.HOP1], "siblings_7d": 3, "siblings_30d": 3,
             "examples": ["ONE", "TWO", "THREE"], "traced": 3, "total": 3,
             "partial": False, "provider": "agora", "cached": 0, "malformed": 0,
+            "match_label": "the creator's funder",
         }
-        flag = ("Serial launcher: the creator's funding source also funded the creators of 3 other tokens "
+        flag = ("Serial launcher: the creator's funder also funded the creators of 3 other tokens "
                 "in 30 d (3 in 7 d), e.g. ONE, TWO, THREE")
         r = {
             "address": self.TOKEN, "chain": "elysium", "symbol": "TEST", "market": None,
@@ -454,6 +560,16 @@ class AgoraRpc:
             else:
                 raise AssertionError((method, params))
         return out
+
+
+class CountingAgoraRpc(AgoraRpc):
+    def __init__(self, now, nonces=None):
+        super().__init__(now, nonces)
+        self.block_reads = 0
+
+    def batch(self, calls, deadline=None):
+        self.block_reads += int(any(method == "eth_getBlockByNumber" for method, params in calls))
+        return super().batch(calls, deadline)
 
 
 class NoTraceRpc(AgoraRpc):
@@ -523,7 +639,7 @@ class TokenTraceRpc(AgoraRpc):
             elif data == "0x95d89b41":
                 out.append("0x" if i == 3 else abi_string(f"TOKEN{i + 1}"))
             elif data == "0x0dfe1681":
-                out.append(addr(99) if i == 4 else None)
+                out.append("0x" + "0" * 24 + addr(99)[2:] if i == 4 else None)
             else:
                 raise AssertionError(data)
         return out

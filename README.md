@@ -78,7 +78,7 @@ Check those separately before you buy. Every report ends with a "Couldn't check"
 | Ethereum | ❌ the report says the launch checks didn't run | ✅ PublicNode token |
 | HyperEVM | not tested | ✅ PublicNode token |
 | Solana | ❌ the public RPC rate-limits | ✅ Helius key (no liquidity checks on Solana) |
-| Elysium | ⚠️ slow; funder tracing runs out of time | not tested yet |
+| Elysium | ⚠️ slow; funder tracing runs out of time, and the serial-launcher check can add up to ~2 minutes | not tested yet |
 
 A coin that is only minutes old may not be on DexScreener yet. The tool then asks you to pass `--chain`, and the
 report says the liquidity checks had nothing to check. Run it again a few minutes later.
@@ -137,7 +137,8 @@ python3 launch-check/launch_check.py <address> --any-age     # coins older than 
 python3 -m unittest discover -s tests -q
 ```
 
-A check takes from seconds to about two minutes on Base and one to three minutes on Robinhood Chain. On an
+A check takes from seconds to about two minutes on Base and one to three minutes on Robinhood Chain; Elysium's
+serial-launcher step can add up to ~2 minutes. On an
 older coin, the report says the launch checks didn't run because launch-check is for the first 7 days; `--any-age`
 runs them anyway, except the liquidity checks.
 

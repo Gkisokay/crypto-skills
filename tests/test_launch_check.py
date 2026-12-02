@@ -1609,6 +1609,7 @@ class UnresolvedFundingReport(unittest.TestCase):
     def test_unresolved_funders_are_on_the_main_card(self):
         out = cc.fmt(self.report(2))
         self.assertIn("Couldn't trace the funder of 2 of 6 early buyers (33.3%)", out)
+        self.assertEqual(out.count("Couldn't trace the funder of 2 of 6 early buyers (33.3%)"), 1)
 
     def test_half_unresolved_does_not_get_the_clean_verdict(self):
         out = cc.fmt(self.report(3))

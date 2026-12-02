@@ -1172,18 +1172,6 @@ def check(addr, chain=None, any_age=False):
     sends, unresolved = first_funders(rpc, sorted(people), start, min(start + win, head), bt, r)
     r["launch"]["funding_unresolved_count"] = unresolved
     r["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
-    if unresolved:
-        why = r["launch"].get("funding_unresolved") or {}
-        older, unfunded = why.get("older", 0), why.get("unfunded", 0)
-        parts = []
-        if older:
-            parts.append(f"{older} were already funded more than {FUNDING_LOOKBACK_DAYS} days before launch (older wallets, not fresh ones)")
-        if unfunded:
-            parts.append(f"{unfunded} held no native coin in the launch window (someone else paid their gas, or they only received tokens)")
-        if unresolved - older - unfunded > 0:
-            parts.append(f"{unresolved - older - unfunded} were funded inside a contract call, or the lookup didn't finish or the RPC "
-                         "doesn't keep that history (an archive RPC or a key fixes the last two)")
-        r["notes"].append(f"Couldn't find who funded {unresolved} of {len(people)} early buyers: " + "; ".join(parts) + ".")
     cl = funder_clusters(sends, creator)
     nonces = {}
     if cl:

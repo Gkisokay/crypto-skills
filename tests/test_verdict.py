@@ -67,23 +67,38 @@ class VerdictRules(unittest.TestCase):
         got = verdict.main_verdict([liquidity, serial_flag])
         self.assertIn("creator pulled 95% of the pool's liquidity", got)
 
-    def test_honeypot_stays_ahead_of_serial_but_serial_leads_bundle(self):
+    def test_honeypot_and_bundle_stay_ahead_of_serial(self):
         serial_flag = ("Serial launcher: a funding source sent funds to wallets that deployed 4 token contracts "
                        "in 30 d (3 in 7 d), e.g. ONE, TWO, THREE")
         honeypot = "Selling reverts in simulation; this token may be a honeypot."
         bundle = "Likely bundle: 6 wallets bought 43.0% of supply within 4 s of trading opening, funded together."
         self.assertEqual(verdict.primary_flag([serial_flag, honeypot])["code"], "HONEYPOT_OR_SELL_BLOCKED")
-        self.assertEqual(verdict.primary_flag([bundle, serial_flag])["code"], "SERIAL_NET")
+        self.assertEqual(verdict.primary_flag([serial_flag, bundle])["code"], "BUNDLE")
+        self.assertEqual(verdict.primary_flag([serial_flag])["severity"], 3)
+
+    def test_cluster_matched_serial_verdict_does_not_call_it_creator_funding(self):
+        serial_flag = (
+            "Serial launcher: the wallet that funded 4 early buyers also funded the creators of "
+            "4 other tokens in 30 d (3 in 7 d), e.g. ONE, TWO, THREE"
+        )
+        got = verdict.main_verdict([serial_flag])
+        self.assertIn("a launch funding source is linked", got)
+        self.assertNotIn("creator's funding source", got)
 
     def test_half_unresolved_funders_is_incomplete_not_clean(self):
         got = verdict.main_verdict([], launch_checks_ran=True, unresolved_funder_share=0.5)
         self.assertIn("at least half of early-buyer funders couldn't be traced", got)
         self.assertNotIn("No red flags found", got)
 
-    def test_incomplete_serial_check_is_not_clean(self):
+    def test_incomplete_serial_check_does_not_replace_clean_headline(self):
         got = verdict.main_verdict([], launch_checks_ran=True, serial_complete=False)
-        self.assertIn("Serial-launcher check incomplete", got)
-        self.assertNotIn("No red flags found", got)
+        self.assertEqual(got, "No red flags found by these checks; that isn't the same as safe.")
+
+    def test_unresolved_funder_headline_survives_incomplete_serial_check(self):
+        got = verdict.main_verdict(
+            [], launch_checks_ran=True, unresolved_funder_share=0.6, serial_complete=False
+        )
+        self.assertIn("at least half of early-buyer funders couldn't be traced", got)
 
     def test_no_early_buyers_is_not_clean(self):
         got = verdict.main_verdict([], launch_checks_ran=True, unresolved_funder_share=None)

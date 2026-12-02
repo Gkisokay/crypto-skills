@@ -18,6 +18,11 @@ RULES = [
     Rule("HONEYPOT_OR_SELL_BLOCKED", r"^selling reverts in simulation|^permanent delegate is set|^transfer hook is enabled"
          r"|^pausable extension is enabled|^default account state is frozen|^freeze authority is still set", 2,
          "selling can fail or be blocked"),
+    Rule("SERIAL_NET", r"^serial launcher:", 2.5, "the creator's funding source is linked to other token launches"),
+    Rule("SELF_SEED", r"^the creator's funder(?:'s funder| and its funder)? also funded", 3,
+         "the creator's funding side also funded the launch crowd"),
+    Rule("BUSY_CLUSTER", r"^one busy wallet .* funded \d+ of \d+ first-window buyers", 3,
+         "one busy wallet funded many first-window buyers"),
     Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),
     Rule("BUNDLE", r"^likely bundle:|^early group:|of supply in the first .+ of trading", 3, "a group of wallets took a large share at launch"),
     Rule("WALLET_FARM", r"in near-equal slices", 3, "a wallet farm holds a large share in equal slices"),
@@ -72,8 +77,11 @@ def primary_flag(flags):
         rule = _classify(text)
         if rule is None:
             continue
+        verdict_text = f"Main risk: {rule.verdict}"
+        if rule.code != "SERIAL_NET":
+            verdict_text += f" ({text})"
         row = {"code": rule.code, "severity": rule.severity, "text": text,
-               "verdict": f"Main risk: {rule.verdict} ({text})"}
+               "verdict": verdict_text}
         if best is None or row["severity"] < best["severity"] or (row["severity"] == best["severity"] and i < best["index"]):
             row["index"] = i
             best = row
@@ -91,7 +99,7 @@ def creator_pull(flags, notes=()):
     return max(pulls, key=lambda p: (p[0], p[1]["shows"] is None)) if pulls else None
 
 
-def main_verdict(flags, launch_checks_ran=True, notes=()):
+def main_verdict(flags, launch_checks_ran=True, notes=(), unresolved_funder_share=0.0, serial_complete=None):
     pull = creator_pull(flags, notes)
     if pull:
         pct, m, text = pull
@@ -104,7 +112,13 @@ def main_verdict(flags, launch_checks_ran=True, notes=()):
             lead = f"Main risk: the creator pulled {pct:g}% of the pool's liquidity{when}."
         return lead + (" Next: " + primary_flag(rest)["verdict"].removeprefix("Main risk: ") if rest else "")
     if not flags:
-        if launch_checks_ran:
-            return "No red flags found by these checks; that isn't the same as safe."
-        return "No red flags found by these checks, but the launch checks didn't run; this says little."
+        if not launch_checks_ran:
+            return "No red flags found by these checks, but the launch checks didn't run; this says little."
+        if serial_complete is False:
+            return "Serial-launcher check incomplete; this result cannot rule out a serial-launcher network."
+        if launch_checks_ran and unresolved_funder_share is None:
+            return "The funder-cluster check couldn't run because no early buyers were found."
+        if launch_checks_ran and unresolved_funder_share >= 0.5:
+            return "Funder-cluster check incomplete: at least half of early-buyer funders couldn't be traced."
+        return "No red flags found by these checks; that isn't the same as safe."
     return primary_flag(flags)["verdict"]

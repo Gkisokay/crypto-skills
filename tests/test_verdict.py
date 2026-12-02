@@ -47,6 +47,49 @@ class VerdictRules(unittest.TestCase):
         ])
         self.assertEqual([x["code"] for x in got], ["COIN_SIDE_POOL", "FAKE_MARKET_CAP"])
 
+    def test_new_funder_risks_get_stable_codes_and_can_lead(self):
+        flags = [
+            "The creator's funder also funded 8 of 12 first-window buyers (self-seeding: the launch crowd was paid by the creator's side).",
+            "Serial launcher: the creator's funding source also funded the creators of 4 other tokens in 30 d (3 in 7 d), e.g. ONE, TWO, THREE",
+            "One busy wallet (0x" + "ab" * 20 + ") funded 9 of 12 first-window buyers (75.0%); it could be an exchange, faucet or bot hub, or one operator.",
+        ]
+        self.assertEqual([x["code"] for x in verdict.flag_codes(flags)],
+                         ["SELF_SEED", "SERIAL_NET", "BUSY_CLUSTER"])
+        for flag, code in zip(flags, ("SELF_SEED", "SERIAL_NET", "BUSY_CLUSTER")):
+            with self.subTest(code=code):
+                self.assertEqual(verdict.primary_flag([flag])["code"], code)
+
+    def test_creator_pull_stays_ahead_of_serial_launcher(self):
+        serial_flag = ("Serial launcher: the creator's funding source also funded the creators of 4 other tokens "
+                       "in 30 d (3 in 7 d), e.g. ONE, TWO, THREE")
+        liquidity = (f"Liquidity pulled: The creator 0x{'a' * 40} removed 95.0% of pool 0x{'e' * 64}'s peak "
+                     "liquidity, 3 min after liquidity was first added to that pool. Last removal: tx 0x01")
+        got = verdict.main_verdict([liquidity, serial_flag])
+        self.assertIn("creator pulled 95% of the pool's liquidity", got)
+
+    def test_honeypot_stays_ahead_of_serial_but_serial_leads_bundle(self):
+        serial_flag = ("Serial launcher: a funding source sent funds to wallets that deployed 4 token contracts "
+                       "in 30 d (3 in 7 d), e.g. ONE, TWO, THREE")
+        honeypot = "Selling reverts in simulation; this token may be a honeypot."
+        bundle = "Likely bundle: 6 wallets bought 43.0% of supply within 4 s of trading opening, funded together."
+        self.assertEqual(verdict.primary_flag([serial_flag, honeypot])["code"], "HONEYPOT_OR_SELL_BLOCKED")
+        self.assertEqual(verdict.primary_flag([bundle, serial_flag])["code"], "SERIAL_NET")
+
+    def test_half_unresolved_funders_is_incomplete_not_clean(self):
+        got = verdict.main_verdict([], launch_checks_ran=True, unresolved_funder_share=0.5)
+        self.assertIn("at least half of early-buyer funders couldn't be traced", got)
+        self.assertNotIn("No red flags found", got)
+
+    def test_incomplete_serial_check_is_not_clean(self):
+        got = verdict.main_verdict([], launch_checks_ran=True, serial_complete=False)
+        self.assertIn("Serial-launcher check incomplete", got)
+        self.assertNotIn("No red flags found", got)
+
+    def test_no_early_buyers_is_not_clean(self):
+        got = verdict.main_verdict([], launch_checks_ran=True, unresolved_funder_share=None)
+        self.assertIn("funder-cluster check", got.lower())
+        self.assertNotIn("No red flags found", got)
+
 
 class CreatorPullLeads(unittest.TestCase):
     CLUSTER = "Likely bundle: 6 wallets bought 43.0% of supply within 4 s of trading opening, funded together."

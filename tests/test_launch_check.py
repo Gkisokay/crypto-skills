@@ -1,12 +1,30 @@
 import collections
+import atexit
 import sys
 import unittest
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import launch_check as cc  # noqa: E402
+
+_CACHE_DIR = tempfile.TemporaryDirectory()
+_OLD_CACHE = os.environ.get("LAUNCH_CHECK_CACHE")
+os.environ["LAUNCH_CHECK_CACHE"] = _CACHE_DIR.name
+
+
+def _restore_cache_env():
+    if _OLD_CACHE is None:
+        os.environ.pop("LAUNCH_CHECK_CACHE", None)
+    else:
+        os.environ["LAUNCH_CHECK_CACHE"] = _OLD_CACHE
+    _CACHE_DIR.cleanup()
+
+
+atexit.register(_restore_cache_env)
 
 CREATOR = "0x48ad71ab6467b0d0d9c5e23caf77452a343cdeeb"
 
@@ -33,6 +51,62 @@ class FunderClusters(unittest.TestCase):
 
     def test_repeat_sends_to_one_wallet_dont_make_a_cluster(self):
         self.assertEqual(cc.funder_clusters([("0xf1", "0xa")] * 5, CREATOR), {})
+
+    def test_evm_dust_cluster_is_filtered_but_creator_is_exempt(self):
+        funder = "0x" + "ab" * 20
+        wallets = ["0x" + f"{i:040x}" for i in range(1, 4)]
+        recv = {wallet: 1.0 for wallet in wallets}
+        rows = cc.build_funder_clusters(
+            "base", [(funder, wallet) for wallet in wallets], CREATOR,
+            recv, 10_000.0, {}, {funder: 10}, len(wallets),
+        )
+        self.assertEqual(rows, [])
+        creator_rows = cc.build_funder_clusters(
+            "base", [(CREATOR, wallets[0])], CREATOR,
+            recv, 10_000.0, {}, {CREATOR: cc.BUSY_NONCE}, len(wallets),
+        )
+        self.assertEqual(len(creator_rows), 1)
+
+    def test_source_hop2_can_be_resolved_beyond_normal_seven_day_window(self):
+        wallet = "0x" + "ab" * 20
+        upstream = "0x" + "cd" * 20
+        launch = 4_000_000
+        funded = launch - 10 * 86400
+
+        class FakeRpc:
+            batch_size = 20
+
+            def batch(self, calls, deadline=None):
+                out = []
+                for method, params in calls:
+                    if method == "eth_getBalance":
+                        out.append("0x1" if int(params[1], 16) >= funded else "0x0")
+                    elif method == "eth_getBlockByNumber":
+                        block = int(params[0], 16)
+                        out.append({"transactions": ([{"from": upstream, "to": wallet, "value": "0x1"}]
+                                                     if block == funded else [])})
+                    else:
+                        raise AssertionError((method, params))
+                return out
+
+        self.assertIsNone(cc.first_funder(FakeRpc(), wallet, launch, launch, 1.0))
+        detail = cc.first_funder(FakeRpc(), wallet, launch, launch, 1.0, lookback_days=30)
+        self.assertEqual(detail["funder"], upstream)
+        self.assertEqual(detail["block"], funded)
+
+    def test_known_infrastructure_is_the_only_hard_cluster_exclusion(self):
+        funder = "0x" + "ab" * 20
+        wallets = ["0x" + f"{i:040x}" for i in range(1, 4)]
+        recv = {wallet: 10.0 for wallet in wallets}
+        cc.KNOWN_INFRA["base"][funder] = "Known exchange"
+        try:
+            rows = cc.build_funder_clusters(
+                "base", [(funder, wallet) for wallet in wallets], CREATOR,
+                recv, 100.0, {}, {funder: cc.EXCHANGE_NONCE}, len(wallets),
+            )
+        finally:
+            cc.KNOWN_INFRA["base"].pop(funder)
+        self.assertEqual(rows, [])
 
 
 class Supply(unittest.TestCase):
@@ -77,6 +151,29 @@ class Flags(unittest.TestCase):
                                           "held_share": 0.0, "flow_note": "; they hold 0.0% now (sold 50.0% into the pools)."}]))
         self.assertIn("bought 50.0%; they hold 0.0% now", f[0])
         self.assertNotIn(".;", f[0])
+
+    def test_busy_creator_keeps_creator_name_and_flow_note(self):
+        flow = "; they hold 0.0% now (sold 22.0% into the pools)."
+        f = cc.flags(self.base(
+            launch={"early_buyers": 40},
+            clusters=[{"funder": CREATOR, "wallets": ["0xa"] * 6, "buyer_share": 0.15,
+                       "bought_share": 0.22, "held_share": 0.0, "busy": True, "flow_note": flow}],
+        ))
+        self.assertTrue(f[0].startswith("The creator funded 6 first-minutes buyers"), f)
+        self.assertIn("sold 22.0% into the pools", f[0])
+        self.assertNotIn("could be an exchange", f[0])
+
+    def test_busy_cluster_flag_shows_coverage_and_ambiguity(self):
+        funder = "0x" + "ab" * 20
+        wallets = ["0x" + f"{i:040x}" for i in range(34)]
+        f = cc.flags(self.base(
+            launch={"early_buyers": 60},
+            clusters=[{"funder": funder, "wallets": wallets, "buyer_share": 34 / 60,
+                       "bought_share": 0.41, "held_share": 0.0, "busy": True}],
+        ))
+        self.assertIn("busy wallet", f[0].lower())
+        self.assertIn("funded 34 of 60 first-window buyers (56.7%)", f[0])
+        self.assertIn("exchange, faucet or bot hub, or one operator", f[0])
 
 
 class RpcBatch(unittest.TestCase):
@@ -353,11 +450,13 @@ class AnyAge(unittest.TestCase):
     def setUp(self):
         import contract_traps
         import creator
+        import serial_launcher
         import snipers
         t = self
         self._saved = [(cc, n, getattr(cc, n)) for n in ("Rpc", "market", "gt_holders", "first_funders", "lp_control",
                                                           "lp_control_v4", "liquidity_pulls", "check")]
         self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
+                        (serial_launcher, "check", serial_launcher.check),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
                         (cc.holder_patterns, "evm_holder_pattern_flags", cc.holder_patterns.evm_holder_pattern_flags),
                         (contract_traps, "check_contract_traps", contract_traps.check_contract_traps)]
@@ -433,6 +532,13 @@ class AnyAge(unittest.TestCase):
         cc.lp_control_v4 = lambda *a, **k: self.lp_scans.append("control v4") or ([], [])
         cc.liquidity_pulls = lambda *a, **k: self.lp_scans.append("pulls") or []
         creator.add_evm_creator_checks = lambda *a, **k: []
+        self.serial_calls = []
+        serial_launcher.check = lambda cc, rpc, r, token, launch_block, head: self.serial_calls.append(
+            (token, launch_block, head)
+        ) or r.update(
+            serial={"sources": [], "siblings_7d": 0, "siblings_30d": 0, "examples": [],
+                    "traced": 0, "total": 0, "partial": False, "provider": "fake", "cached": 0}
+        ) or []
         snipers.evm_wallet_profiles = lambda rpc, wallets: {}
         cc.holder_patterns.evm_holder_pattern_flags = lambda *a, **k: ([], [])
         contract_traps.check_contract_traps = lambda *a, **k: {}
@@ -449,6 +555,7 @@ class AnyAge(unittest.TestCase):
         self.assertNotIn("clusters", r)
         self.assertNotIn("top", r["holders"])
         self.assertTrue(any("16 days old" in n and "first 7 days" in n for n in r["notes"]), r["notes"])
+        self.assertEqual(len(self.serial_calls), 1)
 
     def test_default_note_points_to_any_age(self):
         r = cc.check(self.TOKEN, "base")
@@ -463,6 +570,17 @@ class AnyAge(unittest.TestCase):
         r = cc.check(self.TOKEN, "base", any_age=True)
         self.assertEqual([(c["funder"], sorted(c["wallets"])) for c in r["clusters"]], [(self.FUNDER, self.BUYERS)])
         self.assertAlmostEqual(r["clusters"][0]["held_share"], 0.15)
+
+    def test_busy_funder_is_still_a_cluster(self):
+        old = cc.BUSY_NONCE
+        cc.BUSY_NONCE = 1
+        try:
+            r = cc.check(self.TOKEN, "base", any_age=True)
+        finally:
+            cc.BUSY_NONCE = old
+        self.assertEqual([c["funder"] for c in r["clusters"]], [self.FUNDER])
+        self.assertTrue(r["clusters"][0]["busy"])
+        self.assertTrue(any("busy wallet" in f.lower() for f in r["flags"]), r["flags"])
 
     def test_any_age_labels_the_holders(self):
         r = cc.check(self.TOKEN, "base", any_age=True)
@@ -488,6 +606,7 @@ class AnyAge(unittest.TestCase):
         self.assertEqual(self.lp_scans, [])
         self.assertTrue(any("Couldn't find the mint within 7 days" in n for n in r["notes"]), r["notes"])
         self.assertTrue(any("liquidity checks" in n and "were skipped" in n for n in r["notes"]), r["notes"])
+        self.assertEqual(len(self.serial_calls), 1)
 
     def test_any_age_changes_nothing_on_a_new_coin(self):
         fresh = cc.market(self.TOKEN, "base")[1]
@@ -659,7 +778,9 @@ class SwapSourcedBuyers(unittest.TestCase):
         # a distributor contract the creator loaded sends the coin out; it never logged a pool Swap or Sync
         r = self.run_check(self.launch() + self.pool_buys(), pairs=[])
         self.assertIsNone(r["launch"]["early_buyers"])
+        self.assertIsNone(r["launch"]["funding_unresolved_share"])
         self.assertTrue(any("Early buyers" in c for c in r["cant_check"]), r["cant_check"])
+        self.assertNotIn("No red flags found", r["verdict"])
 
     def test_curve_that_sold_before_the_listed_pool_is_disclosed_not_counted(self):
         # the curve sold first, then graduated into the listed pool: trading still starts at the pool's first sale
@@ -1463,6 +1584,45 @@ class Multisend(unittest.TestCase):
 
     def test_tiny_fdv_mismatch_is_not_flagged(self):
         self.assertEqual(cc.flags({"supply": {"real_fdv": 0.4}, "market": {"dex_fdv": 2}, "clusters": [], "holders": {}}), [])
+
+
+class UnresolvedFundingReport(unittest.TestCase):
+    def report(self, unresolved):
+        share = unresolved / 6
+        return {
+            "address": "0x" + "ab" * 20,
+            "chain": "base",
+            "symbol": "TEST",
+            "market": None,
+            "supply": {"total": 1_000_000, "burned": 0, "real_fdv": None},
+            "launch": {"block": 100, "ts": 1700000000, "creator": "0x" + "cd" * 20,
+                       "early_buyers": 6, "early_bought_share": 0.3,
+                       "funding_unresolved": collections.Counter({"lookup": unresolved}),
+                       "funding_unresolved_count": unresolved, "funding_unresolved_share": share},
+            "creator_share": 0,
+            "flags": [],
+            "holders": {},
+            "notes": [],
+            "cant_check": [],
+        }
+
+    def test_unresolved_funders_are_on_the_main_card(self):
+        out = cc.fmt(self.report(2))
+        self.assertIn("Couldn't trace the funder of 2 of 6 early buyers (33.3%)", out)
+
+    def test_half_unresolved_does_not_get_the_clean_verdict(self):
+        out = cc.fmt(self.report(3))
+        self.assertIn("at least half of early-buyer funders couldn't be traced", out)
+        self.assertNotIn("No red flags found by these checks; that isn't the same as safe.", out)
+
+    def test_no_early_buyers_is_couldnt_check_not_zero_percent_unresolved(self):
+        r = self.report(0)
+        r["launch"]["early_buyers"] = 0
+        r["launch"]["early_bought_share"] = 0.0
+        r["launch"]["funding_unresolved_share"] = None
+        out = cc.fmt(r)
+        self.assertIn("funder-cluster check", out.lower())
+        self.assertNotIn("No red flags found", out)
 
 
 class Pacing(unittest.TestCase):

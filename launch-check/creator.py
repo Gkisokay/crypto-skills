@@ -15,6 +15,7 @@ MIN_CREATOR_MOVE_PCT = 1.0  # a creator moving less of the supply than this is a
 LOW_FDV_USD = 5_000
 HISTORY_WINDOW_DAYS = 30
 MAX_EXIT_RECEIPTS = 5
+CREATOR_FUNDING_SECONDS = 30
 PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 
 
@@ -513,7 +514,57 @@ def add_solana_creator_checks(cc, call, rpc_url, r, mint, creator, launch_ts, la
     return cant
 
 
-def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs):
+def add_self_seed_check(cc, rpc, r, early_funders, early_buys, total):
+    funding = r.get("creator_funding") or {}
+    first_funder = funding.get("funder")
+    second_funder = funding.get("funder_of_funder")
+    candidates = [source for source in (first_funder, second_funder) if source and source.startswith("0x")]
+    known = cc.KNOWN_INFRA.get(r.get("chain"), {})
+    need = [source for source in dict.fromkeys(candidates) if source not in known]
+    nonces = {}
+    if need:
+        values = rpc.batch([("eth_getTransactionCount", [source, "latest"]) for source in need])
+        nonces = {source: _hex_int(value) for source, value in zip(need, values)}
+    eligible = set()
+    for source in dict.fromkeys(candidates):
+        if source in known:
+            r.setdefault("notes", []).append(
+                f"Self-seeding source {source} was excluded because it is known infrastructure ({known[source]})."
+            )
+        elif nonces.get(source, 0) >= cc.EXCHANGE_NONCE:
+            r.setdefault("notes", []).append(
+                f"Self-seeding source {source} was excluded because it has {nonces[source]:,} transactions "
+                f"(exchange-scale is {cc.EXCHANGE_NONCE:,}+)."
+            )
+        else:
+            eligible.add(source)
+
+    linked = {wallet for funder, wallet in early_funders or [] if funder in eligible}
+    matched = {funder for funder, wallet in early_funders or [] if funder in eligible}
+    if not linked:
+        return
+    total_buyers = (r.get("launch") or {}).get("early_buyers")
+    total_buyers = total_buyers if total_buyers is not None else len({wallet for funder, wallet in early_funders or []})
+    bought_share = sum((early_buys or {}).get(wallet, 0) for wallet in linked) / total if total else 0.0
+    if matched == {first_funder}:
+        who = "The creator's funder"
+    elif matched == {second_funder}:
+        who = "The creator's funder's funder"
+    else:
+        who = "The creator's funder and its funder"
+    text = f"{who} also funded {len(linked)} of {total_buyers} first-window buyers"
+    if len(linked) >= 3 or bought_share >= cc.MIN_CLUSTER_SHARE:
+        r.setdefault("extra_flags", []).append(
+            text + " (self-seeding: the launch crowd was paid by the creator's side)."
+        )
+    else:
+        r.setdefault("notes", []).append(
+            text + f"; below 3 buyers and {cc.MIN_CLUSTER_SHARE:.1%} bought, so it is not a self-seeding flag."
+        )
+
+
+def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
+                           early_funders=None, early_buys=None):
     cant = []
     creator = (r.get("creator") or "").lower()
     if not creator or t0 is None:
@@ -538,6 +589,48 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
     except (RuntimeError, OSError, ValueError, KeyError) as e:
         cant.append(f"Creator exit check couldn't finish: {type(e).__name__}: {str(e)[:120]}")
 
+    block_time_s = (r.get("launch") or {}).get("block_time_s") or 1.0
+    funding = {"funder": None, "funder_of_funder": None, "how": None, "block": None}
+    first = second = None
+    funding_stop = time.monotonic() + CREATOR_FUNDING_SECONDS
+    funding_lookups = 0
+    try:
+        funding_lookups += 1
+        first = cc.first_funder(
+            rpc, creator, t0, t0, block_time_s,
+            budget_s=max(funding_stop - time.monotonic(), 0.0), lookback_days=30,
+        )
+        if first:
+            funding.update({"funder": first.get("funder"), "how": first.get("how"), "block": first.get("block")})
+            funder = first.get("funder") or ""
+            if funder.startswith("0x"):
+                second_end = max((first.get("block") or t0) - 1, 1)
+                funding_lookups += 1
+                second = cc.first_funder(
+                    rpc, funder, second_end, second_end, block_time_s,
+                    budget_s=max(funding_stop - time.monotonic(), 0.0), lookback_days=30,
+                )
+                if second:
+                    funding["funder_of_funder"] = second.get("funder")
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, AttributeError, TimeoutError) as e:
+        cant.append(f"Creator funding check couldn't finish: {type(e).__name__}: {str(e)[:120]}")
+    r["creator_funding"] = funding
+    r["_creator_funding_lookups"] = funding_lookups
+
+    add_self_seed_check(cc, rpc, r, early_funders or [], early_buys or {}, total)
+
+    if first and first.get("block") is not None:
+        try:
+            nonce = _hex_int(rpc.call("eth_getTransactionCount", [creator, "latest"]))
+            funded_ts = rpc.block_ts(first["block"])
+            age_s = t0_ts - funded_ts
+            if nonce <= 10 and 0 <= age_s <= 86400:
+                r.setdefault("notes", []).append(
+                    f"Throwaway creator: funded {age_s / 3600:.1f} h before launch, {nonce} txs total"
+                )
+        except (RuntimeError, OSError, ValueError, KeyError, TimeoutError):
+            pass
+
     deadline = time.monotonic() + MAX_HISTORY_SECONDS
     launches, partial = [], None
     try:
@@ -549,7 +642,7 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
             t0,
             head,
             t0_ts,
-            (r.get("launch") or {}).get("block_time_s") or 1.0,
+            block_time_s,
             deadline,
         )
     except RuntimeError as e:

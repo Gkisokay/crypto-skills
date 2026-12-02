@@ -538,6 +538,132 @@ class CreatorChecks(unittest.TestCase):
                                  "'Block range too large; currently limited to 100 blocks'}")
         self.assertEqual(cant, ["Creator history wasn't read: the provider limits this lookup to 100 blocks at a time."])
 
+    def test_evm_creator_funding_self_seed_and_throwaway(self):
+        creator_addr = "0x" + "11" * 20
+        funder = "0x" + "22" * 20
+        funder_funder = "0x" + "33" * 20
+        buyers = ["0x" + f"{i:040x}" for i in range(1, 5)]
+        saved = cc.first_funders
+
+        def fake_first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=None):
+            wallet = wallets[0]
+            if wallet == creator_addr:
+                r.setdefault("launch", {}).setdefault("funding_details", {})[wallet] = {
+                    "funder": funder, "how": "direct native transfer", "block": 90,
+                }
+                return [(funder, wallet)], 0
+            if wallet == funder:
+                r.setdefault("launch", {}).setdefault("funding_details", {})[wallet] = {
+                    "funder": funder_funder, "how": "direct native transfer", "block": 80,
+                }
+                return [(funder_funder, wallet)], 0
+            raise AssertionError(wallet)
+
+        class FakeRpc:
+            def block_ts(self, block):
+                return 1700000000 - (100 - block) * 600
+
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionCount":
+                    return "0x5"
+                if method == "trace_filter":
+                    source = params[0]["fromAddress"][0]
+                    if source == creator_addr:
+                        return []
+                    raise AssertionError(source)
+                raise AssertionError((method, params))
+
+            def batch(self, calls, deadline=None):
+                return ["0x1" for method, params in calls]
+
+        cc.first_funders = fake_first_funders
+        try:
+            r = {"creator": creator_addr, "chain": "base", "launch": {"block_time_s": 600},
+                 "market": {"pairs": []}, "notes": [], "extra_flags": []}
+            cant = creator.add_evm_creator_checks(
+                cc, FakeRpc(), r, "0x" + "99" * 20, "0x" + "aa" * 32,
+                100, 1700000000, 200, 1, 1_000_000.0, [],
+                early_funders=[(funder, buyers[0]), (funder, buyers[1]),
+                               (funder_funder, buyers[2]), ("0x" + "44" * 20, buyers[3])],
+            )
+        finally:
+            cc.first_funders = saved
+
+        self.assertEqual(r["creator_funding"], {
+            "funder": funder,
+            "funder_of_funder": funder_funder,
+            "how": "direct native transfer",
+            "block": 90,
+        })
+        self.assertTrue(any(x.startswith("The creator's funder and its funder also funded 3 of 4 first-window buyers")
+                            and "self-seeding" in x for x in r["extra_flags"]), r["extra_flags"])
+        self.assertTrue(any("Throwaway creator: funded 1.7 h before launch, 5 txs total" in x
+                            for x in r["notes"]), r["notes"])
+        self.assertEqual(cant, [])
+
+
+class SelfSeedThresholds(unittest.TestCase):
+    CREATOR = "0x" + "10" * 20
+    HOP1 = "0x" + "20" * 20
+    HOP2 = "0x" + "30" * 20
+    BUYERS = ["0x" + f"{i:040x}" for i in range(1, 5)]
+
+    def report(self):
+        return {
+            "chain": "base",
+            "creator": self.CREATOR,
+            "creator_funding": {
+                "funder": self.HOP1,
+                "funder_of_funder": self.HOP2,
+                "how": "direct native transfer",
+                "block": 100,
+            },
+            "launch": {"early_buyers": 4},
+            "notes": [],
+            "extra_flags": [],
+        }
+
+    def run_check(self, sends, buys=None, nonces=None):
+        nonces = nonces or {}
+
+        class FakeRpc:
+            def batch(inner, calls, deadline=None):
+                return [hex(nonces.get(params[0], 10)) for method, params in calls]
+
+        r = self.report()
+        creator.add_self_seed_check(
+            cc, FakeRpc(), r, sends, buys or {wallet: 1.0 for funder, wallet in sends}, 1_000.0
+        )
+        return r
+
+    def test_one_hop2_overlap_is_note_not_flag(self):
+        r = self.run_check([(self.HOP2, self.BUYERS[0])])
+        self.assertEqual(r["extra_flags"], [])
+        self.assertTrue(any("funder's funder" in note and "1 of 4" in note for note in r["notes"]), r["notes"])
+
+    def test_three_hop2_overlaps_flag_with_correct_attribution(self):
+        r = self.run_check([(self.HOP2, wallet) for wallet in self.BUYERS[:3]])
+        self.assertTrue(r["extra_flags"][0].startswith(
+            "The creator's funder's funder also funded 3 of 4 first-window buyers"
+        ), r["extra_flags"])
+        self.assertEqual(cc.verdict.flag_codes(r["extra_flags"])[0]["code"], "SELF_SEED")
+
+    def test_one_overlap_can_flag_at_cluster_share(self):
+        r = self.run_check([(self.HOP1, self.BUYERS[0])], {self.BUYERS[0]: 6.0})
+        self.assertTrue(any("self-seeding" in flag for flag in r["extra_flags"]), r)
+
+    def test_exchange_scale_and_known_infra_sources_are_notes_not_self_seed(self):
+        cc.KNOWN_INFRA["base"][self.HOP2] = "Known bridge"
+        try:
+            sends = [(self.HOP1, wallet) for wallet in self.BUYERS[:3]]
+            sends += [(self.HOP2, wallet) for wallet in self.BUYERS[:3]]
+            r = self.run_check(sends, nonces={self.HOP1: cc.EXCHANGE_NONCE, self.HOP2: 10})
+        finally:
+            cc.KNOWN_INFRA["base"].pop(self.HOP2)
+        self.assertEqual(r["extra_flags"], [])
+        self.assertTrue(any(self.HOP1 in note and "20,000" in note for note in r["notes"]), r["notes"])
+        self.assertTrue(any(self.HOP2 in note and "Known bridge" in note for note in r["notes"]), r["notes"])
+
 
 if __name__ == "__main__":
     unittest.main()

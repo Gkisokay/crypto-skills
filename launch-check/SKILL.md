@@ -47,6 +47,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
 ## How to report it
 
 1. Lead with the "Main risk:" line (line 2 of the report), then the red flags, in plain words, each with its number.
+   The serial-launcher result is always directly under the verdict on EVM reports; include its coverage or couldn't-check line.
 2. Then the facts behind them: creator wallet and its share, the launch-window buyers, any funder cluster and what
    those wallets hold now, real vs DexScreener FDV, top holders (people only when you talk about concentration;
    pools, burns and contracts aren't people).
@@ -75,8 +76,15 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the
   holder count look larger and a big buy look smaller. It can also be an airdrop or a payout; check what the receivers
   hold now and report it as a pattern, not as proof.
-- **Busy funders are skipped:** a wallet with 1,000+ transactions that funded many buyers is usually an exchange,
-  faucet or bot, not an insider. The script notes these instead of flagging them.
+- **Busy funders on EVM:** a wallet with 1,000+ transactions that funded many buyers is shown as a busy cluster;
+  it can be an exchange, faucet or bot hub, or one operator. Exchange-scale wallets with 20,000+ transactions and
+  labeled infrastructure are excluded from serial-launcher and self-seeding links. Solana still skips busy funders.
+- **Serial launcher:** on every EVM report, including old coins and runs where launch history is unavailable, checks
+  when possible whether the creator's two-hop funding sources or the busiest
+  early-buyer funder also funded creators of other tokens in the last 7 or 30 days. Elysium uses Agora's launch
+  index, sampling the top 400 coins by volume and trades plus actively traded coins from the newest 24 hours; this
+  is not every Elysium launch. Other chains need `trace_filter`. Without eligible sources it reports that it could
+  not check. Solana is unchanged and does not run this check.
 - **Liquidity can be pulled:** on Uniswap v2/v3/v4-style pools, if one plain wallet controls most removable
   liquidity, it can be withdrawn at any time. That is a risk, not something that has happened. If the liquidity sits
   in a contract, it may be a launchpad, a locker or a smart wallet, so check whether it can withdraw and when.

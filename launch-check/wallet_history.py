@@ -19,6 +19,7 @@ def _state(state):
     state = state if state is not None else {}
     state.setdefault("calls", 0)
     state.setdefault("capped", False)
+    state.setdefault("budget_capped", False)
     state.setdefault("cant_check", [])
     return state
 
@@ -51,17 +52,29 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
 
     def capped(error):
         state["capped"] = True
+        state["budget_capped"] = True
         _cant(state, f"couldn't check: {error}")
 
-    try:
-        if head is None:
-            nonce_hex, head_hex = batch([
-                ("eth_getTransactionCount", [wallet, "latest"]),
-                ("eth_blockNumber", []),
-            ])
-            head = _int(head_hex)
+    def nonce_failure(error):
+        if type(error).__name__ == "PrunedState":
+            _cant(state, NO_ARCHIVE)
         else:
-            nonce_hex = call("eth_getTransactionCount", [wallet, hex(head)])
+            reason = str(error).splitlines()[0][:160]
+            _cant(state, f"couldn't check: nonce history read failed: {reason}")
+
+    try:
+        try:
+            if head is None:
+                nonce_hex, head_hex = batch([
+                    ("eth_getTransactionCount", [wallet, "latest"]),
+                    ("eth_blockNumber", []),
+                ])
+                head = _int(head_hex)
+            else:
+                nonce_hex = call("eth_getTransactionCount", [wallet, hex(head)])
+        except RuntimeError as error:
+            nonce_failure(error)
+            return []
         nonce_count = _int(nonce_hex)
         first_nonce = max(nonce_count - cap, 0)
         state["capped"] = state["capped"] or nonce_count > cap
@@ -115,8 +128,9 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
                 ])
             except RuntimeError as error:
                 if first_round:
-                    raise LookupError from error
-                capped(error)
+                    nonce_failure(error)
+                    break
+                nonce_failure(error)
                 break
             except TimeoutError as error:
                 capped(error)
@@ -176,8 +190,6 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
             except (RuntimeError, TimeoutError) as error:
                 capped(error)
                 break
-    except LookupError:
-        _cant(state, NO_ARCHIVE)
     except TimeoutError as error:
         capped(error)
 
@@ -197,8 +209,10 @@ def solana_sent_transactions(call, wallet, deadline=None, state=None, cap=WALLET
 
     def request(method, params):
         if deadline is not None and clock() >= deadline:
+            state["budget_capped"] = True
             raise TimeoutError("wallet history deadline reached")
         if call_cap is not None and state["calls"] >= call_cap:
+            state["budget_capped"] = True
             raise TimeoutError("wallet history call cap reached")
         state["calls"] += 1
         return call(method, params)

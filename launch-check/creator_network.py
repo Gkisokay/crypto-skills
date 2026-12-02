@@ -1,5 +1,6 @@
 """Bounded creator fee-flow and funding-network checks."""
 import collections
+import threading
 import time
 
 import wallet_history
@@ -29,6 +30,7 @@ ROLE_GETTERS = {
 ROLE_GRANTED_TOPIC = "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d"
 ROLE_GRANTED_PREFIX = ROLE_GRANTED_TOPIC[:10]
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+WETH_WITHDRAWAL_TOPIC = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65"
 UNIVERSAL_ROUTERS = {
     "ethereum": {
         "0x66a9893cc07d91d95644aedd05d03f95e1dba8af",
@@ -82,14 +84,17 @@ class BudgetRpc:
         self.state = state
         self.clock = clock
         self.batch_size = getattr(rpc, "batch_size", 20)
+        self._lock = threading.Lock()
 
     def _take(self, count):
-        if self.clock() >= self.deadline:
-            raise TimeoutError("creator-network deadline reached")
-        if self.state["calls"] + count > self.call_cap:
-            self.state["capped"] = True
-            raise CallCapReached("creator-network call cap reached")
-        self.state["calls"] += count
+        with self._lock:
+            if self.clock() >= self.deadline:
+                self.state["capped"] = True
+                raise TimeoutError("creator-network deadline reached")
+            if self.state["calls"] + count > self.call_cap:
+                self.state["capped"] = True
+                raise CallCapReached("creator-network call cap reached")
+            self.state["calls"] += count
 
     def call(self, method, params, deadline=None):
         self._take(1)
@@ -106,8 +111,13 @@ class BudgetRpc:
         return self.rpc.call_once(method, params, deadline=self.deadline)
 
     def logs(self, flt, frm, to, cap=None):
-        self._take(1)
-        return self.rpc.logs(flt, frm, to, cap=cap)
+        try:
+            return self.rpc.logs(
+                flt, frm, to, cap=cap, deadline=self.deadline, charge=self._take,
+            )
+        except TimeoutError:
+            self.state["capped"] = True
+            raise
 
 
 def _blank():
@@ -147,7 +157,7 @@ def _amount(value):
 
 
 def _has_code(code):
-    return code not in (None, "", "0x", "0x0")
+    return code not in (None, "", "0x", "0x0") and not code.lower().startswith("0xef0100")
 
 
 def _eth_calls(rpc, calls, failures=None):
@@ -222,7 +232,8 @@ def _router_addresses(cc, chain):
     return routers - {None}
 
 
-def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code_cache=None):
+def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code_cache=None,
+                    trace_unavailable=None):
     destinations = list(dict.fromkeys(x for x in destinations if x))
     routers = routers or set()
     if not destinations:
@@ -250,7 +261,8 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
                 callers = {(trace.get("action") or {}).get("from") for trace in traces or []}
                 caller_count = len(callers - {None})
             except RuntimeError:
-                pass
+                if trace_unavailable is not None:
+                    trace_unavailable.add(destination)
         if destination in routers:
             label = "swap via router"
         elif destination == hop1:
@@ -271,7 +283,7 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
     return out
 
 
-def _claims(rpc, creator, transactions, unit, token=None, routers=None):
+def _claims(rpc, creator, transactions, unit, token=None, routers=None, failures=None):
     routers = routers or set()
     repeated = collections.Counter(
         row["to"] for row in transactions
@@ -289,15 +301,28 @@ def _claims(rpc, creator, transactions, unit, token=None, routers=None):
             ("eth_getTransactionReceipt", [row["hash"]]) for row in candidates
         ])
         creator_topic = "0x" + "00" * 12 + creator[2:]
-        candidates = [
-            row for row, receipt in zip(candidates, receipts)
-            if not any(
+        kept = []
+        for row, receipt in zip(candidates, receipts):
+            if receipt is None:
+                if failures is not None:
+                    failures.append(row)
+                continue
+            logs = receipt.get("logs") or []
+            if any(
+                (log.get("topics") or [""])[0].lower() == WETH_WITHDRAWAL_TOPIC
+                for log in logs
+                if log.get("topics")
+            ):
+                continue
+            if any(
                 len(log.get("topics") or []) >= 2
                 and (log["topics"][0] or "").lower() == TRANSFER_TOPIC
                 and (log["topics"][1] or "").lower() == creator_topic
-                for log in (receipt or {}).get("logs") or []
-            )
-        ]
+                for log in logs
+            ):
+                continue
+            kept.append(row)
+        candidates = kept
     if not candidates:
         return [], 0.0
     blocks = sorted({row["block"] for row in candidates})
@@ -409,6 +434,7 @@ def _read_contracts(rpc, candidates, network_labels, head):
                 "deployer": candidate.get("deployer"),
                 "deployer_label": candidate.get("deployer_label"),
                 "block": candidate["block"],
+                "deployment_block": candidate.get("deployment_block"),
                 "owner": owner,
                 "owner_label": network_labels.get(owner, "wallet") if owner else None,
                 "owner_in_network": owner in network_labels if owner else False,
@@ -457,14 +483,21 @@ def _read_contracts(rpc, candidates, network_labels, head):
                     role_hashes[(key[0], answer.lower())] = key[1]
 
             account_topics = ["0x" + "00" * 12 + wallet[2:] for wallet in network_labels]
-            log_filter = {
-                "address": timelocks[0] if len(timelocks) == 1 else timelocks,
-                "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
-            }
+            starts = collections.defaultdict(list)
+            for contract in timelocks:
+                candidate = candidates[contract]
+                starts[candidate.get("deployment_block", candidate["block"])].append(contract)
+            logs = []
             try:
-                logs, _ = rpc.logs(
-                    log_filter, min(candidate["block"] for candidate in candidates.values()), head,
-                )
+                for start in sorted(starts):
+                    contracts_at_start = starts[start]
+                    log_filter = {
+                        "address": (contracts_at_start[0] if len(contracts_at_start) == 1
+                                    else contracts_at_start),
+                        "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
+                    }
+                    part, _ = rpc.logs(log_filter, start, head)
+                    logs.extend(part)
             except (RuntimeError, TimeoutError) as error:
                 errors.append(error)
             else:
@@ -485,6 +518,14 @@ def _read_contracts(rpc, candidates, network_labels, head):
                         roles[contract][name].append(account)
                 for contract, contract_roles in roles.items():
                     details[contract]["roles"] = dict(contract_roles)
+                unchecked_starts = sorted({
+                    candidates[contract]["block"] for contract in timelocks
+                    if candidates[contract].get("deployment_block") is None
+                })
+                errors.extend(
+                    RuntimeError(f"roles granted before block {start} not checked")
+                    for start in unchecked_starts
+                )
 
     for detail in details.values():
         controllers = []
@@ -518,8 +559,29 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
     early_call_cap = int(CREATOR_NETWORK_CALL_CAP * (1 - CONTRACT_BUDGET_FRACTION))
     budget = BudgetRpc(rpc, fee_deadline, early_call_cap, result, clock)
     history_state = {"calls": 0, "capped": False, "cant_check": []}
+    contract_stage_reasons = []
+    trace_unavailable = set()
 
     def stage_error(stage, error):
+        if stage == "related/controlled contracts":
+            for reason in str(error).split(";"):
+                reason = reason.strip()
+                if "contract reads failed" in reason:
+                    count = reason.split()[0]
+                    reason = f"{count} contract read{'s' if count != '1' else ''} failed"
+                elif "token balance reads failed" in reason:
+                    count = reason.split()[0]
+                    reason = f"{count} token balance read{'s' if count != '1' else ''} failed"
+                elif "deadline reached" in reason:
+                    reason = "deadline reached"
+                elif "call cap reached" in reason:
+                    reason = "call cap reached"
+                if reason and reason not in contract_stage_reasons:
+                    contract_stage_reasons.append(reason)
+            prefix = "couldn't check related/controlled contracts"
+            result["cant_check"] = [note for note in result["cant_check"] if not note.startswith(prefix)]
+            result["cant_check"].append(f"{prefix} fully: " + "; ".join(contract_stage_reasons))
+            return
         note = f"couldn't check {stage}: {type(error).__name__}: {str(error)[:160]}"
         if note not in result["cant_check"]:
             result["cant_check"].append(note)
@@ -548,9 +610,22 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                     creator, budget, head, fee_deadline, history_state, cache, code_cache, result,
                     clock=clock,
                 )
+            else:
+                result["contract_histories_skipped"] += 1
+                result["cant_check"].append(
+                    "couldn't check creator wallet history because the creator is a contract"
+                )
+            receipt_failures = []
             claims, fees_claimed = _claims(
                 budget, creator, creator_txs, native_unit, token=token, routers=routers,
+                failures=receipt_failures,
             )
+            if receipt_failures:
+                count = len(receipt_failures)
+                result["cant_check"].append(
+                    f"couldn't check: {count} fee-claim candidate receipt"
+                    f"{'s were' if count != 1 else ' was'} unavailable"
+                )
             result["claims"] = claims
             result["fees_claimed"] = fees_claimed
             first_claim_block = min((row["block"] for row in claims), default=None)
@@ -561,6 +636,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
             ]
             profiles = _profile_labels(
                 cc, budget, [row["to"] for row in value_txs], hop1, hop2, early, routers, code_cache,
+                trace_unavailable,
             )
             for tx in value_txs:
                 profile = profiles[tx["to"]]
@@ -601,7 +677,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
         try:
             root_profiles = _profile_labels(
                 cc, budget, [wallet for wallet in (hop1, hop2) if wallet],
-                hop1, hop2, early, routers, code_cache,
+                hop1, hop2, early, routers, code_cache, trace_unavailable,
             )
             for wallet in (hop1, hop2):
                 if not wallet or wallet in known_infra:
@@ -621,7 +697,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
             )
             funded = list(dict.fromkeys(tx["to"] for tx in funding_txs))
             funded_profiles = _profile_labels(
-                cc, budget, funded, hop1, hop2, early, routers, code_cache,
+                cc, budget, funded, hop1, hop2, early, routers, code_cache, trace_unavailable,
             )
             for wallet in funded:
                 profile = funded_profiles[wallet]
@@ -648,6 +724,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                             if x.get("to") and x.get("value", 0) > 0]
                 next_profiles = _profile_labels(
                     cc, budget, [x["to"] for x in next_txs], hop1, hop2, early, routers, code_cache,
+                    trace_unavailable,
                 )
                 send["next_hop"] = [
                     {"to": x["to"], "amount": x["value"] / native_unit,
@@ -670,6 +747,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                 "deployer": deployer,
                 "deployer_label": _deployer_label(deployer, creator, hop1, hop2),
                 "block": block,
+                "deployment_block": block,
                 "nonce": nonce,
             })
         result["related_contracts_deployed"] = len(deployment_by_contract)
@@ -690,6 +768,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
             for contract, deployment in deployment_by_contract.items():
                 candidates[contract] = {
                     "block": deployment["block"],
+                    "deployment_block": deployment["deployment_block"],
                     "deployer": deployment["deployer"],
                     "deployer_label": deployment["deployer_label"],
                     "callers": [],
@@ -719,11 +798,17 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                 stage_error("related/controlled contracts", read_error)
 
             total_raw = int(total * token_unit)
+            balance_failures = []
             balances = _eth_calls(budget, [
                 (token, "0x70a08231" + "0" * 24 + row["address"][2:]) for row in selected
-            ]) if selected else []
+            ], balance_failures) if selected else []
             for detail, balance in zip(selected, balances):
-                detail["token_share"] = _int(balance or 0) / total_raw if total_raw else 0.0
+                detail["token_share"] = (
+                    _int(balance) / total_raw if balance is not None and total_raw else
+                    0.0 if balance is not None else None
+                )
+                if detail["token_share"] is None:
+                    continue
                 if detail["token_share"] > 0.05:
                     relationship = (
                         f"deployed by {detail['deployer_label']}" if detail.get("deployer")
@@ -733,9 +818,22 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                         f"Related contract {detail['address']}, {relationship}, holds "
                         f"{detail['token_share']:.1%} of this token's supply."
                     )
+            failed_balance_count = max(
+                len(balance_failures), sum(balance is None for balance in balances),
+            )
+            if failed_balance_count:
+                stage_error(
+                    "related/controlled contracts",
+                    RuntimeError(f"{failed_balance_count} token balance reads failed"),
+                )
         except Exception as error:
             stage_error("related/controlled contracts", error)
     finally:
+        if trace_unavailable:
+            result["cant_check"].append(
+                f"couldn't check whether {len(trace_unavailable)} contract destinations are busy contracts "
+                "(no trace_filter)"
+            )
         result["capped"] = result["capped"] or bool(history_state["capped"])
         result["cant_check"] += [x for x in history_state["cant_check"] if x not in result["cant_check"]]
         result["cant_check"] = list(dict.fromkeys(result["cant_check"]))
@@ -770,7 +868,7 @@ def add_solana_creator_network(cc, call, r, clock=time.monotonic):
         result["cant_check"].append(f"couldn't check: {type(error).__name__}: {str(error)[:160]}")
     finally:
         result["calls"] = state["calls"]
-        result["capped"] = bool(state["capped"])
+        result["capped"] = bool(state.get("budget_capped"))
         result["cant_check"] += [x for x in state["cant_check"] if x not in result["cant_check"]]
         result["seconds"] = round(max(clock() - started, 0.0), 3)
     return result
@@ -826,8 +924,6 @@ def card_lines(r):
             parts.append(f"{summary} ({detail})")
     if network.get("capped"):
         parts.append("wallet history or call budget capped")
-    if network.get("cant_check"):
-        parts.extend(network["cant_check"])
     if not parts:
         parts.append("no fee-flow or related-contract pattern found in the bounded history")
     return [f"Creator network ({status}): " + " · ".join(parts)]

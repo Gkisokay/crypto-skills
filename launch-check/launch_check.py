@@ -197,8 +197,12 @@ class Rpc:
         if wait > 0:
             time.sleep(wait)
 
-    def call(self, method, params, deadline=None):
+    def call(self, method, params, deadline=None, request_hook=None):
         for i in range(6):
+            if deadline is not None and MONO() >= deadline:
+                raise TimeoutError("RPC deadline reached")
+            if request_hook is not None:
+                request_hook(1)
             self._pace(1)
             d = self._request(self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, deadline=deadline)
             if "error" not in d:
@@ -276,11 +280,18 @@ class Rpc:
         with ThreadPoolExecutor(self.workers) as ex:
             return [x for part in ex.map(lambda p: self._batch(p, deadline=deadline), parts) for x in part]
 
-    def _range(self, flt, a, b, seen=None):
+    def _range(self, flt, a, b, seen=None, deadline=None, charge=None):
         if seen and seen[0] > seen[1]:
             return []  # past the caller's cap: logs() reports the scan as incomplete, so the rest isn't read
+        if deadline is not None and MONO() >= deadline:
+            raise TimeoutError("RPC deadline reached")
+        kwargs = {}
+        if deadline is not None:
+            kwargs["deadline"] = deadline
+        if charge is not None:
+            kwargs["request_hook"] = charge
         try:
-            got = self.call("eth_getLogs", [dict(flt, fromBlock=hex(a), toBlock=hex(b))])
+            got = self.call("eth_getLogs", [dict(flt, fromBlock=hex(a), toBlock=hex(b))], **kwargs)
         except RuntimeError as e:
             if b - a < 10:
                 raise
@@ -288,19 +299,24 @@ class Rpc:
             msg = str(e)
             if self._is_logs_range_error(msg):
                 self.chunk = min(self.chunk, max(mid - a + 1, 10))  # hard block-range caps should tune later spans
-            return self._range(flt, a, mid, seen) + self._range(flt, mid + 1, b, seen)
+            return self._range(flt, a, mid, seen, deadline, charge) + self._range(
+                flt, mid + 1, b, seen, deadline, charge
+            )
         if seen:
             seen[0] += len(got)
         return got
 
-    def logs(self, flt, frm, to, cap=None):
+    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None):
         """Logs from block frm to to, fetched in parallel waves; stops early once past cap."""
         spans = [(b, min(b + self.chunk - 1, to)) for b in range(frm, to + 1, self.chunk)]
         got = []
         seen = [0, cap] if cap else None  # [logs read so far, cap]
         with ThreadPoolExecutor(self.workers) as ex:
             for i in range(0, len(spans), self.workers * 2):
-                for part in ex.map(lambda ab: self._range(flt, *ab, seen), spans[i:i + self.workers * 2]):
+                for part in ex.map(
+                    lambda ab: self._range(flt, *ab, seen, deadline, charge),
+                    spans[i:i + self.workers * 2],
+                ):
                     got += part
                 if cap and len(got) > cap:
                     return got, False

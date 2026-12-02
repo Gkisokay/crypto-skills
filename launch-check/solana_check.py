@@ -421,6 +421,8 @@ def check_solana(cc, mint, m):
     ] + sol_checks["cant_check"] + hp_cant + ([m["copycat_cant_check"]] if m and m.get("copycat_cant_check") else [])
     r["cant_check"].extend(trap_cant_check)
     r["cant_check"] += [x for x in creator_cant if x not in r["cant_check"]]
+    creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
+    r["cant_check"] += [x for x in creator_network_cant if x not in r["cant_check"]]
     return r
 
 

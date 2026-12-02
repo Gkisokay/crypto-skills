@@ -1074,6 +1074,42 @@ class FirstFunders(unittest.TestCase):
 
 
 class LogRanges(unittest.TestCase):
+    def test_deadline_stops_split_log_requests(self):
+        ticks = iter((0, 0, 2, 2, 2, 2, 2, 2))
+        r = cc.Rpc("u", 100, 1)
+
+        def request(url, body, deadline=None):
+            flt = body["params"][0]
+            a, b = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
+            return ({"error": {"code": -32000, "message": "block range too large"}}
+                    if b - a + 1 > 10 else {"result": []})
+
+        r._request = request
+        with mock.patch.object(cc, "MONO", side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                r.logs({}, 0, 99, deadline=1)
+
+    def test_request_hook_stops_split_log_requests_at_call_cap(self):
+        r = cc.Rpc("u", 100, 1)
+
+        def request(url, body, deadline=None):
+            flt = body["params"][0]
+            a, b = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
+            return ({"error": {"code": -32000, "message": "block range too large"}}
+                    if b - a + 1 > 10 else {"result": []})
+
+        r._request = request
+        calls = []
+
+        def charge(count):
+            if len(calls) >= 3:
+                raise TimeoutError("call cap reached")
+            calls.append(count)
+
+        with self.assertRaisesRegex(TimeoutError, "call cap"):
+            r.logs({}, 0, 99, charge=charge)
+        self.assertEqual(calls, [1, 1, 1])
+
     def test_refused_range_shrinks_future_chunks(self):
         # Chainstack's free plan caps eth_getLogs at 100 blocks; the skill should settle on a size that works
         r = cc.Rpc("u", 10000, 1)
@@ -2654,6 +2690,40 @@ class ReportWording(unittest.TestCase):
                 mock.patch.object(cc, "gt_holders", return_value=None), \
                 mock.patch("contract_traps.check_contract_traps", return_value={"flags": [], "cant_check": []}):
             out = cc.finish(r, object(), r["address"], 1, 1, 0, None, 1)
+
+        self.assertEqual(out["cant_check"].count(note), 1)
+
+    def test_solana_check_merges_creator_network_cant_check_notes(self):
+        import creator_network
+        import solana_check as sc
+
+        note = "couldn't check on Solana: related contracts, funder hops"
+
+        class Rpc:
+            url = "test"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def call(self, method, params):
+                if method == "getAccountInfo":
+                    return {"value": {"data": {"parsed": {"info": {"supply": "1", "decimals": 0}}}}}
+                if method == "getTokenLargestAccounts":
+                    return {"value": []}
+                if method == "getMultipleAccounts":
+                    return {"value": []}
+                raise AssertionError((method, params))
+
+        with mock.patch.object(cc, "Rpc", Rpc), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(sc, "launch_sigs", return_value=([], False)), \
+                mock.patch.object(sc.solana_traps, "mint_trap_findings", return_value=([], [], [])), \
+                mock.patch.object(sc.holder_patterns, "solana_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(creator_network, "add_solana_creator_network") as add_network:
+            add_network.side_effect = lambda module, call, report: report.update(
+                creator_network={"cant_check": [note]}
+            )
+            out = sc.check_solana(cc, "Mint", None)
 
         self.assertEqual(out["cant_check"].count(note), 1)
 

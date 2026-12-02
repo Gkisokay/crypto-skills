@@ -154,6 +154,54 @@ class EvmWalletHistory(unittest.TestCase):
         self.assertIsNone(got[0]["creates"])
         self.assertTrue(state["capped"])
 
+    def test_missing_transaction_for_pinned_nonce_is_reported(self):
+        class MissingRpc(self.Rpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getBlockByNumber":
+                    block = int(params[0], 16)
+                    return {"timestamp": hex(block), "transactions": []}
+                return super().call(method, params, deadline=deadline)
+
+        state = {}
+        self.assertEqual(wallet_history.evm_sent_transactions(MissingRpc([10]), self.WALLET, state=state), [])
+        self.assertTrue(any("pinned nonce" in note for note in state["cant_check"]))
+
+    def test_later_pruned_round_returns_pinned_rows_with_note(self):
+        class PrunedRpc(self.Rpc):
+            def __init__(self):
+                super().__init__([1, 10], head=10)
+                self.historical_batches = 0
+
+            def batch(self, calls, deadline=None):
+                if any(method == "eth_getTransactionCount" and params[1] != "latest"
+                       for method, params in calls):
+                    self.historical_batches += 1
+                    if self.historical_batches == 2:
+                        raise RuntimeError("historical state unavailable")
+                return super().batch(calls, deadline=deadline)
+
+        state = {}
+        got = wallet_history.evm_sent_transactions(PrunedRpc(), self.WALLET, state=state)
+        self.assertEqual([row["nonce"] for row in got], [0])
+        self.assertTrue(any("historical state unavailable" in note for note in state["cant_check"]))
+
+    def test_type_error_is_not_retried_without_deadline(self):
+        class TypeErrorRpc(self.Rpc):
+            def __init__(self):
+                super().__init__([10])
+                self.latest_calls = 0
+
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionCount" and params[1] == "latest":
+                    self.latest_calls += 1
+                    raise TypeError("bad params")
+                return super().call(method, params, deadline=deadline)
+
+        rpc = TypeErrorRpc()
+        with self.assertRaises(TypeError):
+            wallet_history.evm_sent_transactions(rpc, self.WALLET, head=100)
+        self.assertEqual(rpc.latest_calls, 1)
+
 
 class SolanaWalletHistory(unittest.TestCase):
     WALLET = "Creator11111111111111111111111111111111111"
@@ -191,6 +239,25 @@ class SolanaWalletHistory(unittest.TestCase):
         self.assertTrue(state["capped"])
         self.assertEqual(state["calls"], 41)
         self.assertEqual(len(calls), 41)
+
+    def test_timeout_returns_rows_already_read_with_note(self):
+        def call(method, params):
+            if method == "getSignaturesForAddress":
+                return [{"signature": "sig1"}, {"signature": "sig2"}]
+            if params[0] == "sig2":
+                raise TimeoutError("deadline reached")
+            return {
+                "slot": 1,
+                "transaction": {"message": {"accountKeys": [
+                    {"pubkey": self.WALLET, "signer": True},
+                ], "instructions": []}},
+                "meta": {"preBalances": [10], "postBalances": [9]},
+            }
+
+        state = {}
+        got = wallet_history.solana_sent_transactions(call, self.WALLET, state=state)
+        self.assertEqual([row["signature"] for row in got], ["sig1"])
+        self.assertTrue(any("deadline reached" in note for note in state["cant_check"]))
 
 
 if __name__ == "__main__":

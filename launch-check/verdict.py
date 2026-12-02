@@ -22,7 +22,7 @@ RULES = [
     Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),
     Rule("BUNDLE", r"^likely bundle:|^early group:|of supply in the first .+ of trading", 3, "a group of wallets took a large share at launch"),
     Rule("SERIAL_NET", r"^serial launcher:", 3, "a launch funding source is linked to other token launches"),
-    Rule("CREATOR_FEES_TO_FUNDERS", r"^the creator sent .+ of claimed fees back to its funding wallets", 3,
+    Rule("CREATOR_FEES_TO_FUNDERS", r"^the creator sent .+ to its funding wallets after claiming .+ in fees", 3,
          "the creator sent claimed fees back to its funding wallets"),
     Rule("SELF_SEED", r"^the creator's funder(?:'s funder| and its funder)? also funded", 3,
          "the creator's funding side also funded the launch crowd"),

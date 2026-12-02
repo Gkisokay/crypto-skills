@@ -107,12 +107,12 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
 - **Creator exit and history:** when the creator wallet sold or moved its tokens after launch (seconds after is the
   pattern to lead with; on EVM a move to another wallet under 1% of supply is only a note), and how many other coins it launched and where they are now. History stops at a time budget,
   so a serial launcher shows "at least" a number.
-- **Creator network:** the always-on card reads the newest 40 sent transactions per wallet, with one extra hop for a
-  fresh recipient. It looks for repeated fee-claim calls, claimed fees sent back to creator or early-buyer funders,
+- **Creator network:** the always-on card reads the newest 40 sent transactions for the creator and its first two
+  funder hops, and the newest 20 for up to six funded wallets, with one extra hop. It looks for repeated fee-claim calls, claimed fees sent back to creator or early-buyer funders,
   and contracts deployed or controlled by the funding network, including owner and OpenZeppelin timelock roles when
   readable.
-  The whole card has a 90-second budget and stops at 2,500 EVM RPC calls or 80 Solana RPC calls; the card prints the
-  budget and actual use. EVM history requires archive nonce state. A bridge/relay/exchange label is a traffic
+  The whole card has a 150-second budget and stops at 6,000 EVM RPC calls or 80 Solana RPC calls, so it can add up to
+  150 seconds to an EVM report; the card prints the budget and actual use. EVM history requires archive nonce state. A bridge/relay/exchange label is a traffic
   heuristic, not a verified identity.
 - **Contract traps (EVM):** a simulated sell that reverts (honeypot) or loses a measured share (sell tax), and owner
   functions that can mint, blacklist or pause. Lead with a failed sell. **Token traps (Solana):** mint or freeze

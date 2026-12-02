@@ -40,18 +40,12 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
     def call(method, params):
         check_time()
         state["calls"] += 1
-        try:
-            return rpc.call(method, params, deadline=deadline)
-        except TypeError:
-            return rpc.call(method, params)
+        return rpc.call(method, params, deadline=deadline)
 
     def batch(calls):
         check_time()
         state["calls"] += len(calls)
-        try:
-            return rpc.batch(calls, deadline=deadline)
-        except TypeError:
-            return rpc.batch(calls)
+        return rpc.batch(calls, deadline=deadline)
 
     rows = {}
 
@@ -122,7 +116,8 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
             except RuntimeError as error:
                 if first_round:
                     raise LookupError from error
-                raise
+                capped(error)
+                break
             except TimeoutError as error:
                 capped(error)
                 break
@@ -149,6 +144,7 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
             hit = next((tx for tx in block_row.get("transactions", [])
                         if (tx.get("from") or "").lower() == wallet and _int(tx.get("nonce")) == nonce), None)
             if hit is None:
+                _cant(state, "couldn't check: transaction for a pinned nonce was missing from its block")
                 return
             input_data = hit.get("input") or "0x"
             row = {
@@ -203,10 +199,10 @@ def solana_sent_transactions(call, wallet, deadline=None, state=None, cap=WALLET
         state["calls"] += 1
         return call(method, params)
 
+    rows = []
     try:
         sigs = request("getSignaturesForAddress", [wallet, {"limit": cap + 1}]) or []
         state["capped"] = state["capped"] or len(sigs) > cap
-        rows = []
         opts = {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}
         for sig in sigs[:cap]:
             tx = request("getTransaction", [sig["signature"], opts])
@@ -255,4 +251,4 @@ def solana_sent_transactions(call, wallet, deadline=None, state=None, cap=WALLET
         return rows
     except TimeoutError as error:
         _cant(state, f"couldn't check: {error}")
-        return []
+        return rows

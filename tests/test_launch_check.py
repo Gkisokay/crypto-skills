@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import launch_check as cc  # noqa: E402
@@ -338,7 +339,7 @@ class NoArchive(unittest.TestCase):
     """publicnode Base/BNB without a token (Nov 11): an old token's first pool is past the RPC's recent state."""
 
     def setUp(self):
-        self._saved = cc.Rpc, cc.market, cc.gt_holders
+        self._saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
 
         class FakeRpc:
             url = "https://base-rpc.publicnode.com"
@@ -365,9 +366,10 @@ class NoArchive(unittest.TestCase):
         cc.market = lambda addr, chain: ("base", {"symbol": "OLD", "price": 1.0, "liquidity": 1.0, "dex_fdv": 1.0,
                                                  "first_pair_ts": 1, "pairs": []})
         cc.gt_holders = lambda chain, addr: None
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
 
     def tearDown(self):
-        cc.Rpc, cc.market, cc.gt_holders = self._saved
+        cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = self._saved
 
     def test_old_token_reports_failed_automatic_attempt(self):
         r = cc.check("0x" + "ab" * 20, "base", any_age=None)
@@ -382,7 +384,7 @@ class NoArchive(unittest.TestCase):
 
 class AgeGate(unittest.TestCase):
     def setUp(self):
-        self._saved = cc.Rpc, cc.market, cc.gt_holders
+        self._saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
         made = []
 
         class FakeRpc:
@@ -426,10 +428,11 @@ class AgeGate(unittest.TestCase):
         cc.market = lambda addr, chain: ("base", {"symbol": "OLD", "price": 1.0, "liquidity": 1.0, "dex_fdv": 1.0,
                                                    "first_pair_ts": 2_000_000 - 16 * 86400, "pairs": [], "pairs_any": [], "pair_liquidity": {}})
         cc.gt_holders = lambda chain, addr: None
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         self.made = made
 
     def tearDown(self):
-        cc.Rpc, cc.market, cc.gt_holders = self._saved
+        cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = self._saved
 
     def test_old_coin_skips_launch_checks_without_log_scans(self):
         r = cc.check("0x" + "ab" * 20, "base", any_age=False)
@@ -459,6 +462,7 @@ class AnyAge(unittest.TestCase):
         self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
                         (serial_launcher, "check", serial_launcher.check),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
+                        (cc.copycat, "find_copycat_flag", cc.copycat.find_copycat_flag),
                         (cc.holder_patterns, "evm_holder_pattern_flags", cc.holder_patterns.evm_holder_pattern_flags),
                         (contract_traps, "check_contract_traps", contract_traps.check_contract_traps)]
         made = []
@@ -541,6 +545,7 @@ class AnyAge(unittest.TestCase):
                     "traced": 0, "total": 0, "partial": False, "provider": "fake", "cached": 0}
         ) or []
         snipers.evm_wallet_profiles = lambda rpc, wallets: {}
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         cc.holder_patterns.evm_holder_pattern_flags = lambda *a, **k: ([], [])
         contract_traps.check_contract_traps = lambda *a, **k: {}
         self.made = made
@@ -678,6 +683,7 @@ class SwapSourcedBuyers(unittest.TestCase):
                                                           "lp_control_v4", "liquidity_pulls")]
         self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
+                        (cc.copycat, "find_copycat_flag", cc.copycat.find_copycat_flag),
                         (cc.holder_patterns, "evm_holder_pattern_flags", cc.holder_patterns.evm_holder_pattern_flags),
                         (contract_traps, "check_contract_traps", contract_traps.check_contract_traps)]
         cc.gt_holders = lambda chain, addr: None
@@ -687,6 +693,7 @@ class SwapSourcedBuyers(unittest.TestCase):
         cc.liquidity_pulls = lambda *a, **k: []
         creator.add_evm_creator_checks = lambda *a, **k: []
         snipers.evm_wallet_profiles = lambda rpc, wallets: {}
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         cc.holder_patterns.evm_holder_pattern_flags = lambda *a, **k: ([], [])
         contract_traps.check_contract_traps = lambda *a, **k: {}
 
@@ -889,7 +896,7 @@ class MintMissingRugChecks(unittest.TestCase):
         pool = "0x" + "cd" * 20
         wallet = "0x" + "11" * 20
         wbnb = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
-        saved = cc.Rpc, cc.market, cc.gt_holders
+        saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
 
         class FakeRpc:
             url = "https://bsc-rpc.publicnode.com"
@@ -971,10 +978,11 @@ class MintMissingRugChecks(unittest.TestCase):
                                           "first_pair_ts": 2_700_000, "pairs": [pool], "pairs_any": [pool],
                                           "pair_liquidity": {pool: 23500.0}})
         cc.gt_holders = lambda c, a: None
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         try:
             r = cc.check(token, "bsc")
         finally:
-            cc.Rpc, cc.market, cc.gt_holders = saved
+            cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = saved
         self.assertTrue(any("Couldn't find the mint within 7 days" in n for n in r["notes"]), r["notes"])
         self.assertTrue(any("Liquidity can be pulled: wallet " + wallet in f for f in r["flags"]), r["flags"])
         self.assertTrue(any("Liquidity pulled: Wallet " + wallet in f and "50 WBNB" in f for f in r["flags"]), r["flags"])
@@ -2618,6 +2626,19 @@ class ReportWording(unittest.TestCase):
         low = self.fdv_flag(4_400_000, 17_500_000)[0]
         self.assertNotIn("burned", low)
         self.assertIn("smaller supply", low)
+
+    def test_creator_network_gets_native_unit_separately_from_nine_decimal_token(self):
+        import creator_network
+
+        r = {"address": "0x" + "ab" * 20, "chain": "base", "notes": [], "supply": {}, "market": {}}
+        with mock.patch.object(creator_network, "add_evm_creator_network") as add_network, \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch("contract_traps.check_contract_traps", return_value={"flags": [], "cant_check": []}):
+            cc.finish(r, object(), r["address"], 10**9, 1_000, 0, None, 1)
+
+        self.assertEqual(add_network.call_args.args[5:7], (10**9, 1_000))
+        self.assertEqual(add_network.call_args.kwargs["native_unit"], 10**18)
 
 
 if __name__ == "__main__":

@@ -1433,7 +1433,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     scan_from = t0 if t0 is not None else rug_from
     if "creator_network" not in r:
         creator_network_checks.add_evm_creator_network(
-            sys.modules[__name__], rpc, r, addr, head, unit, total,
+            sys.modules[__name__], rpc, r, addr, head, unit, total, native_unit=10**18,
         )
     h = {}
     replay_bal = None

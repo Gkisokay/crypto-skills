@@ -70,9 +70,10 @@ It will never tell you a coin is "safe". The best it can say is that these check
 - Fake volume (a few wallets trading back and forth): planned for v2.1.
 - Who is behind a wallet. A "person" is any plain wallet, which can be a bot or an exchange; smart-contract wallets
   (Safe, Coinbase Smart Wallet) are labeled "contract".
-- Creator-network history is capped at the newest 40 sent transactions per wallet and one extra hop from a fresh
-  recipient. It has one 90-second budget per report and stops at 2,500 EVM RPC calls or 80 Solana RPC calls. EVM history
-  needs an archive RPC with historical nonce state; without it the card says it couldn't check. Labels such as
+- Creator-network history is capped at the newest 40 sent transactions for the creator and its first two funder hops,
+  the newest 20 for up to six funded wallets, and one extra hop from those wallets. It has one 150-second budget per
+  report and stops at 6,000 EVM RPC calls or 80 Solana RPC calls, so it can add up to 150 seconds to an EVM report.
+  EVM history needs an archive RPC with historical nonce state; without it the card says it couldn't check. Labels such as
   "likely a bridge, relay or exchange" are transaction-count heuristics, not verified identities.
 
 Check those separately before you buy. Every report ends with a "Couldn't check" list.

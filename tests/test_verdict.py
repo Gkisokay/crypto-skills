@@ -78,7 +78,7 @@ class VerdictRules(unittest.TestCase):
 
     def test_fee_return_is_severity_three_after_bundle_and_serial(self):
         creator_fees = (
-            "The creator sent 66.7 HYPE of claimed fees back to its funding wallets "
+            "The creator sent 66.7 HYPE to its funding wallets after claiming 30 HYPE in fees "
             "(60 HYPE to 0x" + "ab" * 20 + ", 6.7 HYPE to 0x" + "cd" * 20 + ")."
         )
         serial = "Serial launcher: a funding source sent funds to wallets that deployed 4 token contracts in 30 d (3 in 7 d)"

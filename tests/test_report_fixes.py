@@ -53,8 +53,9 @@ class ReportFixes(unittest.TestCase):
 
     def test_finish_adds_flag_codes_without_changing_text(self):
         d = self.load()
-        saved = cc.flags
+        saved = cc.flags, cc.gt_holders
         cc.flags = lambda r: list(d["flags"])
+        cc.gt_holders = lambda chain, address: None
 
         class FakeRpc:
             def batch(self, calls):
@@ -70,7 +71,7 @@ class ReportFixes(unittest.TestCase):
             }
             out = cc.finish(r, FakeRpc(), r["address"], 1, 1000, 0, None, 200, logs=[])
         finally:
-            cc.flags = saved
+            cc.flags, cc.gt_holders = saved
         self.assertEqual(out["flags"], d["flags"])
         self.assertEqual([x["code"] for x in out["flag_codes"]], ["LP_CAN_PULL", "TOP10_PEOPLE"])
         self.assertEqual([x["text"] for x in out["flag_codes"]], d["flags"])

@@ -8,11 +8,13 @@ import wallet_history
 CREATOR_NETWORK_SECONDS = 150
 CREATOR_NETWORK_CALL_CAP = 6_000
 SOLANA_CREATOR_NETWORK_CALL_CAP = 80
-RELATED_WALLETS_CAP = 12
+RELATED_WALLETS_CAP = 6
 RELATED_DETAIL_CAP = 12
+FUNDED_WALLET_TX_CAP = 20
 MANY_CALLERS = 20
 ETH_CALL_GAS = "0x1c9c380"
-WALLET_SCAN_BUDGET_FRACTION = 0.6
+FEE_FLOW_BUDGET_FRACTION = 0.35
+FUNDED_SCAN_BUDGET_FRACTION = 0.35
 OWNER = "0x8da5cb5b"
 PENDING_OWNER = "0xe30c3978"
 GET_MIN_DELAY = "0xf27a0c92"
@@ -25,6 +27,37 @@ ROLE_GETTERS = {
 }
 ROLE_GRANTED_TOPIC = "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d"
 ROLE_GRANTED_PREFIX = ROLE_GRANTED_TOPIC[:10]
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+UNIVERSAL_ROUTERS = {
+    "ethereum": {
+        "0x66a9893cc07d91d95644aedd05d03f95e1dba8af",
+        "0x4c82d1fbfe28c977cbb58d8c7ff8fcf9f70a2cca",
+        "0x23617e59a5925b2a4bf75d73ff6711cd0b29de85",
+        "0xab863e752bf67d8dcdd929eaae9be9dc83fb3bbb",
+    },
+    "base": {
+        "0x6ff5693b99212da76ad316178a184ab56d299b43",
+        "0xfdf682f51fe81aa4898f0ae2163d8a55c127fbc7",
+        "0xd6145b2d3f379919e8cdeda7b97e37c4b2ca9c40",
+    },
+    "bsc": {
+        "0x1906c1d672b88cd1b9ac7593301ca990f94eae07",
+        "0x8b844f885672f333bc0042cb669255f93a4c1e6b",
+        "0xdc264714f68d84cf29bc605589405e78bdbe7c9f",
+    },
+    "robinhood": {
+        "0x8876789976decbfcbbbe364623c63652db8c0904",
+        "0x204faca1764b154221e35c0d20abb3c525710498",
+    },
+    "elysium": {
+        "0x1b341fdd55d56f8e08409a2c25ddfad93eb03c1a",
+        "0xa13f7611115752deb2b13813bdde16a5073e4b45",
+    },
+    "hyperevm": {
+        "0x9afe3c497e19501db228f28cdbdd29bc98f65dba",
+        "0xed270a1bcdc63cf1356d695e7f40961d4819d6bf",
+    },
+}
 NATIVE = {
     "ethereum": "ETH",
     "base": "ETH",
@@ -59,17 +92,11 @@ class BudgetRpc:
 
     def call(self, method, params, deadline=None):
         self._take(1)
-        try:
-            return self.rpc.call(method, params, deadline=min(deadline or self.deadline, self.deadline))
-        except TypeError:
-            return self.rpc.call(method, params)
+        return self.rpc.call(method, params, deadline=min(deadline or self.deadline, self.deadline))
 
     def batch(self, calls, deadline=None):
         self._take(len(calls))
-        try:
-            return self.rpc.batch(calls, deadline=min(deadline or self.deadline, self.deadline))
-        except TypeError:
-            return self.rpc.batch(calls)
+        return self.rpc.batch(calls, deadline=min(deadline or self.deadline, self.deadline))
 
     def call_once(self, method, params):
         self._take(1)
@@ -123,24 +150,33 @@ def _eth_calls(rpc, calls):
         ("eth_call", [{"to": to, "data": data, "gas": ETH_CALL_GAS}, "latest"])
         for to, data in calls
     ]
-    try:
-        return rpc.batch(batch)
-    except RuntimeError:
-        answers = []
-        for item in batch:
+    answers = []
+    size = max(getattr(rpc, "batch_size", 20), 1)
+    for offset in range(0, len(batch), size):
+        part = batch[offset:offset + size]
+        try:
+            answers.extend(rpc.batch(part))
+            continue
+        except RuntimeError:
+            pass
+        for item in part:
             try:
                 answer = rpc.batch([item])
             except RuntimeError:
                 answer = []
             answers.append(answer[0] if answer else None)
-        return answers
+    return answers
 
 
 def _codes(rpc, addresses, cache):
     addresses = list(dict.fromkeys(address for address in addresses if address))
     missing = [address for address in addresses if address not in cache]
     if missing:
-        answers = rpc.batch([("eth_getCode", [address, "latest"]) for address in missing])
+        answers = []
+        size = max(getattr(rpc, "batch_size", 20), 1)
+        calls = [("eth_getCode", [address, "latest"]) for address in missing]
+        for offset in range(0, len(calls), size):
+            answers.extend(rpc.batch(calls[offset:offset + size]))
         cache.update(zip(missing, (answer or "0x" for answer in answers)))
     return {address: cache[address] for address in addresses}
 
@@ -165,7 +201,7 @@ def _labels(r):
 def _router_addresses(cc, chain):
     import contract_traps
 
-    routers = {contract_traps.ROUTER_BY_CHAIN.get(chain)}
+    routers = {contract_traps.ROUTER_BY_CHAIN.get(chain)} | UNIVERSAL_ROUTERS.get(chain, set())
     for registry_name in ("LABELS", "KNOWN_INFRA"):
         registry = getattr(cc, registry_name, {})
         entries = registry.get(chain, registry) if isinstance(registry, dict) else {}
@@ -206,7 +242,7 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
                 }])
                 callers = {(trace.get("action") or {}).get("from") for trace in traces or []}
                 caller_count = len(callers - {None})
-            except RuntimeError:
+            except (RuntimeError, TimeoutError):
                 pass
         if destination in routers:
             label = "swap via router"
@@ -216,11 +252,11 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
             label = "funder's funder (hop2)"
         elif destination in early:
             label = "early-buyer funder"
-        elif nonce >= cc.EXCHANGE_NONCE or caller_count is not None and caller_count > MANY_CALLERS:
+        elif nonce >= cc.EXCHANGE_NONCE or caller_count is not None and caller_count >= MANY_CALLERS:
             label = "likely a bridge, relay or exchange"
         elif nonce <= 5 and code in ("0x", None):
             label = "fresh wallet"
-        elif nonce >= cc.EXCHANGE_NONCE or code not in ("0x", None) and nonce >= cc.BUSY_NONCE:
+        elif code not in ("0x", None) and nonce >= cc.BUSY_NONCE:
             label = "likely a bridge, relay or exchange"
         else:
             label = "wallet" if code in ("0x", None) else "contract"
@@ -228,11 +264,34 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
     return out
 
 
-def _claims(rpc, creator, transactions, unit):
+def _claims(rpc, creator, transactions, unit, token=None, routers=None):
+    routers = routers or set()
     repeated = collections.Counter(
-        row["to"] for row in transactions if row.get("to") and not row.get("value")
+        row["to"] for row in transactions
+        if row.get("to") and row["to"] not in routers and not row.get("value")
     )
-    candidates = [row for row in transactions if row.get("to") and not row.get("value") and repeated[row["to"]] >= 2]
+    candidates = [
+        row for row in transactions
+        if row.get("to") and row["to"] not in routers and not row.get("value")
+        and repeated[row["to"]] >= 2
+    ]
+    if not candidates:
+        return [], 0.0
+    if token:
+        receipts = rpc.batch([
+            ("eth_getTransactionReceipt", [row["hash"]]) for row in candidates
+        ])
+        creator_topic = "0x" + "00" * 12 + creator[2:]
+        candidates = [
+            row for row, receipt in zip(candidates, receipts)
+            if not any(
+                (log.get("address") or "").lower() == token
+                and len(log.get("topics") or []) >= 2
+                and (log["topics"][0] or "").lower() == TRANSFER_TOPIC
+                and (log["topics"][1] or "").lower() == creator_topic
+                for log in (receipt or {}).get("logs") or []
+            )
+        ]
     if not candidates:
         return [], 0.0
     blocks = sorted({row["block"] for row in candidates})
@@ -261,7 +320,8 @@ def _claims(rpc, creator, transactions, unit):
     return claims, sum(rises[block] for block in counted) / unit
 
 
-def _history(wallet, rpc, head, deadline, history_state, cache, code_cache, result):
+def _history(wallet, rpc, head, deadline, history_state, cache, code_cache, result,
+             cap=wallet_history.WALLET_TX_CAP):
     if not wallet:
         return []
     if wallet not in cache:
@@ -271,7 +331,7 @@ def _history(wallet, rpc, head, deadline, history_state, cache, code_cache, resu
             result["contract_histories_skipped"] += 1
             return cache[wallet]
         cache[wallet] = wallet_history.evm_sent_transactions(
-            rpc, wallet, head=head, deadline=deadline, state=history_state,
+            rpc, wallet, head=head, deadline=deadline, state=history_state, cap=cap,
         )
     return cache[wallet]
 
@@ -314,6 +374,103 @@ def _called_contracts(rpc, histories, token, routers, code_cache):
         contract: candidate for contract, candidate in candidates.items()
         if _has_code(codes[contract])
     }
+
+
+def _read_contracts(rpc, candidates, network_labels, head):
+    details = {}
+    contracts = list(candidates)
+    per_batch = max(getattr(rpc, "batch_size", 20) // 3, 1)
+    for offset in range(0, len(contracts), per_batch):
+        part = contracts[offset:offset + per_batch]
+        calls = [
+            (contract, selector)
+            for contract in part
+            for selector in (OWNER, PENDING_OWNER, GET_MIN_DELAY)
+        ]
+        try:
+            answers = _eth_calls(rpc, calls)
+        except (RuntimeError, TimeoutError) as error:
+            return details, error
+        for index, contract in enumerate(part):
+            owner = _address(answers[index * 3])
+            pending_owner = _address(answers[index * 3 + 1])
+            delay_answer = answers[index * 3 + 2]
+            min_delay = _int(delay_answer) if delay_answer not in (None, "0x") else None
+            candidate = candidates[contract]
+            details[contract] = {
+                "address": contract,
+                "deployer": candidate.get("deployer"),
+                "deployer_label": candidate.get("deployer_label"),
+                "block": candidate["block"],
+                "owner": owner,
+                "owner_label": network_labels.get(owner, "wallet") if owner else None,
+                "owner_in_network": owner in network_labels if owner else False,
+                "pending_owner": pending_owner,
+                "min_delay": min_delay,
+                "roles": {},
+                "token_share": 0.0,
+                "called_by": candidate.get("callers", []),
+                "found_by": ["deployed by"] if candidate.get("deployer") else [],
+            }
+
+    timelocks = [contract for contract in contracts if contract in details
+                 and details[contract]["min_delay"] is not None]
+    role_hashes = {}
+    if timelocks:
+        role_calls = []
+        role_keys = []
+        for contract in timelocks:
+            for name, selector in ROLE_GETTERS.items():
+                role_calls.append((contract, selector))
+                role_keys.append((contract, name))
+        try:
+            role_answers = _eth_calls(rpc, role_calls)
+        except (RuntimeError, TimeoutError) as error:
+            return details, error
+        for key, answer in zip(role_keys, role_answers):
+            if isinstance(answer, str) and len(answer) == 66:
+                role_hashes[(key[0], answer.lower())] = key[1]
+
+        account_topics = ["0x" + "00" * 12 + wallet[2:] for wallet in network_labels]
+        log_filter = {
+            "address": timelocks[0] if len(timelocks) == 1 else timelocks,
+            "fromBlock": "0x0",
+            "toBlock": hex(head),
+            "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
+        }
+        try:
+            logs = rpc.call("eth_getLogs", [log_filter]) or []
+        except (RuntimeError, TimeoutError) as error:
+            return details, error
+        roles = collections.defaultdict(lambda: collections.defaultdict(list))
+        for log in logs:
+            contract = (log.get("address") or (timelocks[0] if len(timelocks) == 1 else "")).lower()
+            topics = log.get("topics") or []
+            if (contract not in details or len(topics) < 3
+                    or not topics[0].lower().startswith(ROLE_GRANTED_PREFIX)):
+                continue
+            account = _address(topics[2])
+            if account not in network_labels:
+                continue
+            name = role_hashes.get((contract, topics[1].lower()), topics[1].lower())
+            if account not in roles[contract][name]:
+                roles[contract][name].append(account)
+        for contract, contract_roles in roles.items():
+            details[contract]["roles"] = dict(contract_roles)
+
+    for detail in details.values():
+        controllers = []
+        for account in (detail["owner"], detail["pending_owner"]):
+            if account in network_labels and account not in controllers:
+                controllers.append(account)
+        for holders in detail["roles"].values():
+            for account in holders:
+                if account not in controllers:
+                    controllers.append(account)
+        if controllers:
+            detail["controlled_by"] = controllers
+            detail["found_by"].append("controlled by")
+    return details, None
 
 
 def _controlled_contracts(rpc, candidates, network_labels, head):
@@ -421,7 +578,15 @@ def _contract_details(rpc, contract, token, total_raw, deployer, deployer_label,
         if isinstance(answer, str) and len(answer) == 66:
             role_hashes[answer.lower()] = name
     roles = collections.defaultdict(list)
-    logs = rpc.call("eth_getLogs", [{"address": contract, "fromBlock": hex(block), "toBlock": hex(head)}])
+    logs = []
+    if min_delay is not None:
+        try:
+            logs = rpc.call("eth_getLogs", [{
+                "address": contract, "fromBlock": hex(block), "toBlock": hex(head),
+                "topics": [ROLE_GRANTED_TOPIC],
+            }])
+        except (RuntimeError, TimeoutError):
+            logs = []
     for log in logs or []:
         topics = log.get("topics") or []
         if len(topics) < 3 or not topics[0].lower().startswith(ROLE_GRANTED_PREFIX):
@@ -449,13 +614,15 @@ def _contract_details(rpc, contract, token, total_raw, deployer, deployer_label,
     }
 
 
-def add_evm_creator_network(cc, rpc, r, token, head, unit, total, clock=time.monotonic):
+def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=time.monotonic,
+                            native_unit=10**18):
     started = clock()
     result = _blank()
     r["creator_network"] = result
     deadline = started + CREATOR_NETWORK_SECONDS
-    wallet_deadline = started + CREATOR_NETWORK_SECONDS * WALLET_SCAN_BUDGET_FRACTION
-    budget = BudgetRpc(rpc, deadline, CREATOR_NETWORK_CALL_CAP, result, clock)
+    fee_deadline = started + CREATOR_NETWORK_SECONDS * FEE_FLOW_BUDGET_FRACTION
+    funded_deadline = fee_deadline + CREATOR_NETWORK_SECONDS * FUNDED_SCAN_BUDGET_FRACTION
+    budget = BudgetRpc(rpc, fee_deadline, CREATOR_NETWORK_CALL_CAP, result, clock)
     history_state = {"calls": 0, "capped": False, "cant_check": []}
 
     def stage_error(stage, error):
@@ -470,7 +637,9 @@ def add_evm_creator_network(cc, rpc, r, token, head, unit, total, clock=time.mon
                 result["cant_check"].append("couldn't check: creator wallet was not found")
                 return result
             hop1, hop2, early = _labels(r)
-            routers = _router_addresses(cc, r.get("chain"))
+            chain = r.get("chain")
+            routers = _router_addresses(cc, chain)
+            known_infra = cc.KNOWN_INFRA.get(chain, {})
             cache = {}
             code_cache = {}
         except Exception as error:
@@ -478,20 +647,17 @@ def add_evm_creator_network(cc, rpc, r, token, head, unit, total, clock=time.mon
             return result
 
         creator_txs = []
-        try:
-            creator_txs = _history(
-                creator, budget, head, wallet_deadline, history_state, cache, code_cache, result,
-            )
-            claims, fees_claimed = _claims(budget, creator, creator_txs, unit)
-            result["claims"] = claims
-            result["fees_claimed"] = fees_claimed
-        except Exception as error:
-            cache.setdefault(creator, creator_txs)
-            stage_error("fee claims", error)
-
         value_txs = []
         try:
-            first_claim_block = min((row["block"] for row in result["claims"]), default=None)
+            creator_txs = _history(
+                creator, budget, head, fee_deadline, history_state, cache, code_cache, result,
+            )
+            claims, fees_claimed = _claims(
+                budget, creator, creator_txs, native_unit, token=token, routers=routers,
+            )
+            result["claims"] = claims
+            result["fees_claimed"] = fees_claimed
+            first_claim_block = min((row["block"] for row in claims), default=None)
             value_txs = [
                 row for row in creator_txs
                 if row.get("to") and row.get("value", 0) > 0
@@ -503,54 +669,69 @@ def add_evm_creator_network(cc, rpc, r, token, head, unit, total, clock=time.mon
             for tx in value_txs:
                 profile = profiles[tx["to"]]
                 result["sends"].append({
-                    "to": tx["to"], "amount": tx["value"] / unit, "label": profile["label"],
+                    "to": tx["to"], "amount": tx["value"] / native_unit, "label": profile["label"],
                     "nonce": profile["nonce"], "block": tx["block"], "hash": tx["hash"],
                 })
-
-            funding_sends = [row for row in result["sends"] if row["label"] in (
-                "creator's funder (hop1)", "funder's funder (hop2)", "early-buyer funder",
-            ) and row["to"] not in routers]
-            if result["claims"] and funding_sends:
-                native = NATIVE.get(r.get("chain"), "native coin")
+            funding_sends = [
+                row for row in result["sends"]
+                if row["label"] in (
+                    "creator's funder (hop1)", "funder's funder (hop2)", "early-buyer funder",
+                )
+                and row["to"] not in routers and row["to"] not in known_infra
+                and profiles[row["to"]]["nonce"] < cc.BUSY_NONCE
+                and (profiles[row["to"]].get("caller_count") or 0) < MANY_CALLERS
+            ]
+            if claims and funding_sends:
+                native = NATIVE.get(chain, "native coin")
                 sent = sum(row["amount"] for row in funding_sends)
                 details = ", ".join(
                     f"{_amount(row['amount'])} {native} to {row['to']}" for row in funding_sends
                 )
                 r.setdefault("extra_flags", []).append(
-                    f"The creator sent {_amount(sent)} {native} of claimed fees back to its funding wallets "
-                    f"({details})."
+                    f"The creator sent {_amount(sent)} {native} to its funding wallets after claiming "
+                    f"{_amount(fees_claimed)} {native} in fees ({details})."
                 )
         except Exception as error:
-            stage_error("sends", error)
+            cache.setdefault(creator, creator_txs)
+            stage_error("fee flow", error)
 
+        budget.deadline = funded_deadline
+        root_histories = {creator: creator_txs}
+        related_wallets = []
         try:
-            roots = [creator, hop1, hop2]
-            root_histories = {
-                wallet: _history(
-                    wallet, budget, head, wallet_deadline, history_state, cache, code_cache, result,
+            root_profiles = _profile_labels(
+                cc, budget, [wallet for wallet in (hop1, hop2) if wallet],
+                hop1, hop2, early, routers, code_cache,
+            )
+            for wallet in (hop1, hop2):
+                if not wallet or wallet in known_infra:
+                    continue
+                profile = root_profiles[wallet]
+                if profile["nonce"] >= cc.BUSY_NONCE:
+                    continue
+                root_histories[wallet] = _history(
+                    wallet, budget, head, funded_deadline, history_state, cache, code_cache, result,
                 )
-                for wallet in roots if wallet
-            }
+
             funding_txs = sorted(
-                (
-                    tx for txs in root_histories.values() for tx in txs
-                    if tx.get("to") and tx.get("value", 0) > 0
-                ),
-                key=lambda tx: (tx["block"], tx["nonce"]),
-                reverse=True,
+                (tx for txs in root_histories.values() for tx in txs
+                 if tx.get("to") and tx.get("value", 0) > 0),
+                key=lambda tx: (tx["block"], tx["nonce"]), reverse=True,
             )
             funded = list(dict.fromkeys(tx["to"] for tx in funding_txs))
             funded_profiles = _profile_labels(
                 cc, budget, funded, hop1, hop2, early, routers, code_cache,
             )
-            related_wallets = []
             for wallet in funded:
                 profile = funded_profiles[wallet]
-                if wallet in routers or wallet == token:
+                if wallet in routers or wallet == token or wallet in known_infra:
+                    continue
+                if wallet in (hop1, hop2) and profile["nonce"] >= cc.BUSY_NONCE:
                     continue
                 if _has_code(profile["code"]):
                     _history(
-                        wallet, budget, head, wallet_deadline, history_state, cache, code_cache, result,
+                        wallet, budget, head, funded_deadline, history_state, cache, code_cache, result,
+                        cap=FUNDED_WALLET_TX_CAP,
                     )
                     continue
                 if profile["nonce"] >= cc.EXCHANGE_NONCE:
@@ -558,125 +739,100 @@ def add_evm_creator_network(cc, rpc, r, token, head, unit, total, clock=time.mon
                 if len(related_wallets) < RELATED_WALLETS_CAP:
                     related_wallets.append(wallet)
             for wallet in related_wallets:
-                root_histories.setdefault(
-                    wallet,
-                    _history(
-                        wallet, budget, head, wallet_deadline, history_state, cache, code_cache, result,
-                    ),
-                )
+                root_histories.setdefault(wallet, _history(
+                    wallet, budget, head, funded_deadline, history_state, cache, code_cache, result,
+                    cap=FUNDED_WALLET_TX_CAP,
+                ))
 
             for send, tx in zip(result["sends"], value_txs):
-                if send["label"] != "fresh wallet":
+                if send["label"] != "fresh wallet" or tx["to"] not in related_wallets:
                     continue
-                next_txs = [x for x in _history(
-                    tx["to"], budget, head, wallet_deadline, history_state, cache, code_cache, result,
-                ) if x.get("to") and x.get("value", 0) > 0]
+                next_txs = [x for x in root_histories.get(tx["to"], [])
+                            if x.get("to") and x.get("value", 0) > 0]
                 next_profiles = _profile_labels(
                     cc, budget, [x["to"] for x in next_txs], hop1, hop2, early, routers, code_cache,
                 )
                 send["next_hop"] = [
-                    {"to": x["to"], "amount": x["value"] / unit,
+                    {"to": x["to"], "amount": x["value"] / native_unit,
                      "label": next_profiles[x["to"]]["label"],
                      "block": x["block"], "hash": x["hash"]}
                     for x in next_txs
                 ]
+        except Exception as error:
+            stage_error("funded-wallet scans", error)
 
-            deployments = []
-            for deployer, txs in root_histories.items():
-                for row in txs:
-                    if row.get("creates"):
-                        deployments.append((row["creates"], deployer, row["block"], row["nonce"]))
-            deployments.sort(key=lambda row: (row[2], row[3]), reverse=True)
-            deployment_by_contract = {}
-            for contract, deployer, block, nonce in deployments:
-                deployment_by_contract.setdefault(contract, {
-                    "deployer": deployer,
-                    "deployer_label": _deployer_label(deployer, creator, hop1, hop2),
-                    "block": block,
-                    "nonce": nonce,
-                })
-            result["related_contracts_deployed"] = len(deployment_by_contract)
-            result["related_contracts_total"] = len(deployment_by_contract)
+        deployments = []
+        for deployer, txs in root_histories.items():
+            for row in txs:
+                if row.get("creates"):
+                    deployments.append((row["creates"], deployer, row["block"], row["nonce"]))
+        deployments.sort(key=lambda row: (row[2], row[3]), reverse=True)
+        deployment_by_contract = {}
+        for contract, deployer, block, nonce in deployments:
+            deployment_by_contract.setdefault(contract, {
+                "deployer": deployer,
+                "deployer_label": _deployer_label(deployer, creator, hop1, hop2),
+                "block": block,
+                "nonce": nonce,
+            })
+        result["related_contracts_deployed"] = len(deployment_by_contract)
+        result["related_contracts_total"] = len(deployment_by_contract)
 
+        budget.deadline = deadline
+        try:
             network_labels = {
-                wallet: label
-                for wallet, label in _network_labels(creator, hop1, hop2, related_wallets).items()
+                wallet: _network_labels(creator, hop1, hop2, related_wallets).get(
+                    wallet, "a fresh wallet funded by the creator's network"
+                )
+                for wallet in root_histories
                 if not _has_code(code_cache.get(wallet))
             }
             called_contracts = _called_contracts(budget, root_histories, token, routers, code_cache)
-            controlled_by_contract = _controlled_contracts(
-                budget, called_contracts, network_labels, head,
-            )
-            result["related_contracts_controlled"] = len(controlled_by_contract)
-            result["related_contracts_total"] = len(
-                set(deployment_by_contract) | set(controlled_by_contract)
-            )
-
-            merged = []
-            for contract in set(deployment_by_contract) | set(controlled_by_contract):
-                deployment = deployment_by_contract.get(contract)
-                controlled = controlled_by_contract.get(contract)
-                detail = dict(controlled) if controlled else {
-                    "address": contract,
-                    "min_delay": None,
-                    "found_by": [],
+            candidates = {}
+            for contract, deployment in deployment_by_contract.items():
+                candidates[contract] = {
+                    "block": deployment["block"],
+                    "deployer": deployment["deployer"],
+                    "deployer_label": deployment["deployer_label"],
+                    "callers": [],
                 }
-                if deployment:
-                    detail.update({
-                        "deployer": deployment["deployer"],
-                        "deployer_label": deployment["deployer_label"],
-                        "block": deployment["block"],
-                    })
-                    detail["found_by"] = ["deployed by"] + detail["found_by"]
-                detail["_sort_block"] = max(
-                    deployment["block"] if deployment else 0,
-                    controlled["block"] if controlled else 0,
-                )
-                merged.append(detail)
+            for contract, called in called_contracts.items():
+                candidate = candidates.setdefault(contract, dict(called))
+                candidate["block"] = max(candidate["block"], called["block"])
+                candidate["callers"] = called["callers"]
+
+            details, read_error = _read_contracts(budget, candidates, network_labels, head)
+            controlled = {
+                contract: detail for contract, detail in details.items()
+                if "controlled by" in detail["found_by"]
+            }
+            result["related_contracts_controlled"] = len(controlled)
+            related_addresses = set(deployment_by_contract) | set(controlled)
+            result["related_contracts_total"] = len(related_addresses)
+            merged = [details[contract] for contract in related_addresses if contract in details]
             merged.sort(key=lambda row: (
                 0 if "controlled by" in row["found_by"] and row.get("min_delay") is not None
-                else 1 if "controlled by" in row["found_by"] else 2,
-                -row["_sort_block"],
-                row["address"],
+                else 1 if row.get("owner_in_network") else 2 if "controlled by" in row["found_by"] else 3,
+                -row["block"], row["address"],
             ))
-
-            total_raw = int(total * unit)
             selected = merged[:RELATED_DETAIL_CAP]
-            controlled_selected = [
-                row for row in selected if "controlled by" in row["found_by"]
-            ]
-            controlled_balances = _eth_calls(budget, [
-                (token, "0x70a08231" + "0" * 24 + row["address"][2:])
-                for row in controlled_selected
-            ]) if controlled_selected else []
-            balances_by_contract = dict(zip(
-                (row["address"] for row in controlled_selected),
-                controlled_balances,
-            ))
-            for merged_detail in selected:
-                contract = merged_detail["address"]
-                if "controlled by" in merged_detail["found_by"]:
-                    detail = dict(merged_detail)
-                    detail["token_share"] = (
-                        _int(balances_by_contract[contract] or 0) / total_raw if total_raw else 0.0
-                    )
-                else:
-                    deployment = deployment_by_contract[contract]
-                    detail = _contract_details(
-                        budget, contract, token, total_raw, deployment["deployer"],
-                        deployment["deployer_label"], deployment["block"], head,
-                        creator, hop1, hop2, network_labels=network_labels,
-                    )
-                    detail["found_by"] = ["deployed by"]
-                detail.pop("_sort_block", None)
-                result["related_contracts"].append(detail)
+            result["related_contracts"].extend(selected)
+            if read_error:
+                stage_error("related/controlled contracts", read_error)
+
+            total_raw = int(total * token_unit)
+            balances = _eth_calls(budget, [
+                (token, "0x70a08231" + "0" * 24 + row["address"][2:]) for row in selected
+            ]) if selected else []
+            for detail, balance in zip(selected, balances):
+                detail["token_share"] = _int(balance or 0) / total_raw if total_raw else 0.0
                 if detail["token_share"] > 0.05:
                     relationship = (
                         f"deployed by {detail['deployer_label']}" if detail.get("deployer")
                         else "controlled by the creator's funding network"
                     )
                     r.setdefault("extra_flags", []).append(
-                        f"Related contract {contract}, {relationship}, holds "
+                        f"Related contract {detail['address']}, {relationship}, holds "
                         f"{detail['token_share']:.1%} of this token's supply."
                     )
         except Exception as error:
@@ -692,6 +848,7 @@ def add_solana_creator_network(cc, call, r, clock=time.monotonic):
     started = clock()
     result = _blank()
     r["creator_network"] = result
+    result["cant_check"].append("couldn't check on Solana: related contracts, funder hops")
     state = {"calls": 0, "capped": False, "cant_check": []}
     try:
         creator = r.get("creator")
@@ -702,19 +859,6 @@ def add_solana_creator_network(cc, call, r, clock=time.monotonic):
             call, creator, deadline=started + CREATOR_NETWORK_SECONDS, state=state,
             call_cap=SOLANA_CREATOR_NETWORK_CALL_CAP, clock=clock,
         )
-        programs = collections.Counter(program for tx in txs for program in tx.get("programs") or [])
-        claims = []
-        for tx in txs:
-            if (tx.get("balance_change") or 0) <= 0 or tx.get("transfers"):
-                continue
-            repeated = [program for program in tx.get("programs") or [] if programs[program] >= 2]
-            if repeated:
-                claims.append({
-                    "slot": tx.get("slot"), "program": repeated[0], "signature": tx.get("signature"),
-                    "balance_rise": tx["balance_change"] / 1_000_000_000,
-                })
-        result["claims"] = claims
-        result["fees_claimed"] = sum(row["balance_rise"] for row in claims)
         early = {(row.get("funder") or "") for row in r.get("clusters") or []}
         for tx in txs:
             for transfer in tx.get("transfers") or []:
@@ -737,7 +881,8 @@ def card_lines(r):
     network = r.get("creator_network") or _blank()
     cap = SOLANA_CREATOR_NETWORK_CALL_CAP if r.get("chain") == "solana" else CREATOR_NETWORK_CALL_CAP
     status = (f"budget {CREATOR_NETWORK_SECONDS:g} s / {cap} calls; used {network.get('calls', 0)} calls / "
-              f"{network.get('seconds', 0):g} s; newest {wallet_history.WALLET_TX_CAP} sent txs per wallet")
+              f"{network.get('seconds', 0):g} s; newest {wallet_history.WALLET_TX_CAP} creator/funder and "
+              f"{FUNDED_WALLET_TX_CAP} funded-wallet sent txs")
     if network.get("contract_histories_skipped"):
         status += f"; {network['contract_histories_skipped']} contract addresses skipped"
     parts = []
@@ -748,12 +893,15 @@ def card_lines(r):
     total_related = network.get("related_contracts_total", len(related))
     deployed_related = network.get("related_contracts_deployed", total_related)
     controlled_related = network.get("related_contracts_controlled", 0)
+    contract_cut_short = any(
+        "related/controlled contracts" in note for note in network.get("cant_check") or []
+    )
     if total_related:
         summary = (f"Related contracts: {total_related} ({deployed_related} deployed, "
                    f"{controlled_related} controlled) by the creator's funding network")
         if not related:
             parts.append(
-                f"{summary} ({total_related} more not read)"
+                f"{summary} (read 0 of {total_related} found)"
             )
         else:
             example = (next((row for row in related if row.get("roles")), None)
@@ -771,8 +919,8 @@ def card_lines(r):
                 if holders:
                     detail += f", {role} = {', '.join(holders)}"
             unread = total_related - len(related)
-            if unread > 0:
-                detail += f"; {unread} more not read"
+            if unread > 0 or contract_cut_short:
+                detail += f"; read {len(related)} of {total_related} found"
             parts.append(f"{summary} ({detail})")
     if network.get("capped"):
         parts.append("wallet history or call budget capped")

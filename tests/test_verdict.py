@@ -76,6 +76,18 @@ class VerdictRules(unittest.TestCase):
         self.assertEqual(verdict.primary_flag([serial_flag, bundle])["code"], "BUNDLE")
         self.assertEqual(verdict.primary_flag([serial_flag])["severity"], 3)
 
+    def test_fee_return_is_severity_three_after_bundle_and_serial(self):
+        creator_fees = (
+            "The creator sent 66.7 HYPE of claimed fees back to its funding wallets "
+            "(60 HYPE to 0x" + "ab" * 20 + ", 6.7 HYPE to 0x" + "cd" * 20 + ")."
+        )
+        serial = "Serial launcher: a funding source sent funds to wallets that deployed 4 token contracts in 30 d (3 in 7 d)"
+        bundle = "Likely bundle: 6 wallets bought 43.0% of supply within 4 s of trading opening."
+        self.assertEqual(verdict.primary_flag([creator_fees])["code"], "CREATOR_FEES_TO_FUNDERS")
+        self.assertEqual(verdict.primary_flag([creator_fees])["severity"], 3)
+        self.assertEqual(verdict.primary_flag([creator_fees, serial])["code"], "SERIAL_NET")
+        self.assertEqual(verdict.primary_flag([creator_fees, bundle])["code"], "BUNDLE")
+
     def test_cluster_matched_serial_verdict_does_not_call_it_creator_funding(self):
         serial_flag = (
             "Serial launcher: the wallet that funded 4 early buyers also funded the creators of "

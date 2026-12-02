@@ -1419,6 +1419,7 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True):
+    import creator_network as creator_network_checks
     import serial_launcher as serial_checks
 
     creator = r.get("creator")
@@ -1430,6 +1431,10 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     v4_ids_control = {p for p in v4_ids_all if pair_liq.get(p, MIN_POOL_USD) >= MIN_POOL_USD}
     pools = {p for p in pools_all if pair_liq.get(p.lower(), MIN_POOL_USD) >= MIN_POOL_USD}
     scan_from = t0 if t0 is not None else rug_from
+    if "creator_network" not in r:
+        creator_network_checks.add_evm_creator_network(
+            sys.modules[__name__], rpc, r, addr, head, unit, total,
+        )
     h = {}
     replay_bal = None
     if logs is not None:
@@ -1554,6 +1559,7 @@ def human_span(seconds):
 
 
 def fmt(r):
+    import creator_network as creator_network_checks
     import serial_launcher as serial_checks
 
     m = r.get("market") or {}
@@ -1573,6 +1579,8 @@ def fmt(r):
     ))
     if r.get("serial"):
         lines += serial_checks.card_lines(r)
+    if r.get("creator_network"):
+        lines += creator_network_checks.card_lines(r)
     if m:
         liq = "unknown (DexScreener gives no figure)" if m.get("liquidity") is None else f"${m['liquidity']:,.0f}"
         lines.append(f"Price ${m['price']:.8g} · liquidity {liq} · DexScreener FDV ${m['dex_fdv'] or 0:,.0f}"

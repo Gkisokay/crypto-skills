@@ -377,6 +377,9 @@ def check_solana(cc, mint, m):
             cc, call, rpc.url, r, mint, creator, t0, launch_total, txs, set([curve]) | set(pools)
         )
 
+    import creator_network as creator_network_checks
+    creator_network_checks.add_solana_creator_network(cc, call, r)
+
     # top holders: the 20 largest token accounts, labeled by who owns them
     largest = call("getTokenLargestAccounts", [mint])["value"]
     accts = call("getMultipleAccounts", [[a["address"] for a in largest], {"encoding": "jsonParsed"}])["value"]

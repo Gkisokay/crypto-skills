@@ -2640,6 +2640,23 @@ class ReportWording(unittest.TestCase):
         self.assertEqual(add_network.call_args.args[5:7], (10**9, 1_000))
         self.assertEqual(add_network.call_args.kwargs["native_unit"], 10**18)
 
+    def test_finish_merges_creator_network_cant_check_notes(self):
+        import creator_network
+
+        note = "couldn't check related contracts"
+        r = {"address": "0x" + "ab" * 20, "chain": "base", "notes": [], "supply": {}, "market": {}}
+
+        def add_network(module, rpc, report, *args, **kwargs):
+            report["creator_network"] = {"cant_check": [note, note]}
+
+        with mock.patch.object(creator_network, "add_evm_creator_network", side_effect=add_network), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch("contract_traps.check_contract_traps", return_value={"flags": [], "cant_check": []}):
+            out = cc.finish(r, object(), r["address"], 1, 1, 0, None, 1)
+
+        self.assertEqual(out["cant_check"].count(note), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

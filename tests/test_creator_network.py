@@ -68,6 +68,9 @@ class FakeRpc:
                 out.append(self.call(method, params, deadline=deadline))
         return out
 
+    def logs(self, flt, frm, to, cap=None):
+        return self.call("eth_getLogs", [dict(flt, fromBlock=hex(frm), toBlock=hex(to))]), True
+
 
 class CreatorNetworkTests(unittest.TestCase):
     CREATOR = addr(1)
@@ -149,29 +152,27 @@ class CreatorNetworkTests(unittest.TestCase):
                 for _, params in calls:
                     data = params[0]["data"]
                     name = next((name for name, selector in expected_selectors.items() if selector == data), None)
-                    answers.append(role_hashes[name] if name else "0x" + "00" * 32)
+                    answers.append(
+                        role_hashes[name] if name else "0x1" if data == creator_network.GET_MIN_DELAY else None
+                    )
                 return answers
 
-            def call(self, method, params, deadline=None):
-                self.assert_method(method)
-                return [{"topics": [
+            def logs(self, flt, frm, to, cap=None):
+                return [{"address": CreatorNetworkTests.CONTRACT, "topics": [
                     "0x2f878811" + "00" * 28,
                     role_hashes[name],
                     "0x" + "00" * 12 + addr(i + 20)[2:],
-                ]} for i, name in enumerate(expected_selectors)]
-
-            @staticmethod
-            def assert_method(method):
-                if method != "eth_getLogs":
-                    raise AssertionError(method)
+                ]} for i, name in enumerate(expected_selectors)], True
 
         self.assertEqual(creator_network.ROLE_GETTERS, expected_selectors)
-        detail = creator_network._contract_details(
-            RoleRpc(), self.CONTRACT, addr(40), 1_000, self.CREATOR, "the creator wallet",
-            10, 100, self.CREATOR, self.HOP1, self.HOP2,
+        details, error = creator_network._read_contracts(
+            RoleRpc(),
+            {self.CONTRACT: {"block": 10, "deployer": self.CREATOR, "callers": []}},
+            {addr(i + 20): "wallet" for i in range(len(expected_selectors))}, 100,
         )
+        self.assertIsNone(error)
         self.assertEqual(
-            detail["roles"],
+            details[self.CONTRACT]["roles"],
             {name: [addr(i + 20)] for i, name in enumerate(expected_selectors)},
         )
 
@@ -200,26 +201,72 @@ class CreatorNetworkTests(unittest.TestCase):
                     return [hex(60)]
                 return [None]
 
-            def call(self, method, params, deadline=None):
-                if method != "eth_getLogs":
-                    raise AssertionError((method, params))
-                return [{"topics": [
+            def logs(self, flt, frm, to, cap=None):
+                return [{"address": CreatorNetworkTests.CONTRACT, "topics": [
                     creator_network.ROLE_GRANTED_TOPIC,
                     role_hash,
                     "0x" + "00" * 12 + CreatorNetworkTests.HOP2[2:],
-                ]}]
+                ]}], True
 
         rpc = OneBadCallRpc()
-        detail = creator_network._contract_details(
-            rpc, self.CONTRACT, addr(40), 1_000, self.CREATOR, "the creator wallet",
-            10, 100, self.CREATOR, self.HOP1, self.HOP2,
+        details, error = creator_network._read_contracts(
+            rpc, {self.CONTRACT: {"block": 10, "deployer": self.CREATOR, "callers": []}},
+            {self.HOP2: "funder's funder"}, 100,
         )
-
+        detail = details[self.CONTRACT]
         self.assertIsNone(detail["owner"])
         self.assertEqual(detail["min_delay"], 48 * 3600)
         self.assertEqual(detail["roles"]["proposer"], [self.HOP2])
-        self.assertEqual(detail["token_share"], 0.06)
-        self.assertEqual(len(rpc.batches), 1 + 3 + len(creator_network.ROLE_GETTERS) + 1)
+        self.assertRegex(str(error), "1 contract reads failed")
+
+    def test_role_failure_keeps_owner_control_and_logs_start_at_earliest_candidate(self):
+        first, second = addr(70), addr(71)
+
+        class RoleFailureRpc:
+            batch_size = 20
+
+            def __init__(self):
+                self.selectors = []
+                self.log_range = None
+
+            def batch(self, calls, deadline=None):
+                selectors = [params[0]["data"] for _, params in calls]
+                self.selectors.extend(selectors)
+                if any(selector in creator_network.ROLE_GETTERS.values() for selector in selectors):
+                    raise RuntimeError("roles unavailable")
+                answers = []
+                for _, params in calls:
+                    target, selector = params[0]["to"], params[0]["data"]
+                    if selector == creator_network.OWNER and target == first:
+                        answers.append("0x" + "00" * 12 + CreatorNetworkTests.CREATOR[2:])
+                    elif selector == creator_network.GET_MIN_DELAY:
+                        answers.append("0x1")
+                    else:
+                        answers.append(None)
+                return answers
+
+            def logs(self, flt, frm, to, cap=None):
+                self.log_range = (frm, to)
+                raise RuntimeError("logs unavailable")
+
+        rpc = RoleFailureRpc()
+        details, error = creator_network._read_contracts(
+            rpc,
+            {
+                first: {"block": 30, "deployer": self.CREATOR, "callers": []},
+                second: {"block": 10, "deployer": self.HOP1, "callers": []},
+            },
+            {self.CREATOR: "the creator wallet"}, 100,
+        )
+
+        self.assertIn("controlled by", details[first]["found_by"])
+        self.assertIsNotNone(error)
+        owner_end = max(i for i, selector in enumerate(rpc.selectors)
+                        if selector in (creator_network.OWNER, creator_network.PENDING_OWNER))
+        delay_start = min(i for i, selector in enumerate(rpc.selectors)
+                          if selector == creator_network.GET_MIN_DELAY)
+        self.assertLess(owner_end, delay_start)
+        self.assertEqual(rpc.log_range, (10, 100))
 
     def test_related_contract_follows_funded_wallet_with_134_transactions(self):
         histories = {
@@ -264,7 +311,7 @@ class CreatorNetworkTests(unittest.TestCase):
 
         self.assertNotIn(self.HOP1, scanned)
         self.assertNotIn(self.RELAY, scanned)
-        self.assertEqual(r["creator_network"]["contract_histories_skipped"], 2)
+        self.assertEqual(r["creator_network"]["contract_histories_skipped"], 0)
 
     def test_called_vault_and_timelock_are_listed_as_controlled_contracts(self):
         vault, timelock = addr(41), addr(42)
@@ -307,9 +354,7 @@ class CreatorNetworkTests(unittest.TestCase):
                         raise AssertionError((method, params))
                 return answers
 
-            def call(self, method, params, deadline=None):
-                if method != "eth_getLogs":
-                    raise AssertionError((method, params))
+            def logs(self, flt, frm, to, cap=None):
                 return [{
                     "address": timelock,
                     "topics": [
@@ -317,7 +362,7 @@ class CreatorNetworkTests(unittest.TestCase):
                         proposer_role,
                         "0x" + "00" * 12 + CreatorNetworkTests.CREATOR[2:],
                     ],
-                }]
+                }], True
 
         r = self.report()
         with mock.patch.object(creator_network.wallet_history, "evm_sent_transactions", side_effect=history):
@@ -406,7 +451,7 @@ class CreatorNetworkTests(unittest.TestCase):
         )
         self.assertEqual(r["creator_network"]["related_contracts_total"], len(contracts))
         self.assertEqual(len(r["creator_network"]["related_contracts"]), creator_network.RELATED_DETAIL_CAP)
-        self.assertIn("read 12 of 14 found", creator_network.card_lines(r)[0])
+        self.assertIn("showing 12 of 14", creator_network.card_lines(r)[0])
 
     def test_card_prefers_timelock_roles_and_prints_governance_details(self):
         any_contract, owned_contract, timelock = addr(110), addr(111), addr(112)
@@ -474,6 +519,7 @@ class CreatorNetworkTests(unittest.TestCase):
 
     def test_token_sells_are_not_fee_claims_or_fee_return_flags(self):
         token = addr(40)
+        other_token = addr(42)
         sell_router = addr(41)
         histories = {
             self.CREATOR: [
@@ -490,7 +536,7 @@ class CreatorNetworkTests(unittest.TestCase):
             def call(self, method, params, deadline=None):
                 if method == "eth_getTransactionReceipt":
                     return {"logs": [{
-                        "address": token,
+                        "address": other_token,
                         "topics": [
                             creator_network.TRANSFER_TOPIC,
                             "0x" + "00" * 12 + CreatorNetworkTests.CREATOR[2:],
@@ -507,6 +553,37 @@ class CreatorNetworkTests(unittest.TestCase):
             )
 
         self.assertEqual(r["creator_network"]["claims"], [])
+        self.assertFalse(any("funding wallets" in flag for flag in r["extra_flags"]))
+
+    def test_contract_hop_without_trace_support_cannot_trigger_fee_return_flag(self):
+        histories = {
+            self.CREATOR: [
+                tx(0, 10, addr(20)), tx(1, 20, addr(20)),
+                tx(2, 21, self.HOP1, 5 * 10**18),
+            ],
+        }
+
+        def history(rpc, wallet, head=None, deadline=None, state=None, cap=None, clock=None):
+            return histories.get(wallet, [])
+
+        class NoTraceRpc(FakeRpc):
+            def batch(self, calls, deadline=None):
+                answers = super().batch(calls, deadline=deadline)
+                for index, (method, params) in enumerate(calls):
+                    if method == "eth_getCode" and params[0] == CreatorNetworkTests.HOP1:
+                        answers[index] = "0x6000"
+                return answers
+
+            def call_once(self, method, params, deadline=None):
+                raise RuntimeError("trace_filter is unsupported")
+
+        r = self.report()
+        with mock.patch.object(creator_network.wallet_history, "evm_sent_transactions", side_effect=history):
+            creator_network.add_evm_creator_network(
+                cc, NoTraceRpc(self.CREATOR, self.CONTRACT, self.HOP1, self.HOP2),
+                r, addr(40), 100, 10**18, 1_000,
+            )
+
         self.assertFalse(any("funding wallets" in flag for flag in r["extra_flags"]))
 
     def test_all_known_universal_routers_are_excluded_from_claims(self):
@@ -585,13 +662,51 @@ class CreatorNetworkTests(unittest.TestCase):
             ["couldn't check related/controlled contracts: RuntimeError: bad contracts"],
         )
 
+    def test_duplicate_contract_stage_errors_are_reported_once(self):
+        histories = {
+            self.CREATOR: [tx(0, 50, creates=self.CONTRACT)],
+            self.HOP1: [], self.HOP2: [],
+        }
+
+        def history(rpc, wallet, head=None, deadline=None, state=None, cap=None, clock=None):
+            return histories.get(wallet, [])
+
+        detail = {
+            "address": self.CONTRACT, "deployer": self.CREATOR,
+            "deployer_label": "the creator wallet", "block": 50,
+            "owner": None, "owner_label": None, "owner_in_network": False,
+            "pending_owner": None, "min_delay": None, "roles": {}, "token_share": 0.0,
+            "called_by": [], "found_by": ["deployed by"],
+        }
+        error = TimeoutError("creator-network deadline reached")
+        r = self.report()
+        with mock.patch.object(creator_network.wallet_history, "evm_sent_transactions", side_effect=history), \
+                mock.patch.object(creator_network, "_read_contracts", return_value=({self.CONTRACT: detail}, error)), \
+                mock.patch.object(creator_network, "_eth_calls", side_effect=error):
+            creator_network.add_evm_creator_network(
+                cc, FakeRpc(self.CREATOR, self.CONTRACT, self.HOP1, self.HOP2),
+                r, addr(40), 100, 10**18, 1_000,
+            )
+
+        notes = [note for note in r["creator_network"]["cant_check"]
+                 if "related/controlled contracts" in note]
+        self.assertEqual(notes, [
+            "couldn't check related/controlled contracts: TimeoutError: creator-network deadline reached",
+        ])
+
     def test_each_stage_gets_its_reserve_and_unused_time_rolls_forward(self):
         histories = self.histories()
         history_deadlines = {}
         batch_deadlines = []
+        test_clock = mock.Mock(return_value=100.0)
 
         def history(rpc, wallet, head=None, deadline=None, state=None, cap=None, clock=None):
             history_deadlines.setdefault(wallet, deadline)
+            self.assertIs(clock, test_clock)
+            self.assertEqual(
+                rpc.call_cap,
+                creator_network.CREATOR_NETWORK_CALL_CAP * (1 - creator_network.CONTRACT_BUDGET_FRACTION),
+            )
             return histories.get(wallet, [])
 
         rpc = FakeRpc(self.CREATOR, self.CONTRACT, self.HOP1, self.HOP2)
@@ -603,10 +718,17 @@ class CreatorNetworkTests(unittest.TestCase):
             return original_batch(calls, deadline=deadline)
 
         rpc.batch = batch
-        with mock.patch.object(creator_network.wallet_history, "evm_sent_transactions", side_effect=history):
+        original_called_contracts = creator_network._called_contracts
+
+        def called_contracts(budget, *args):
+            self.assertEqual(budget.call_cap, creator_network.CREATOR_NETWORK_CALL_CAP)
+            return original_called_contracts(budget, *args)
+
+        with mock.patch.object(creator_network.wallet_history, "evm_sent_transactions", side_effect=history), \
+                mock.patch.object(creator_network, "_called_contracts", side_effect=called_contracts):
             creator_network.add_evm_creator_network(
                 cc, rpc, self.report(), addr(40), 100, 10**18, 1_000,
-                clock=mock.Mock(return_value=100.0),
+                clock=test_clock,
             )
 
         self.assertEqual(history_deadlines[self.CREATOR], 152.5)
@@ -652,11 +774,9 @@ class CreatorNetworkTests(unittest.TestCase):
                         out.append(super().call(method, params, deadline=deadline))
                 return out
 
-            def call(self, method, params, deadline=None):
-                if method == "eth_getLogs":
-                    self.log_calls += 1
-                    return []
-                return super().call(method, params, deadline=deadline)
+            def logs(self, flt, frm, to, cap=None):
+                self.log_calls += 1
+                return [], True
 
         rpc = BatchRpc()
         with mock.patch.object(creator_network.wallet_history, "evm_sent_transactions", side_effect=history):
@@ -682,7 +802,7 @@ class CreatorNetworkTests(unittest.TestCase):
         })
         self.assertIn("read 2 of 5 found", creator_network.card_lines(r)[0])
 
-    def test_trace_caller_count_handles_timeout_and_twenty_callers(self):
+    def test_trace_caller_count_propagates_timeout_and_handles_runtime_error(self):
         destination = addr(80)
 
         class TraceRpc:
@@ -701,8 +821,17 @@ class CreatorNetworkTests(unittest.TestCase):
             def call_once(self, method, params):
                 raise TimeoutError("slow trace")
 
+        with self.assertRaisesRegex(TimeoutError, "slow trace"):
+            creator_network._profile_labels(
+                cc, TimeoutTraceRpc(), [destination], self.HOP1, self.HOP2, set(),
+            )
+
+        class UnsupportedTraceRpc(TraceRpc):
+            def call_once(self, method, params):
+                raise RuntimeError("unsupported")
+
         profile = creator_network._profile_labels(
-            cc, TimeoutTraceRpc(), [destination], self.HOP1, self.HOP2, set(),
+            cc, UnsupportedTraceRpc(), [destination], self.HOP1, self.HOP2, set(),
         )[destination]
         self.assertEqual(profile["label"], "contract")
 

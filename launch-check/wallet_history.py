@@ -61,7 +61,7 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
             ])
             head = _int(head_hex)
         else:
-            nonce_hex = call("eth_getTransactionCount", [wallet, "latest"])
+            nonce_hex = call("eth_getTransactionCount", [wallet, hex(head)])
         nonce_count = _int(nonce_hex)
         first_nonce = max(nonce_count - cap, 0)
         state["capped"] = state["capped"] or nonce_count > cap
@@ -130,14 +130,18 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
         pinned_blocks = sorted(set(pinned.values()))
         block_rows = {}
         if pinned_blocks:
-            try:
-                answers = batch([
-                    ("eth_getBlockByNumber", [hex(block), True])
-                    for block in pinned_blocks
-                ])
-                block_rows = dict(zip(pinned_blocks, answers))
-            except TimeoutError as error:
-                capped(error)
+            size = max(getattr(rpc, "batch_size", 20), 1)
+            for offset in range(0, len(pinned_blocks), size):
+                part = pinned_blocks[offset:offset + size]
+                try:
+                    answers = batch([
+                        ("eth_getBlockByNumber", [hex(block), True])
+                        for block in part
+                    ])
+                except (RuntimeError, TimeoutError) as error:
+                    capped(error)
+                    break
+                block_rows.update(zip(part, answers))
 
         def resolve(nonce, block):
             block_row = block_rows[block] or {}
@@ -169,7 +173,7 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
                 continue
             try:
                 resolve(nonce, block)
-            except TimeoutError as error:
+            except (RuntimeError, TimeoutError) as error:
                 capped(error)
                 break
     except LookupError:
@@ -249,6 +253,6 @@ def solana_sent_transactions(call, wallet, deadline=None, state=None, cap=WALLET
                 "balance_change": change,
             })
         return rows
-    except TimeoutError as error:
-        _cant(state, f"couldn't check: {error}")
+    except (RuntimeError, TimeoutError) as error:
+        _cant(state, f"couldn't check: {type(error).__name__}: {error}")
         return rows

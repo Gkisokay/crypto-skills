@@ -154,6 +154,43 @@ class EvmWalletHistory(unittest.TestCase):
         self.assertIsNone(got[0]["creates"])
         self.assertTrue(state["capped"])
 
+    def test_runtime_error_fetching_receipt_keeps_known_deployment_row(self):
+        class FailedReceiptRpc(self.Rpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionReceipt":
+                    raise RuntimeError("receipt unavailable")
+                return super().call(method, params, deadline=deadline)
+
+        state = {}
+        got = wallet_history.evm_sent_transactions(FailedReceiptRpc([99, 100]), self.WALLET, state=state)
+        self.assertEqual([row["nonce"] for row in got], [1])
+        self.assertIsNone(got[0]["creates"])
+        self.assertTrue(any("receipt unavailable" in note for note in state["cant_check"]))
+
+    def test_runtime_error_fetching_blocks_returns_rows_from_prior_batch(self):
+        class PartialBlockRpc(self.Rpc):
+            batch_size = 1
+
+            def call(self, method, params, deadline=None):
+                if method == "eth_getBlockByNumber" and int(params[0], 16) == 10:
+                    raise RuntimeError("block unavailable")
+                return super().call(method, params, deadline=deadline)
+
+        state = {}
+        got = wallet_history.evm_sent_transactions(PartialBlockRpc([1, 10], head=10), self.WALLET, state=state)
+        self.assertEqual([row["nonce"] for row in got], [0])
+        self.assertTrue(any("block unavailable" in note for note in state["cant_check"]))
+
+    def test_supplied_head_uses_nonce_at_that_head_not_newer_latest_state(self):
+        class AdvancedHeadRpc(self.Rpc):
+            def __init__(self):
+                super().__init__([10, 101], head=101)
+
+        state = {}
+        got = wallet_history.evm_sent_transactions(AdvancedHeadRpc(), self.WALLET, head=100, state=state)
+        self.assertEqual([(row["nonce"], row["block"]) for row in got], [(0, 10)])
+        self.assertFalse(any("pinned nonce" in note for note in state["cant_check"]))
+
     def test_missing_transaction_for_pinned_nonce_is_reported(self):
         class MissingRpc(self.Rpc):
             def call(self, method, params, deadline=None):
@@ -192,7 +229,7 @@ class EvmWalletHistory(unittest.TestCase):
                 self.latest_calls = 0
 
             def call(self, method, params, deadline=None):
-                if method == "eth_getTransactionCount" and params[1] == "latest":
+                if method == "eth_getTransactionCount" and params[1] == hex(100):
                     self.latest_calls += 1
                     raise TypeError("bad params")
                 return super().call(method, params, deadline=deadline)
@@ -258,6 +295,25 @@ class SolanaWalletHistory(unittest.TestCase):
         got = wallet_history.solana_sent_transactions(call, self.WALLET, state=state)
         self.assertEqual([row["signature"] for row in got], ["sig1"])
         self.assertTrue(any("deadline reached" in note for note in state["cant_check"]))
+
+    def test_runtime_error_returns_rows_already_read_with_note(self):
+        def call(method, params):
+            if method == "getSignaturesForAddress":
+                return [{"signature": "sig1"}, {"signature": "sig2"}]
+            if params[0] == "sig2":
+                raise RuntimeError("rate limited")
+            return {
+                "slot": 1,
+                "transaction": {"message": {"accountKeys": [
+                    {"pubkey": self.WALLET, "signer": True},
+                ], "instructions": []}},
+                "meta": {"preBalances": [10], "postBalances": [9]},
+            }
+
+        state = {}
+        got = wallet_history.solana_sent_transactions(call, self.WALLET, state=state)
+        self.assertEqual([row["signature"] for row in got], ["sig1"])
+        self.assertTrue(any("rate limited" in note for note in state["cant_check"]))
 
 
 if __name__ == "__main__":

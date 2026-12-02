@@ -15,6 +15,7 @@ MANY_CALLERS = 20
 ETH_CALL_GAS = "0x1c9c380"
 FEE_FLOW_BUDGET_FRACTION = 0.35
 FUNDED_SCAN_BUDGET_FRACTION = 0.35
+CONTRACT_BUDGET_FRACTION = 0.30
 OWNER = "0x8da5cb5b"
 PENDING_OWNER = "0xe30c3978"
 GET_MIN_DELAY = "0xf27a0c92"
@@ -104,6 +105,10 @@ class BudgetRpc:
             raise RuntimeError("RPC has no one-shot call helper")
         return self.rpc.call_once(method, params, deadline=self.deadline)
 
+    def logs(self, flt, frm, to, cap=None):
+        self._take(1)
+        return self.rpc.logs(flt, frm, to, cap=cap)
+
 
 def _blank():
     return {
@@ -145,7 +150,7 @@ def _has_code(code):
     return code not in (None, "", "0x", "0x0")
 
 
-def _eth_calls(rpc, calls):
+def _eth_calls(rpc, calls, failures=None):
     batch = [
         ("eth_call", [{"to": to, "data": data, "gas": ETH_CALL_GAS}, "latest"])
         for to, data in calls
@@ -164,6 +169,8 @@ def _eth_calls(rpc, calls):
                 answer = rpc.batch([item])
             except RuntimeError:
                 answer = []
+                if failures is not None:
+                    failures.append(item)
             answers.append(answer[0] if answer else None)
     return answers
 
@@ -242,7 +249,7 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
                 }])
                 callers = {(trace.get("action") or {}).get("from") for trace in traces or []}
                 caller_count = len(callers - {None})
-            except (RuntimeError, TimeoutError):
+            except RuntimeError:
                 pass
         if destination in routers:
             label = "swap via router"
@@ -285,8 +292,7 @@ def _claims(rpc, creator, transactions, unit, token=None, routers=None):
         candidates = [
             row for row, receipt in zip(candidates, receipts)
             if not any(
-                (log.get("address") or "").lower() == token
-                and len(log.get("topics") or []) >= 2
+                len(log.get("topics") or []) >= 2
                 and (log["topics"][0] or "").lower() == TRANSFER_TOPIC
                 and (log["topics"][1] or "").lower() == creator_topic
                 for log in (receipt or {}).get("logs") or []
@@ -321,7 +327,7 @@ def _claims(rpc, creator, transactions, unit, token=None, routers=None):
 
 
 def _history(wallet, rpc, head, deadline, history_state, cache, code_cache, result,
-             cap=wallet_history.WALLET_TX_CAP):
+             cap=wallet_history.WALLET_TX_CAP, clock=time.monotonic):
     if not wallet:
         return []
     if wallet not in cache:
@@ -331,7 +337,7 @@ def _history(wallet, rpc, head, deadline, history_state, cache, code_cache, resu
             result["contract_histories_skipped"] += 1
             return cache[wallet]
         cache[wallet] = wallet_history.evm_sent_transactions(
-            rpc, wallet, head=head, deadline=deadline, state=history_state, cap=cap,
+            rpc, wallet, head=head, deadline=deadline, state=history_state, cap=cap, clock=clock,
         )
     return cache[wallet]
 
@@ -379,23 +385,24 @@ def _called_contracts(rpc, histories, token, routers, code_cache):
 def _read_contracts(rpc, candidates, network_labels, head):
     details = {}
     contracts = list(candidates)
-    per_batch = max(getattr(rpc, "batch_size", 20) // 3, 1)
+    errors = []
+    item_failures = []
+    per_batch = max(getattr(rpc, "batch_size", 20) // 2, 1)
     for offset in range(0, len(contracts), per_batch):
         part = contracts[offset:offset + per_batch]
         calls = [
             (contract, selector)
             for contract in part
-            for selector in (OWNER, PENDING_OWNER, GET_MIN_DELAY)
+            for selector in (OWNER, PENDING_OWNER)
         ]
         try:
-            answers = _eth_calls(rpc, calls)
+            answers = _eth_calls(rpc, calls, item_failures)
         except (RuntimeError, TimeoutError) as error:
-            return details, error
+            errors.append(error)
+            break
         for index, contract in enumerate(part):
-            owner = _address(answers[index * 3])
-            pending_owner = _address(answers[index * 3 + 1])
-            delay_answer = answers[index * 3 + 2]
-            min_delay = _int(delay_answer) if delay_answer not in (None, "0x") else None
+            owner = _address(answers[index * 2])
+            pending_owner = _address(answers[index * 2 + 1])
             candidate = candidates[contract]
             details[contract] = {
                 "address": contract,
@@ -406,17 +413,34 @@ def _read_contracts(rpc, candidates, network_labels, head):
                 "owner_label": network_labels.get(owner, "wallet") if owner else None,
                 "owner_in_network": owner in network_labels if owner else False,
                 "pending_owner": pending_owner,
-                "min_delay": min_delay,
+                "min_delay": None,
                 "roles": {},
                 "token_share": 0.0,
                 "called_by": candidate.get("callers", []),
                 "found_by": ["deployed by"] if candidate.get("deployer") else [],
             }
 
+    if not errors:
+        detail_contracts = list(details)
+        per_batch = max(getattr(rpc, "batch_size", 20), 1)
+        for offset in range(0, len(detail_contracts), per_batch):
+            part = detail_contracts[offset:offset + per_batch]
+            try:
+                answers = _eth_calls(
+                    rpc, [(contract, GET_MIN_DELAY) for contract in part], item_failures,
+                )
+            except (RuntimeError, TimeoutError) as error:
+                errors.append(error)
+                break
+            for contract, answer in zip(part, answers):
+                details[contract]["min_delay"] = (
+                    _int(answer) if answer not in (None, "0x") else None
+                )
+
     timelocks = [contract for contract in contracts if contract in details
                  and details[contract]["min_delay"] is not None]
     role_hashes = {}
-    if timelocks:
+    if timelocks and not errors:
         role_calls = []
         role_keys = []
         for contract in timelocks:
@@ -424,39 +448,43 @@ def _read_contracts(rpc, candidates, network_labels, head):
                 role_calls.append((contract, selector))
                 role_keys.append((contract, name))
         try:
-            role_answers = _eth_calls(rpc, role_calls)
+            role_answers = _eth_calls(rpc, role_calls, item_failures)
         except (RuntimeError, TimeoutError) as error:
-            return details, error
-        for key, answer in zip(role_keys, role_answers):
-            if isinstance(answer, str) and len(answer) == 66:
-                role_hashes[(key[0], answer.lower())] = key[1]
+            errors.append(error)
+        else:
+            for key, answer in zip(role_keys, role_answers):
+                if isinstance(answer, str) and len(answer) == 66:
+                    role_hashes[(key[0], answer.lower())] = key[1]
 
-        account_topics = ["0x" + "00" * 12 + wallet[2:] for wallet in network_labels]
-        log_filter = {
-            "address": timelocks[0] if len(timelocks) == 1 else timelocks,
-            "fromBlock": "0x0",
-            "toBlock": hex(head),
-            "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
-        }
-        try:
-            logs = rpc.call("eth_getLogs", [log_filter]) or []
-        except (RuntimeError, TimeoutError) as error:
-            return details, error
-        roles = collections.defaultdict(lambda: collections.defaultdict(list))
-        for log in logs:
-            contract = (log.get("address") or (timelocks[0] if len(timelocks) == 1 else "")).lower()
-            topics = log.get("topics") or []
-            if (contract not in details or len(topics) < 3
-                    or not topics[0].lower().startswith(ROLE_GRANTED_PREFIX)):
-                continue
-            account = _address(topics[2])
-            if account not in network_labels:
-                continue
-            name = role_hashes.get((contract, topics[1].lower()), topics[1].lower())
-            if account not in roles[contract][name]:
-                roles[contract][name].append(account)
-        for contract, contract_roles in roles.items():
-            details[contract]["roles"] = dict(contract_roles)
+            account_topics = ["0x" + "00" * 12 + wallet[2:] for wallet in network_labels]
+            log_filter = {
+                "address": timelocks[0] if len(timelocks) == 1 else timelocks,
+                "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
+            }
+            try:
+                logs, _ = rpc.logs(
+                    log_filter, min(candidate["block"] for candidate in candidates.values()), head,
+                )
+            except (RuntimeError, TimeoutError) as error:
+                errors.append(error)
+            else:
+                roles = collections.defaultdict(lambda: collections.defaultdict(list))
+                for log in logs:
+                    contract = (log.get("address") or (
+                        timelocks[0] if len(timelocks) == 1 else ""
+                    )).lower()
+                    topics = log.get("topics") or []
+                    if (contract not in details or len(topics) < 3
+                            or not topics[0].lower().startswith(ROLE_GRANTED_PREFIX)):
+                        continue
+                    account = _address(topics[2])
+                    if account not in network_labels:
+                        continue
+                    name = role_hashes.get((contract, topics[1].lower()), topics[1].lower())
+                    if account not in roles[contract][name]:
+                        roles[contract][name].append(account)
+                for contract, contract_roles in roles.items():
+                    details[contract]["roles"] = dict(contract_roles)
 
     for detail in details.values():
         controllers = []
@@ -470,148 +498,13 @@ def _read_contracts(rpc, candidates, network_labels, head):
         if controllers:
             detail["controlled_by"] = controllers
             detail["found_by"].append("controlled by")
-    return details, None
-
-
-def _controlled_contracts(rpc, candidates, network_labels, head):
-    contracts = list(candidates)
-    if not contracts:
-        return {}
-    ownership_calls = []
-    for contract in contracts:
-        ownership_calls.extend([
-            (contract, OWNER),
-            (contract, PENDING_OWNER),
-        ])
-    ownership = _eth_calls(rpc, ownership_calls)
-    delays = _eth_calls(rpc, [(contract, GET_MIN_DELAY) for contract in contracts])
-    details = {}
-    timelocks = []
-    for index, contract in enumerate(contracts):
-        owner = _address(ownership[index * 2])
-        pending_owner = _address(ownership[index * 2 + 1])
-        delay_answer = delays[index]
-        min_delay = _int(delay_answer) if delay_answer not in (None, "0x") else None
-        if min_delay is not None:
-            timelocks.append(contract)
-        details[contract] = {
-            "address": contract,
-            "deployer": None,
-            "deployer_label": None,
-            "block": candidates[contract]["block"],
-            "owner": owner,
-            "owner_label": network_labels.get(owner, "wallet") if owner else None,
-            "owner_in_network": owner in network_labels if owner else False,
-            "pending_owner": pending_owner,
-            "min_delay": min_delay,
-            "roles": {},
-            "token_share": 0.0,
-            "called_by": candidates[contract]["callers"],
-        }
-
-    role_hashes = {}
-    if timelocks:
-        role_calls = []
-        role_keys = []
-        for contract in timelocks:
-            for name, selector in ROLE_GETTERS.items():
-                role_calls.append((contract, selector))
-                role_keys.append((contract, name))
-        for key, answer in zip(role_keys, _eth_calls(rpc, role_calls)):
-            if isinstance(answer, str) and len(answer) == 66:
-                role_hashes[(key[0], answer.lower())] = key[1]
-
-        account_topics = ["0x" + "00" * 12 + wallet[2:] for wallet in network_labels]
-        log_filter = {
-            "address": timelocks[0] if len(timelocks) == 1 else timelocks,
-            "fromBlock": "0x0",
-            "toBlock": hex(head),
-            "topics": [ROLE_GRANTED_TOPIC, None, account_topics],
-        }
-        roles = collections.defaultdict(lambda: collections.defaultdict(list))
-        for log in rpc.call("eth_getLogs", [log_filter]) or []:
-            contract = (log.get("address") or "").lower()
-            topics = log.get("topics") or []
-            if contract not in details or len(topics) < 3 or topics[0].lower() != ROLE_GRANTED_TOPIC:
-                continue
-            account = _address(topics[2])
-            if account not in network_labels:
-                continue
-            name = role_hashes.get((contract, topics[1].lower()), topics[1].lower())
-            if account not in roles[contract][name]:
-                roles[contract][name].append(account)
-        for contract, contract_roles in roles.items():
-            details[contract]["roles"] = dict(contract_roles)
-
-    controlled = {}
-    for contract, detail in details.items():
-        controllers = []
-        for account in (detail["owner"], detail["pending_owner"]):
-            if account in network_labels and account not in controllers:
-                controllers.append(account)
-        for holders in detail["roles"].values():
-            for account in holders:
-                if account not in controllers:
-                    controllers.append(account)
-        if controllers:
-            detail["controlled_by"] = controllers
-            detail["found_by"] = ["controlled by"]
-            controlled[contract] = detail
-    return controlled
-
-
-def _contract_details(rpc, contract, token, total_raw, deployer, deployer_label, block, head,
-                      creator, hop1, hop2, network_labels=None):
-    calls = [
-        (contract, OWNER),
-        (contract, PENDING_OWNER),
-        (contract, GET_MIN_DELAY),
-    ]
-    calls += [(contract, selector) for selector in ROLE_GETTERS.values()]
-    calls.append((token, "0x70a08231" + "0" * 24 + contract[2:]))
-    answers = _eth_calls(rpc, calls)
-    owner = _address(answers[0])
-    pending_owner = _address(answers[1])
-    min_delay = _int(answers[2]) if answers[2] not in (None, "0x") else None
-    role_hashes = {}
-    for name, answer in zip(ROLE_GETTERS, answers[3:3 + len(ROLE_GETTERS)]):
-        if isinstance(answer, str) and len(answer) == 66:
-            role_hashes[answer.lower()] = name
-    roles = collections.defaultdict(list)
-    logs = []
-    if min_delay is not None:
-        try:
-            logs = rpc.call("eth_getLogs", [{
-                "address": contract, "fromBlock": hex(block), "toBlock": hex(head),
-                "topics": [ROLE_GRANTED_TOPIC],
-            }])
-        except (RuntimeError, TimeoutError):
-            logs = []
-    for log in logs or []:
-        topics = log.get("topics") or []
-        if len(topics) < 3 or not topics[0].lower().startswith(ROLE_GRANTED_PREFIX):
-            continue
-        account = _address(topics[2])
-        if not account:
-            continue
-        name = role_hashes.get(topics[1].lower(), topics[1].lower())
-        if account not in roles[name]:
-            roles[name].append(account)
-    balance = _int(answers[-1] or 0)
-    network_labels = network_labels or _network_labels(creator, hop1, hop2, [])
-    return {
-        "address": contract,
-        "deployer": deployer,
-        "deployer_label": deployer_label,
-        "block": block,
-        "owner": owner,
-        "owner_label": network_labels.get(owner, "wallet") if owner else None,
-        "owner_in_network": owner in network_labels if owner else False,
-        "pending_owner": pending_owner,
-        "min_delay": min_delay,
-        "roles": dict(roles),
-        "token_share": balance / total_raw if total_raw else 0.0,
-    }
+    if item_failures:
+        errors.insert(0, RuntimeError(f"{len(item_failures)} contract reads failed"))
+    if not errors:
+        return details, None
+    if len(errors) == 1:
+        return details, errors[0]
+    return details, RuntimeError("; ".join(str(error) for error in errors))
 
 
 def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=time.monotonic,
@@ -622,13 +515,14 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
     deadline = started + CREATOR_NETWORK_SECONDS
     fee_deadline = started + CREATOR_NETWORK_SECONDS * FEE_FLOW_BUDGET_FRACTION
     funded_deadline = fee_deadline + CREATOR_NETWORK_SECONDS * FUNDED_SCAN_BUDGET_FRACTION
-    budget = BudgetRpc(rpc, fee_deadline, CREATOR_NETWORK_CALL_CAP, result, clock)
+    early_call_cap = int(CREATOR_NETWORK_CALL_CAP * (1 - CONTRACT_BUDGET_FRACTION))
+    budget = BudgetRpc(rpc, fee_deadline, early_call_cap, result, clock)
     history_state = {"calls": 0, "capped": False, "cant_check": []}
 
     def stage_error(stage, error):
-        result["cant_check"].append(
-            f"couldn't check {stage}: {type(error).__name__}: {str(error)[:160]}"
-        )
+        note = f"couldn't check {stage}: {type(error).__name__}: {str(error)[:160]}"
+        if note not in result["cant_check"]:
+            result["cant_check"].append(note)
 
     try:
         try:
@@ -649,9 +543,11 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
         creator_txs = []
         value_txs = []
         try:
-            creator_txs = _history(
-                creator, budget, head, fee_deadline, history_state, cache, code_cache, result,
-            )
+            if not _has_code(_codes(budget, [creator], code_cache)[creator]):
+                creator_txs = _history(
+                    creator, budget, head, fee_deadline, history_state, cache, code_cache, result,
+                    clock=clock,
+                )
             claims, fees_claimed = _claims(
                 budget, creator, creator_txs, native_unit, token=token, routers=routers,
             )
@@ -679,7 +575,11 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                 )
                 and row["to"] not in routers and row["to"] not in known_infra
                 and profiles[row["to"]]["nonce"] < cc.BUSY_NONCE
-                and (profiles[row["to"]].get("caller_count") or 0) < MANY_CALLERS
+                and (
+                    not _has_code(profiles[row["to"]]["code"])
+                    or profiles[row["to"]].get("caller_count") is not None
+                    and profiles[row["to"]]["caller_count"] < MANY_CALLERS
+                )
             ]
             if claims and funding_sends:
                 native = NATIVE.get(chain, "native coin")
@@ -707,10 +607,11 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                 if not wallet or wallet in known_infra:
                     continue
                 profile = root_profiles[wallet]
-                if profile["nonce"] >= cc.BUSY_NONCE:
+                if profile["nonce"] >= cc.BUSY_NONCE or _has_code(profile["code"]):
                     continue
                 root_histories[wallet] = _history(
                     wallet, budget, head, funded_deadline, history_state, cache, code_cache, result,
+                    clock=clock,
                 )
 
             funding_txs = sorted(
@@ -729,10 +630,6 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                 if wallet in (hop1, hop2) and profile["nonce"] >= cc.BUSY_NONCE:
                     continue
                 if _has_code(profile["code"]):
-                    _history(
-                        wallet, budget, head, funded_deadline, history_state, cache, code_cache, result,
-                        cap=FUNDED_WALLET_TX_CAP,
-                    )
                     continue
                 if profile["nonce"] >= cc.EXCHANGE_NONCE:
                     continue
@@ -741,7 +638,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
             for wallet in related_wallets:
                 root_histories.setdefault(wallet, _history(
                     wallet, budget, head, funded_deadline, history_state, cache, code_cache, result,
-                    cap=FUNDED_WALLET_TX_CAP,
+                    cap=FUNDED_WALLET_TX_CAP, clock=clock,
                 ))
 
             for send, tx in zip(result["sends"], value_txs):
@@ -779,6 +676,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
         result["related_contracts_total"] = len(deployment_by_contract)
 
         budget.deadline = deadline
+        budget.call_cap = CREATOR_NETWORK_CALL_CAP
         try:
             network_labels = {
                 wallet: _network_labels(creator, hop1, hop2, related_wallets).get(
@@ -840,6 +738,7 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
     finally:
         result["capped"] = result["capped"] or bool(history_state["capped"])
         result["cant_check"] += [x for x in history_state["cant_check"] if x not in result["cant_check"]]
+        result["cant_check"] = list(dict.fromkeys(result["cant_check"]))
         result["seconds"] = round(max(clock() - started, 0.0), 3)
     return result
 
@@ -920,7 +819,10 @@ def card_lines(r):
                     detail += f", {role} = {', '.join(holders)}"
             unread = total_related - len(related)
             if unread > 0 or contract_cut_short:
-                detail += f"; read {len(related)} of {total_related} found"
+                if unread > 0 and not contract_cut_short:
+                    detail += f"; showing {len(related)} of {total_related}"
+                else:
+                    detail += f"; read {len(related)} of {total_related} found"
             parts.append(f"{summary} ({detail})")
     if network.get("capped"):
         parts.append("wallet history or call budget capped")

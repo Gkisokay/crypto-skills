@@ -1435,6 +1435,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         creator_network_checks.add_evm_creator_network(
             sys.modules[__name__], rpc, r, addr, head, unit, total, native_unit=10**18,
         )
+    creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
     h = {}
     replay_bal = None
     if logs is not None:
@@ -1532,7 +1533,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         r["flags"], launch_checks_ran=bool(r.get("launch")), notes=r["notes"],
         unresolved_funder_share=unresolved_share, serial_complete=serial_complete,
     )
-    r["cant_check"] = [
+    r["cant_check"] = list(dict.fromkeys([
         "Funding sent as tokens (USDC/USDT) rather than the native coin.",
         "Funding through a bridge or an exchange withdrawal (the funder can look like a busy wallet).",
         "Who controls the creator wallet, or whether its tokens are promised to an airdrop or vesting.",
@@ -1544,7 +1545,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         "one isn't counted among early buyers, funders or 'person' holders. 'person' means a plain wallet, which can also be a bot or an exchange.",
         "'Creator' means the wallet that sent the transaction that first minted the token. On launchpads that can be the "
         "launchpad's own wallet, not the person behind the coin.",
-    ] + extra_cant + contract_traps_cant
+    ] + extra_cant + contract_traps_cant + creator_network_cant))
     return r
 
 

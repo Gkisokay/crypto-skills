@@ -1,5 +1,6 @@
 """Bounded creator fee-flow and funding-network checks."""
 import collections
+import inspect
 import threading
 import time
 
@@ -86,7 +87,15 @@ class BudgetRpc:
         self.batch_size = getattr(rpc, "batch_size", 20)
         self._lock = threading.Lock()
 
-    def _take(self, count):
+    @staticmethod
+    def _accepts(method, keyword):
+        parameters = inspect.signature(method).parameters.values()
+        return any(
+            parameter.name == keyword or parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+
+    def _take(self, count, retry=False):
         with self._lock:
             if self.clock() >= self.deadline:
                 self.state["capped"] = True
@@ -95,26 +104,41 @@ class BudgetRpc:
                 self.state["capped"] = True
                 raise CallCapReached("creator-network call cap reached")
             self.state["calls"] += count
+            if retry:
+                self.state["retries"] = self.state.get("retries", 0) + count
+
+    def _retry(self, count):
+        self._take(count, retry=True)
 
     def call(self, method, params, deadline=None):
         self._take(1)
-        return self.rpc.call(method, params, deadline=min(deadline or self.deadline, self.deadline))
+        kwargs = {"deadline": min(deadline or self.deadline, self.deadline)}
+        if self._accepts(self.rpc.call, "retry_hook"):
+            kwargs["retry_hook"] = self._retry
+        return self.rpc.call(method, params, **kwargs)
 
     def batch(self, calls, deadline=None):
         self._take(len(calls))
-        return self.rpc.batch(calls, deadline=min(deadline or self.deadline, self.deadline))
+        kwargs = {"deadline": min(deadline or self.deadline, self.deadline)}
+        if self._accepts(self.rpc.batch, "retry_hook"):
+            kwargs["retry_hook"] = self._retry
+        return self.rpc.batch(calls, **kwargs)
 
-    def call_once(self, method, params):
+    def call_once(self, method, params, deadline=None):
         self._take(1)
         if not hasattr(self.rpc, "call_once"):
             raise RuntimeError("RPC has no one-shot call helper")
-        return self.rpc.call_once(method, params, deadline=self.deadline)
+        kwargs = {"deadline": min(deadline or self.deadline, self.deadline)}
+        if self._accepts(self.rpc.call_once, "retry_hook"):
+            kwargs["retry_hook"] = self._retry
+        return self.rpc.call_once(method, params, **kwargs)
 
     def logs(self, flt, frm, to, cap=None):
         try:
-            return self.rpc.logs(
-                flt, frm, to, cap=cap, deadline=self.deadline, charge=self._take,
-            )
+            kwargs = {"cap": cap, "deadline": self.deadline, "charge": self._take}
+            if self._accepts(self.rpc.logs, "retry_charge"):
+                kwargs["retry_charge"] = self._retry
+            return self.rpc.logs(flt, frm, to, **kwargs)
         except TimeoutError:
             self.state["capped"] = True
             raise
@@ -131,6 +155,7 @@ def _blank():
         "related_contracts_controlled": 0,
         "contract_histories_skipped": 0,
         "calls": 0,
+        "retries": 0,
         "seconds": 0.0,
         "capped": False,
         "cant_check": [],
@@ -260,7 +285,9 @@ def _profile_labels(cc, rpc, destinations, hop1, hop2, early, routers=None, code
                 }])
                 callers = {(trace.get("action") or {}).get("from") for trace in traces or []}
                 caller_count = len(callers - {None})
-            except RuntimeError as error:
+            except TimeoutError:
+                raise
+            except (RuntimeError, OSError) as error:
                 if trace_unavailable is not None:
                     message = str(error).lower()
                     trace_unavailable[destination] = (
@@ -520,14 +547,13 @@ def _read_contracts(rpc, candidates, network_labels, head):
                         roles[contract][name].append(account)
                 for contract, contract_roles in roles.items():
                     details[contract]["roles"] = dict(contract_roles)
-                unchecked_starts = sorted({
-                    candidates[contract]["block"] for contract in timelocks
-                    if candidates[contract].get("deployment_block") is None
-                })
-                errors.extend(
-                    RuntimeError(f"roles granted before block {start} not checked")
-                    for start in unchecked_starts
-                )
+                if any(
+                    candidates[contract].get("deployment_block") is None
+                    for contract in timelocks
+                ):
+                    errors.append(RuntimeError(
+                        f"roles granted before block {start} not checked"
+                    ))
 
     for detail in details.values():
         controllers = []
@@ -565,6 +591,19 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
     trace_unavailable = {}
 
     def stage_error(stage, error):
+        retries = result["retries"]
+        calls = result["calls"]
+        if (isinstance(error, TimeoutError) and retries
+                and retries / max(calls, 1) >= 0.3):
+            prefix = f"couldn't check {stage}"
+            result["cant_check"] = [
+                note for note in result["cant_check"] if not note.startswith(prefix)
+            ]
+            suffix = "retry" if retries == 1 else "retries"
+            result["cant_check"].append(
+                f"{prefix} cut short: RPC throttling ({retries} {suffix})"
+            )
+            return
         if stage == "related/controlled contracts":
             reasons = (
                 str(error).split(";") if isinstance(error, (RuntimeError, TimeoutError))

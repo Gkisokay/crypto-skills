@@ -1,3 +1,4 @@
+import collections
 import sys
 import unittest
 from pathlib import Path
@@ -356,7 +357,10 @@ class CreatorNetworkTests(unittest.TestCase):
         self.assertIn("controlled by", details[self.CONTRACT]["found_by"])
         self.assertIsInstance(error, OSError)
 
-    def test_call_only_timelock_reports_unchecked_earlier_roles(self):
+    def test_call_only_timelock_reports_actual_role_scan_start(self):
+        deployed = addr(78)
+        scans = []
+
         class Rpc:
             batch_size = 20
 
@@ -365,13 +369,22 @@ class CreatorNetworkTests(unittest.TestCase):
                         for _, params in calls]
 
             def logs(self, flt, frm, to, cap=None, deadline=None, charge=None):
+                scans.append((frm, to))
                 return [], True
 
         _, error = creator_network._read_contracts(
-            Rpc(), {self.CONTRACT: {"block": 80, "deployer": None, "callers": [self.CREATOR]}},
+            Rpc(), {
+                deployed: {
+                    "block": 20, "deployment_block": 20,
+                    "deployer": self.CREATOR, "callers": [],
+                },
+                self.CONTRACT: {"block": 80, "deployer": None, "callers": [self.CREATOR]},
+            },
             {self.CREATOR: "the creator wallet"}, 100,
         )
-        self.assertIn("roles granted before block 80 not checked", str(error))
+        self.assertEqual(scans, [(20, 100)])
+        self.assertIn("roles granted before block 20 not checked", str(error))
+        self.assertNotIn("roles granted before block 80 not checked", str(error))
 
     def test_related_contract_follows_funded_wallet_with_134_transactions(self):
         histories = {
@@ -816,6 +829,35 @@ class CreatorNetworkTests(unittest.TestCase):
         )
         self.assertFalse(any("no trace_filter" in note for note in r["creator_network"]["cant_check"]))
 
+    def test_trace_unavailable_only_matches_method_not_found_errors(self):
+        destination = addr(79)
+
+        class Rpc:
+            def __init__(self, message):
+                self.message = message
+
+            def batch(self, calls):
+                return ["0x1", "0x6000"]
+
+            def call_once(self, method, params):
+                raise RuntimeError(self.message)
+
+        cases = {
+            "error -32601": True,
+            "method not found": True,
+            "trace_filter does not exist": True,
+            "trace_filter is not available": True,
+            "trace backend reset": False,
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message):
+                unavailable = {}
+                creator_network._profile_labels(
+                    cc, Rpc(message), [destination], self.HOP1, self.HOP2, set(),
+                    trace_unavailable=unavailable,
+                )
+                self.assertEqual(unavailable, {destination: expected})
+
     def test_all_known_universal_routers_are_excluded_from_claims(self):
         expected = {
             "ethereum": "0x66a9893cc07d91d95644aedd05d03f95e1dba8af",
@@ -1113,6 +1155,18 @@ class CreatorNetworkTests(unittest.TestCase):
         )[destination]
         self.assertEqual(profile["label"], "contract")
 
+        class FailedTraceRpc(TraceRpc):
+            def call_once(self, method, params):
+                raise OSError("connection reset")
+
+        unavailable = {}
+        profile = creator_network._profile_labels(
+            cc, FailedTraceRpc(), [destination], self.HOP1, self.HOP2, set(),
+            trace_unavailable=unavailable,
+        )[destination]
+        self.assertEqual(profile["label"], "contract")
+        self.assertEqual(unavailable, {destination: False})
+
     def test_solana_repeated_swap_program_is_not_called_a_fee_claim(self):
         creator = "Creator11111111111111111111111111111111111"
 
@@ -1156,6 +1210,49 @@ class CreatorNetworkTests(unittest.TestCase):
             budget.logs({}, 0, 99)
         self.assertEqual(state, {"calls": 3, "capped": True})
 
+    def test_budget_rpc_counts_log_transport_retries_separately(self):
+        raw = cc.Rpc("u", 100, 1)
+
+        def request(url, body, deadline=None, retry_hook=None):
+            retry_hook(1)
+            return {"result": []}
+
+        raw._request = request
+        state = {"calls": 0, "retries": 0, "capped": False}
+        budget = creator_network.BudgetRpc(raw, 10**12, 3, state, clock=lambda: 0)
+        self.assertEqual(budget.logs({}, 0, 99), ([], True))
+        self.assertEqual(state, {"calls": 2, "retries": 1, "capped": False})
+
+    def test_budget_rpc_charges_call_batch_and_call_once_retries(self):
+        raw = cc.Rpc("u", 100, 1)
+        attempts = collections.Counter()
+
+        def request(url, body, deadline=None, retry_hook=None):
+            method = body[0]["method"] if isinstance(body, list) else body["method"]
+            attempts[method] += 1
+            if method == "eth_blockNumber" and attempts[method] == 1:
+                return {"error": {"code": -32000, "message": "throttled"}}
+            if method == "trace_filter":
+                retry_hook(1)
+                return {"result": []}
+            if method == "eth_getCode" and attempts[method] == 1:
+                return [{"id": 0, "error": {"code": -32000, "message": "throttled"}}]
+            if isinstance(body, list):
+                return [{"id": index, "result": "0x"} for index in range(len(body))]
+            return {"result": "0x1"}
+
+        raw._request = request
+        state = {"calls": 0, "retries": 0, "capped": False}
+        budget = creator_network.BudgetRpc(raw, 10**12, 20, state, clock=lambda: 0)
+        with mock.patch.object(raw, "_retry_sleep"):
+            self.assertEqual(budget.call("eth_blockNumber", []), "0x1")
+            self.assertEqual(budget.call_once("trace_filter", [{}]), [])
+            self.assertEqual(budget.batch([
+                ("eth_getCode", [self.CREATOR, "latest"]),
+                ("eth_getCode", [self.HOP1, "latest"]),
+            ]), ["0x", "0x"])
+        self.assertEqual(state, {"calls": 8, "retries": 4, "capped": False})
+
     def test_budget_rpc_does_not_retry_type_error_without_deadline(self):
         class Rpc:
             batch_size = 20
@@ -1172,6 +1269,30 @@ class CreatorNetworkTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             budget.call("eth_blockNumber", [])
         self.assertEqual(raw.calls, 1)
+
+    def test_retry_heavy_call_cap_reports_rpc_throttling(self):
+        raw = cc.Rpc("u", 100, 1)
+        requests = []
+
+        def request(url, body, deadline=None, retry_hook=None):
+            requests.append(body)
+            return {"error": {"code": -32000, "message": "throttled"}}
+
+        raw._request = request
+        r = self.report()
+        with mock.patch.object(raw, "_retry_sleep"), \
+                mock.patch.object(creator_network, "CREATOR_NETWORK_CALL_CAP", 3), \
+                mock.patch.object(creator_network, "CONTRACT_BUDGET_FRACTION", 0):
+            creator_network.add_evm_creator_network(
+                cc, raw, r, addr(40), 100, 10**18, 1_000, clock=lambda: 0,
+            )
+        self.assertEqual(r["creator_network"]["calls"], 3)
+        self.assertEqual(r["creator_network"]["retries"], 2)
+        self.assertEqual(len(requests), 3)
+        self.assertIn(
+            "couldn't check fee flow cut short: RPC throttling (2 retries)",
+            r["creator_network"]["cant_check"],
+        )
 
     def test_exception_becomes_couldnt_check_without_escaping(self):
         r = self.report()

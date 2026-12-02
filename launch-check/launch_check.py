@@ -203,16 +203,18 @@ class Rpc:
         if wait > 0:
             time.sleep(wait)
 
-    def call(self, method, params, deadline=None, request_hook=None):
+    def call(self, method, params, deadline=None, request_hook=None, retry_hook=None):
+        retry_hook = request_hook if retry_hook is None else retry_hook
         for i in range(6):
             if deadline is not None and MONO() >= deadline:
                 raise TimeoutError("RPC deadline reached")
-            if request_hook is not None:
-                request_hook(1)
+            hook = request_hook if i == 0 else retry_hook
+            if hook is not None:
+                hook(1)
             self._pace(1, deadline=deadline)
             request_kwargs = {"deadline": deadline}
-            if request_hook is not None:
-                request_kwargs["retry_hook"] = request_hook
+            if retry_hook is not None:
+                request_kwargs["retry_hook"] = retry_hook
             d = self._request(
                 self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                 **request_kwargs,
@@ -231,12 +233,14 @@ class Rpc:
                 raise RuntimeError(f"{method}: {err}")
             self._retry_sleep(i, deadline)
 
-    def call_once(self, method, params, deadline=None):
+    def call_once(self, method, params, deadline=None, retry_hook=None):
         self._pace(1, deadline=deadline)
+        request_kwargs = {"deadline": deadline}
+        if retry_hook is not None:
+            request_kwargs["retry_hook"] = retry_hook
         d = self._request(
-            self.url,
-            {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            deadline=deadline,
+            self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            **request_kwargs,
         )
         if "error" not in d:
             return d["result"]
@@ -247,20 +251,32 @@ class Rpc:
             raise PrunedState(f"{method}: {err}")
         raise RuntimeError(f"{method}: {err}")
 
-    def _call_or_none(self, method, params, deadline=None):
+    def _call_or_none(self, method, params, deadline=None, request_hook=None, retry_hook=None):
         try:
-            return self.call(method, params, deadline=deadline)
+            kwargs = {"deadline": deadline}
+            if request_hook is not None:
+                kwargs["request_hook"] = request_hook
+            if retry_hook is not None:
+                kwargs["retry_hook"] = retry_hook
+            return self.call(method, params, **kwargs)
         except Reverted:
             return None  # same contract as a batch item: a reverted call reads as None
 
-    def _batch(self, part, deadline=None):
+    def _batch(self, part, deadline=None, retry_hook=None):
         body = [{"jsonrpc": "2.0", "id": j, "method": m, "params": p} for j, (m, p) in enumerate(part)]
         last = None
         for i in range(6):
+            if i and retry_hook is not None:
+                retry_hook(len(part))
             self._pace(len(part), deadline=deadline)
-            res = self._request(self.url, body, deadline=deadline)
+            request_kwargs = {"deadline": deadline}
+            if retry_hook is not None:
+                request_kwargs["retry_hook"] = lambda _count: retry_hook(len(part))
+            res = self._request(self.url, body, **request_kwargs)
             if not isinstance(res, list):  # some RPCs don't take batches
-                return [self._call_or_none(m, p, deadline=deadline) for m, p in part]
+                return [self._call_or_none(
+                    m, p, deadline=deadline, request_hook=retry_hook, retry_hook=retry_hook,
+                ) for m, p in part]
             got = {}
             retry = False
             errs = []
@@ -286,13 +302,15 @@ class Rpc:
             self._retry_sleep(i, deadline)
         raise RuntimeError(f"batch kept failing: {last[:1]}")
 
-    def batch(self, calls, size=None, deadline=None):
+    def batch(self, calls, size=None, deadline=None, retry_hook=None):
         size = size or self.batch_size
         parts = [calls[i:i + size] for i in range(0, len(calls), size)]
         with ThreadPoolExecutor(self.workers) as ex:
-            return [x for part in ex.map(lambda p: self._batch(p, deadline=deadline), parts) for x in part]
+            return [x for part in ex.map(
+                lambda p: self._batch(p, deadline=deadline, retry_hook=retry_hook), parts,
+            ) for x in part]
 
-    def _range(self, flt, a, b, seen=None, deadline=None, charge=None):
+    def _range(self, flt, a, b, seen=None, deadline=None, charge=None, retry_charge=None):
         if seen and seen[0] > seen[1]:
             return []  # past the caller's cap: logs() reports the scan as incomplete, so the rest isn't read
         if deadline is not None and MONO() >= deadline:
@@ -302,6 +320,8 @@ class Rpc:
             kwargs["deadline"] = deadline
         if charge is not None:
             kwargs["request_hook"] = charge
+        if retry_charge is not None:
+            kwargs["retry_hook"] = retry_charge
         try:
             got = self.call("eth_getLogs", [dict(flt, fromBlock=hex(a), toBlock=hex(b))], **kwargs)
         except RuntimeError as e:
@@ -311,14 +331,14 @@ class Rpc:
             msg = str(e)
             if self._is_logs_range_error(msg):
                 self.chunk = min(self.chunk, max(mid - a + 1, 10))  # hard block-range caps should tune later spans
-            return self._range(flt, a, mid, seen, deadline, charge) + self._range(
-                flt, mid + 1, b, seen, deadline, charge
+            return self._range(flt, a, mid, seen, deadline, charge, retry_charge) + self._range(
+                flt, mid + 1, b, seen, deadline, charge, retry_charge
             )
         if seen:
             seen[0] += len(got)
         return got
 
-    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None):
+    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, retry_charge=None):
         """Logs from block frm to to, fetched in parallel waves; stops early once past cap."""
         spans = [(b, min(b + self.chunk - 1, to)) for b in range(frm, to + 1, self.chunk)]
         got = []
@@ -326,7 +346,9 @@ class Rpc:
         with ThreadPoolExecutor(self.workers) as ex:
             for i in range(0, len(spans), self.workers * 2):
                 for part in ex.map(
-                    lambda ab: self._range(flt, *ab, seen, deadline, charge),
+                    lambda ab: self._range(
+                        flt, *ab, seen, deadline, charge, retry_charge,
+                    ),
                     spans[i:i + self.workers * 2],
                 ):
                     got += part

@@ -203,6 +203,15 @@ class RpcBatch(unittest.TestCase):
         self.assertEqual(cc.Rpc("u", 1000, 1).batch([("m", []), ("m", [])]), [None, "0x2"])
         self.assertEqual(len(calls), 1)
 
+    def test_non_batch_fallback_keeps_old_call_signature_without_hook(self):
+        class SingleOnlyRpc(cc.Rpc):
+            def call(self, method, params, deadline=None):
+                return method
+
+        rpc = SingleOnlyRpc("u", 1000, 1)
+        rpc._request = lambda url, body, deadline=None: {"error": "batches unsupported"}
+        self.assertEqual(rpc.batch([("first", []), ("second", [])]), ["first", "second"])
+
     def test_block_search_never_asks_for_ancient_blocks(self):
         # publicnode refuses old blocks as archive requests, so the search starts near the target time
         asked = []

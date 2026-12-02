@@ -25,6 +25,7 @@ Use the full address (copycat tokens share names and tickers):
 python3 <this skill's folder>/launch_check.py <address>            # chain auto-detected from DexScreener
 python3 <this skill's folder>/launch_check.py <address> --chain base
 python3 <this skill's folder>/launch_check.py <address> --json      # full data, for follow-up questions
+python3 <this skill's folder>/launch_check.py <address> --quick     # older EVM coin with a known age: skip slow history
 python3 -m unittest discover -s tests -q                            # from repo root, runs all tests
 ```
 
@@ -33,12 +34,15 @@ tokens; Elysium's serial-launcher step can add up to ~2 minutes. Tell the user i
 running. It sends the token address and the wallet addresses it looks up to DexScreener, GeckoTerminal and the
 chain's RPC endpoint; say so if the user asks what is shared.
 
-launch-check is built for coins in their first 7 days; older coins still get supply/FDV/holder summaries, but launch,
-bundle and liquidity checks are skipped. If the user wants the creator's share, funder clusters and labeled holders
-of an older coin, add `--any-age` (in code: `check(address, chain, any_age=True)`). It reads the coin's whole
-history, so it takes minutes; say so before running it. The liquidity checks (who controls it, whether it was
-pulled) stay skipped and the report says so. On a coin with more than 150,000 transfers the holder list still
-falls back to the summary.
+launch-check is built for coins in their first 7 days. On older EVM coins the CLI automatically reads the whole
+history and runs the launch, creator, funder and holder checks, so it takes minutes; say so before running it. The
+liquidity checks (who controls it, whether it was pulled) stay skipped and the report says so. When DexScreener
+provides the coin's age, add `--quick` to skip those slow history checks; supply/FDV, serial-launcher,
+holder-summary/pattern, copycat and contract-trap checks still run. In code, `check(address, chain)` keeps the quick
+behavior, `any_age=None` is automatic and `any_age=True` explicitly runs the full checks. The old `--any-age` flag
+is still accepted but is no longer needed. Solana always scans its capped launch window, including liquidity-pull
+checks, so `--quick` does not change the Solana path. On a coin with more than 150,000 transfers the holder list
+still falls back to the summary.
 
 If the script exits with an error line instead of a report, show the user that line and what it suggests. An error
 is not a result: do not say or imply anything about the coin from a failed run. If the address isn't listed on
@@ -124,7 +128,7 @@ What works with no keys, what needs a free key, and what we've actually tested:
 
 | Chain | No key (public RPC) | With a free key |
 |---|---|---|
-| Base | ✅ new launches, tested Nov 11–12 2026 on coins minutes to hours old (publicnode), 3–10 s; 40–110 s on a busier one Nov 15. Older coins: the launch checks are skipped with a note (publicnode refuses old state without a token) | PublicNode token: older launches and more funders |
+| Base | ✅ new launches, tested Nov 11–12 2026 on coins minutes to hours old (publicnode), 3–10 s; 40–110 s on a busier one Nov 15. Older launch history is unavailable (publicnode refuses old state without a token) | PublicNode token: older launches and more funders |
 | BNB Chain | ⚠️ launch, holder and liquidity checks work (publicnode, ~1 min); tracing who funded the first buyers often runs out of its 60 s budget, and the report says so | PublicNode token: older launches and more funders |
 | Robinhood Chain | ⚠️ same as BNB Chain (official RPC), 1–3 min on new launches | your own RPC is faster (not tested) |
 | Elysium | ⚠️ Kinetiq's official public RPC works but is slow (1–2 min), funder tracing runs out of time, and serial-launcher discovery can add up to ~2 min | Conduit API key (free tier at app.conduit.xyz, not tested yet) |

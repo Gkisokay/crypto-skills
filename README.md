@@ -48,10 +48,12 @@ Paste a token address, get back:
 - **Copycat names:** same name or ticker as a bigger, older coin.
 - **Solana liquidity pulls** from PumpSwap, Meteora and Raydium CPMM pools.
 
-launch-check is built for coins in their first 7 days. Older coins still get supply/FDV/holder summaries, but launch,
-bundle and liquidity checks are skipped. Add `--any-age` to run the launch, creator, funder and holder checks on an older coin anyway (creator's
-share, funder clusters, labeled holders). It reads the coin's whole history, so it takes minutes; the liquidity
-checks stay skipped.
+launch-check is built for coins in their first 7 days. On older EVM coins, the CLI automatically runs the launch,
+creator, funder and holder checks (creator's share, funder clusters, labeled holders). It reads the coin's whole
+history, so it takes minutes; the liquidity checks stay skipped. When DexScreener provides the coin's age, add
+`--quick` to skip those slow history checks; supply/FDV, serial-launcher, holder-summary/pattern, copycat and
+contract-trap checks still run. The old `--any-age` flag is still accepted but is no longer needed. Solana always
+scans its capped launch window, including liquidity-pull checks, so `--quick` does not change the Solana path.
 
 It will never tell you a coin is "safe". The best it can say is that these checks found no red flags.
 
@@ -77,7 +79,7 @@ Check those separately before you buy. Every report ends with a "Couldn't check"
 | Robinhood Chain | ⚠️ same as BNB Chain; 1 to 3 minutes | — |
 | Ethereum | ❌ the report says the launch checks didn't run | ✅ PublicNode token |
 | HyperEVM | not tested | ✅ PublicNode token |
-| Solana | ❌ the public RPC rate-limits | ✅ Helius key (no liquidity checks on Solana) |
+| Solana | ❌ the public RPC rate-limits | ✅ Helius key (liquidity pulls; no pool-control check) |
 | Elysium | ⚠️ slow; funder tracing runs out of time, and the serial-launcher check can add up to ~2 minutes | not tested yet |
 
 A coin that is only minutes old may not be on DexScreener yet. The tool then asks you to pass `--chain`, and the
@@ -133,14 +135,15 @@ mkdir -p ~/.claude/skills && cp -R launch-check cluster-map ~/.claude/skills/
 ```
 python3 launch-check/launch_check.py <address>
 python3 launch-check/launch_check.py <address> --chain base
-python3 launch-check/launch_check.py <address> --any-age     # coins older than 7 days: creator, clusters, holders (slow)
+python3 launch-check/launch_check.py <address> --quick       # older EVM coin with a known age: skip slow history checks
 python3 -m unittest discover -s tests -q
 ```
 
 A check takes from seconds to about two minutes on Base and one to three minutes on Robinhood Chain; Elysium's
 serial-launcher step can add up to ~2 minutes. On an
-older coin, the report says the launch checks didn't run because launch-check is for the first 7 days; `--any-age`
-runs them anyway, except the liquidity checks.
+older EVM coin, the launch, creator, funder and holder checks run automatically and take minutes; the liquidity
+checks stay skipped. Use `--quick` to skip the slow launch-history checks when DexScreener provides the coin's age.
+On Solana, `--quick` has no effect.
 
 Always paste the full address. Copycat tokens share names and tickers.
 

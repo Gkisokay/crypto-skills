@@ -2,9 +2,11 @@
 """Launch check: who launched a token, who bought first, who funded them, and who holds it now.
 
 Usage:  python3 launch_check.py <token address> [--chain ethereum|base|bsc|robinhood|elysium|hyperevm] [--json] [--debug]
-                                               [--any-age]
+                                               [--quick] [--any-age]
         (Solana mints are detected by their address format)
-        --any-age runs the launch, creator, funder and holder checks on coins older than 7 days too (takes minutes)
+        Older EVM coins run the launch, creator, funder and holder checks automatically (takes minutes)
+        --quick skips those checks when DexScreener provides an older EVM coin's age; it does not change Solana
+        --any-age remains accepted as a compatibility alias
 
 Public RPCs by default. PUBLICNODE_TOKEN (free, allnodes.com/publicnode) unlocks archive data on Ethereum, Base, BNB and HyperEVM;
 RPC_<CHAIN> (e.g. RPC_BASE) uses your own endpoint. Solana: HELIUS_API_KEY (free) or RPC_SOLANA.
@@ -1003,23 +1005,27 @@ def check(addr, chain=None, any_age=False):
     head_ts = rpc.block_ts(head)
     bt = (head_ts - rpc.block_ts(head - 1000)) / 1000 or 1.0
     old = False
+    automatic_old_age = None
     if m and m.get("first_pair_ts"):
         age_s = head_ts - m["first_pair_ts"]
         if age_s > MAX_AGE_DAYS * 86400:
             age_d = int(age_s / 86400)
-            if not any_age:
+            if any_age is False:
                 r["notes"].append(f"This coin is {age_d} days old. launch-check is built for new launches (first {MAX_AGE_DAYS} days), "
-                                  "so the launch, bundle and liquidity checks were skipped. Run it again with --any-age for the "
-                                  "creator's share, funder clusters and labeled holders (takes minutes).")
+                                  "so the launch, bundle and liquidity checks were skipped. The full run is the default "
+                                  "for older coins; this run used --quick.")
                 import serial_launcher as serial_checks
                 serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, None, head)
                 out = finish(r, rpc, addr, unit, total, burned, None, head)
                 out["cant_check"] += [line for line in serial_cant if line not in out["cant_check"]]
                 return out
             old = True
-            r["notes"].append(f"This coin is {age_d} days old. launch-check is built for new launches (first {MAX_AGE_DAYS} days); "
-                              "--any-age ran the launch, creator, funder and holder checks anyway. The liquidity checks (who "
-                              "controls it, whether it was pulled) were skipped: on an old coin they take many minutes.")
+            if any_age is None:
+                automatic_old_age = age_d
+            else:
+                r["notes"].append(f"This coin is {age_d} days old. launch-check is built for new launches (first {MAX_AGE_DAYS} days); "
+                                  "--any-age ran the launch, creator, funder and holder checks anyway. The liquidity checks (who "
+                                  "controls it, whether it was pulled) were skipped: on an old coin they take many minutes.")
     out_of_history = False
     try:
         anchor = (rpc.block_at(m["first_pair_ts"], head, head_ts, bt)
@@ -1045,6 +1051,9 @@ def check(addr, chain=None, any_age=False):
             mint = found[0]
         b = frm - 1
     if not mint:
+        if automatic_old_age is not None:
+            r["notes"].append(f"This coin is {automatic_old_age} days old. The launch, creator, funder and holder checks "
+                              "were attempted automatically but couldn't run.")
         r["notes"].append("Couldn't find the mint, so the launch and liquidity checks were skipped: the RPC doesn't serve history that far back. "
                           + ("Set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) and run it again."
                              if "publicnode.com" in rpc.url else
@@ -1066,6 +1075,10 @@ def check(addr, chain=None, any_age=False):
     creator = mint_tx["from"].lower()
     r["launch"] = {"block": t0, "ts": t0_ts, "creator": creator, "block_time_s": round(bt, 3)}
     r["creator"] = creator
+    if automatic_old_age is not None:
+        r["notes"].append(f"This coin is {automatic_old_age} days old. The launch, creator, funder and holder checks ran "
+                          f"automatically because the coin is {automatic_old_age} days old; this takes minutes. The liquidity "
+                          "checks (who controls it, whether it was pulled) were skipped: on an old coin they take many minutes.")
 
     win = int(LAUNCH_WINDOW_S / bt)
     all_logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
@@ -1666,7 +1679,8 @@ def run(argv):
     else:
         raise SystemExit(f"'{addr}' isn't a token address. Pass the contract address: 0x followed by 40 hex characters, "
                          "or a Solana mint address (32 to 44 base58 characters).")
-    r = check(addr, chain, any_age="--any-age" in argv)
+    any_age = False if "--quick" in argv else True if "--any-age" in argv else None
+    r = check(addr, chain, any_age=any_age)
     print(json.dumps(r, indent=1) if "--json" in argv else fmt(r))
 
 

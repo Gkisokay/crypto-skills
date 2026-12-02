@@ -369,12 +369,13 @@ class NoArchive(unittest.TestCase):
     def tearDown(self):
         cc.Rpc, cc.market, cc.gt_holders = self._saved
 
-    def test_old_token_gets_a_note_not_a_crash(self):
-        r = cc.check("0x" + "ab" * 20, "base")
-        self.assertTrue(any("first 7 days" in n for n in r["notes"]), r["notes"])
+    def test_old_token_reports_failed_automatic_attempt(self):
+        r = cc.check("0x" + "ab" * 20, "base", any_age=None)
+        self.assertTrue(any("attempted automatically" in n and "couldn't run" in n for n in r["notes"]), r["notes"])
+        self.assertFalse(any("ran automatically" in n for n in r["notes"]), r["notes"])
 
     def test_report_says_launch_checks_did_not_run(self):
-        out = cc.fmt(cc.check("0x" + "ab" * 20, "base"))
+        out = cc.fmt(cc.check("0x" + "ab" * 20, "base", any_age=None))
         self.assertIn("launch checks didn't run", out)
         self.assertNotIn("Too many transfers", out)
 
@@ -431,14 +432,14 @@ class AgeGate(unittest.TestCase):
         cc.Rpc, cc.market, cc.gt_holders = self._saved
 
     def test_old_coin_skips_launch_checks_without_log_scans(self):
-        r = cc.check("0x" + "ab" * 20, "base")
+        r = cc.check("0x" + "ab" * 20, "base", any_age=False)
         self.assertEqual(self.made[0].logs_calls, 0)
         self.assertTrue(any("16 days old" in n and "first 7 days" in n for n in r["notes"]), r["notes"])
         self.assertIn("launch checks didn't run", cc.fmt(r))
 
 
 class AnyAge(unittest.TestCase):
-    """--any-age / check(any_age=True): a 16-day-old coin still gets its creator, clusters and labeled holders."""
+    """Automatic and explicit any-age checks on a 16-day-old coin."""
     TOKEN = "0x" + "ab" * 20
     POOL = "0x" + "cd" * 20
     MAKER = "0x" + "c1" * 20
@@ -548,18 +549,32 @@ class AnyAge(unittest.TestCase):
         for mod, name, value in self._saved:
             setattr(mod, name, value)
 
+    def test_automatic_runs_full_checks_on_an_old_coin(self):
+        r = cc.check(self.TOKEN, "base", any_age=None)
+        self.assertGreater(self.made[0].logs_calls, 0)
+        self.assertEqual(r["creator"], self.MAKER)
+        self.assertEqual([(c["funder"], sorted(c["wallets"])) for c in r["clusters"]], [(self.FUNDER, self.BUYERS)])
+        self.assertIn("top", r["holders"])
+        self.assertTrue(any("16 days old" in n and "ran automatically" in n and "takes minutes" in n
+                            for n in r["notes"]), r["notes"])
+        self.assertEqual(len(self.serial_calls), 1)
+
     def test_default_still_skips_an_old_coin(self):
         r = cc.check(self.TOKEN, "base")
         self.assertEqual(self.made[0].logs_calls, 0)
         self.assertNotIn("launch", r)
         self.assertNotIn("clusters", r)
         self.assertNotIn("top", r["holders"])
-        self.assertTrue(any("16 days old" in n and "first 7 days" in n for n in r["notes"]), r["notes"])
-        self.assertEqual(len(self.serial_calls), 1)
 
-    def test_default_note_points_to_any_age(self):
-        r = cc.check(self.TOKEN, "base")
-        self.assertTrue(any("--any-age" in n for n in r["notes"]), r["notes"])
+    def test_false_keeps_the_quick_path(self):
+        r = cc.check(self.TOKEN, "base", any_age=False)
+        self.assertEqual(self.made[0].logs_calls, 0)
+        self.assertNotIn("launch", r)
+        self.assertNotIn("clusters", r)
+        self.assertNotIn("top", r["holders"])
+        self.assertTrue(any("full run is the default for older coins" in n and "this run used --quick" in n
+                            for n in r["notes"]), r["notes"])
+        self.assertFalse(any("Pass --quick" in n for n in r["notes"]), r["notes"])
 
     def test_any_age_finds_the_creator_and_their_share(self):
         r = cc.check(self.TOKEN, "base", any_age=True)
@@ -612,18 +627,30 @@ class AnyAge(unittest.TestCase):
         fresh = cc.market(self.TOKEN, "base")[1]
         fresh["first_pair_ts"] = self.HEAD - 86400
         cc.market = lambda addr, chain: ("base", fresh)
-        self.assertEqual(cc.check(self.TOKEN, "base", any_age=True), cc.check(self.TOKEN, "base"))
-        self.assertEqual(self.lp_scans, ["control", "control v4", "pulls"] * 2)
+        default = cc.check(self.TOKEN, "base")
+        self.assertEqual(cc.check(self.TOKEN, "base", any_age=None), default)
+        self.assertEqual(cc.check(self.TOKEN, "base", any_age=True), default)
+        self.assertEqual(cc.check(self.TOKEN, "base", any_age=False), default)
+        self.assertEqual(self.lp_scans, ["control", "control v4", "pulls"] * 4)
 
-    def test_flag_reaches_check(self):
+    def test_cli_age_flags_reach_check(self):
         import contextlib
         import io
         seen = []
         cc.check = lambda addr, chain=None, any_age=False: seen.append((addr, chain, any_age)) or {"x": 1}
         with contextlib.redirect_stdout(io.StringIO()):
+            cc.run([self.TOKEN, "--chain", "base", "--json", "--quick"])
             cc.run([self.TOKEN, "--chain", "base", "--json", "--any-age"])
+        self.assertEqual(seen, [(self.TOKEN, "base", False), (self.TOKEN, "base", True)])
+
+    def test_cli_default_is_automatic(self):
+        import contextlib
+        import io
+        seen = []
+        cc.check = lambda addr, chain=None, any_age=False: seen.append((addr, chain, any_age)) or {"x": 1}
+        with contextlib.redirect_stdout(io.StringIO()):
             cc.run([self.TOKEN, "--json"])
-        self.assertEqual(seen, [(self.TOKEN, "base", True), (self.TOKEN, None, False)])
+        self.assertEqual(seen, [(self.TOKEN, None, None)])
 
 
 class SwapSourcedBuyers(unittest.TestCase):

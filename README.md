@@ -78,7 +78,7 @@ Check those separately before you buy. Every report ends with a "Couldn't check"
 | Ethereum | ❌ the report says the launch checks didn't run | ✅ PublicNode token |
 | HyperEVM | not tested | ✅ PublicNode token |
 | Solana | ❌ the public RPC rate-limits | ✅ Helius key (no liquidity checks on Solana) |
-| Elysium | ⚠️ slow; funder tracing runs out of time | not tested yet |
+| Elysium | ⚠️ slow; funder tracing runs out of time, and the serial-launcher check can add up to ~2 minutes | not tested yet |
 
 A coin that is only minutes old may not be on DexScreener yet. The tool then asks you to pass `--chain`, and the
 report says the liquidity checks had nothing to check. Run it again a few minutes later.
@@ -137,7 +137,8 @@ python3 launch-check/launch_check.py <address> --any-age     # coins older than 
 python3 -m unittest discover -s tests -q
 ```
 
-A check takes from seconds to about two minutes on Base and one to three minutes on Robinhood Chain. On an
+A check takes from seconds to about two minutes on Base and one to three minutes on Robinhood Chain; Elysium's
+serial-launcher step can add up to ~2 minutes. On an
 older coin, the report says the launch checks didn't run because launch-check is for the first 7 days; `--any-age`
 runs them anyway, except the liquidity checks.
 
@@ -145,10 +146,10 @@ Always paste the full address. Copycat tokens share names and tickers.
 
 ## What leaves your machine
 
-The skills have no server, no account and no analytics. Nothing is sent to the author. launch-check reads no files and
-writes none (apart from Python's own `__pycache__` folder). cluster-map caches the answers it gets in
-`~/.cache/cluster-map/` (it can grow to hundreds of MB and is safe to delete) and writes nothing else unless you pass
-`--out`. Both read keys only from environment variables.
+The skills have no server, no account and no analytics. Nothing is sent to the author. launch-check caches its
+serial-launcher index in `~/.cache/launch-check/` (or the directory set by `LAUNCH_CHECK_CACHE`), and otherwise writes only Python's
+`__pycache__` folder. cluster-map caches the answers it gets in `~/.cache/cluster-map/` (it can grow to hundreds of MB
+and is safe to delete) and writes nothing else unless you pass `--out`. Both read keys only from environment variables.
 
 It does make web requests, and each service below sees your IP address, like any website you visit:
 
@@ -156,6 +157,7 @@ It does make web requests, and each service below sees your IP address, like any
 |---|---|
 | DexScreener (`api.dexscreener.com`) | the token address |
 | GeckoTerminal (`api.geckoterminal.com`) | the token address and its chain |
+| Agora (`agoradex.app`, Elysium serial-launcher check) | public launch token addresses from Agora's own index |
 | The chain's RPC endpoint: PublicNode (Ethereum, Base, BNB, HyperEVM), `rpc.mainnet.chain.robinhood.com`, `rpc.elysium.kinetiq.xyz`, `api.mainnet-beta.solana.com`, or Helius / whatever you set in `RPC_<CHAIN>` | the token address, its pool addresses, and the addresses of the creator, the first buyers, their funders and the top holders; your `PUBLICNODE_TOKEN` or `HELIUS_API_KEY` if you set one (to that provider only) |
 
 cluster-map sends the token address and the holder wallets it looks up to the chain's provider: PublicNode (Base),

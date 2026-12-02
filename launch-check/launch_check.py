@@ -9,6 +9,7 @@ Usage:  python3 launch_check.py <token address> [--chain ethereum|base|bsc|robin
 Public RPCs by default. PUBLICNODE_TOKEN (free, allnodes.com/publicnode) unlocks archive data on Ethereum, Base, BNB and HyperEVM;
 RPC_<CHAIN> (e.g. RPC_BASE) uses your own endpoint. Solana: HELIUS_API_KEY (free) or RPC_SOLANA.
 Stdlib only. Reports what it found and what it could not check; it never says a coin is safe.
+Known infrastructure labels are empty until an exchange hot wallet, bridge or multisend contract is verified per chain.
 """
 import collections
 import http.client
@@ -70,6 +71,7 @@ CHAINS = {
     "solana": {"gt": "solana", "rpc": None, "chunk": 0},  # handled by solana_check.py
     "hyperevm": {"gt": "hyperevm", "rpc": "https://hyperliquid-rpc.publicnode.com", "chunk": 1000},  # rpc.hyperliquid.xyz rate-limits too hard
 }
+KNOWN_INFRA = {chain: {} for chain in CHAINS if chain != "solana"}
 
 LAUNCH_WINDOW_S = 180   # early buyers: transfers within this many seconds of the mint
 FUNDING_LOOKBACK_DAYS = 7  # funders: first native-coin deposit into each early buyer, up to this far back
@@ -80,6 +82,7 @@ WORKERS = 4            # parallel RPC requests (per-chain "workers" overrides); 
 MIN_CLUSTER_SHARE = 0.005  # a funder cluster must have bought at least 0.5% of supply to be flagged
 MIN_FDV_FLAG = 50000     # below this an FDV mismatch is noise (dead or rugged coins)
 BUSY_NONCE = 1000       # a funder that has sent this many txs is likely an exchange, faucet or bot
+EXCHANGE_NONCE = 20_000
 MAX_AGE_DAYS = 7
 MIN_POOL_USD = 1000
 BUNDLE_WINDOW_S = 5
@@ -209,6 +212,22 @@ class Rpc:
             if i == 5:
                 raise RuntimeError(f"{method}: {err}")
             self._retry_sleep(i, deadline)
+
+    def call_once(self, method, params, deadline=None):
+        self._pace(1)
+        d = self._request(
+            self.url,
+            {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            deadline=deadline,
+        )
+        if "error" not in d:
+            return d["result"]
+        err = d["error"]
+        if self._is_revert(err):
+            raise Reverted(f"{method}: {err}")
+        if self._is_pruned_state(err):
+            raise PrunedState(f"{method}: {err}")
+        raise RuntimeError(f"{method}: {err}")
 
     def _call_or_none(self, method, params, deadline=None):
         try:
@@ -356,6 +375,27 @@ def funder_clusters(sends, creator, min_wallets=3):
     for f, r in sends:
         by[f].add(r)
     return {f: sorted(ws) for f, ws in by.items() if len(ws) >= min_wallets or f == creator}
+
+
+def build_funder_clusters(chain, sends, creator, recv, total, held_all, nonces, early_buyers):
+    rows = []
+    for funder, wallets in funder_clusters(sends, creator).items():
+        if funder in KNOWN_INFRA.get(chain, {}):
+            continue
+        bought = sum(recv.get(wallet, 0) for wallet in wallets) / total if total else 0.0
+        if bought < MIN_CLUSTER_SHARE and funder != creator:
+            continue
+        nonce = nonces.get(funder, 0)
+        rows.append({
+            "funder": funder,
+            "wallets": wallets,
+            "bought_share": bought,
+            "held_share": sum(held_all.get(wallet, 0) for wallet in wallets) / total if total else 0.0,
+            "buyer_share": len(wallets) / early_buyers if early_buyers else 0.0,
+            "busy": nonce >= BUSY_NONCE,
+            "nonce": nonce,
+        })
+    return rows
 
 
 def bundle_groups(open_ts, buys, total, held=None):
@@ -830,6 +870,15 @@ def flags(r):
     for c in r.get("clusters", []):
         who = ("The creator" if c["funder"] == r.get("creator") else
                f"One {c['funder']} (likely a multisend)" if c["funder"].startswith("contract call") else f"One wallet ({c['funder']})")
+        if c.get("busy") and c["funder"] != r.get("creator"):
+            n = len(c["wallets"])
+            total = (r.get("launch") or {}).get("early_buyers") or n
+            out.append(
+                f"One busy wallet ({c['funder']}) funded {n} of {total} first-window buyers ({n / total:.1%}); "
+                f"they bought {c['bought_share']:.1%} and hold {c['held_share']:.1%} now. It could be an exchange, "
+                "faucet or bot hub, or one operator."
+            )
+            continue
         if c.get("flow_note"):
             out.append(f"{who} funded {len(c['wallets'])} first-minutes buyers; they bought {c['bought_share']:.1%}{c['flow_note']}")
         else:
@@ -962,7 +1011,11 @@ def check(addr, chain=None, any_age=False):
                 r["notes"].append(f"This coin is {age_d} days old. launch-check is built for new launches (first {MAX_AGE_DAYS} days), "
                                   "so the launch, bundle and liquidity checks were skipped. Run it again with --any-age for the "
                                   "creator's share, funder clusters and labeled holders (takes minutes).")
-                return finish(r, rpc, addr, unit, total, burned, None, head)
+                import serial_launcher as serial_checks
+                serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, None, head)
+                out = finish(r, rpc, addr, unit, total, burned, None, head)
+                out["cant_check"] += [line for line in serial_cant if line not in out["cant_check"]]
+                return out
             old = True
             r["notes"].append(f"This coin is {age_d} days old. launch-check is built for new launches (first {MAX_AGE_DAYS} days); "
                               "--any-age ran the launch, creator, funder and holder checks anyway. The liquidity checks (who "
@@ -998,8 +1051,12 @@ def check(addr, chain=None, any_age=False):
                              "Set RPC_" + chain.upper() + " to an archive RPC (most providers' free tiers have one).")
                           if out_of_history else
                           "Couldn't find the mint within 7 days before the first pool, so launch checks were skipped.")
-        return finish(r, rpc, addr, unit, total, burned, None, head, rug_from=None if out_of_history else anchor,
-                      lp_history=not old)
+        import serial_launcher as serial_checks
+        serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, None, head)
+        out = finish(r, rpc, addr, unit, total, burned, None, head, rug_from=None if out_of_history else anchor,
+                     lp_history=not old)
+        out["cant_check"] += [line for line in serial_cant if line not in out["cant_check"]]
+        return out
 
     t0 = int(mint["blockNumber"], 16)
     t0_ts = rpc.block_ts(t0)
@@ -1113,46 +1170,31 @@ def check(addr, chain=None, any_age=False):
         r["bundles"] = snipers.relabel_bundle_groups(r["bundles"], open_ts, buys, total, profiles, held=peak_held)
 
     sends, unresolved = first_funders(rpc, sorted(people), start, min(start + win, head), bt, r)
-    if unresolved:
-        why = r["launch"].get("funding_unresolved") or {}
-        older, unfunded = why.get("older", 0), why.get("unfunded", 0)
-        parts = []
-        if older:
-            parts.append(f"{older} were already funded more than {FUNDING_LOOKBACK_DAYS} days before launch (older wallets, not fresh ones)")
-        if unfunded:
-            parts.append(f"{unfunded} held no native coin in the launch window (someone else paid their gas, or they only received tokens)")
-        if unresolved - older - unfunded > 0:
-            parts.append(f"{unresolved - older - unfunded} were funded inside a contract call, or the lookup didn't finish or the RPC "
-                         "doesn't keep that history (an archive RPC or a key fixes the last two)")
-        r["notes"].append(f"Couldn't find who funded {unresolved} of {len(people)} early buyers: " + "; ".join(parts) + ".")
+    r["launch"]["funding_unresolved_count"] = unresolved
+    r["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
     cl = funder_clusters(sends, creator)
-    busy = {}
+    nonces = {}
     if cl:
-        real = [f for f in cl if f.startswith("0x")]
-        nonces = rpc.batch([("eth_getTransactionCount", [f, "latest"]) for f in real])
-        busy = {f: int(n, 16) >= BUSY_NONCE for f, n in zip(real, nonces)}
+        real = [f for f in cl if f.startswith("0x") and f not in KNOWN_INFRA.get(chain, {})]
+        values = rpc.batch([("eth_getTransactionCount", [f, "latest"]) for f in real])
+        nonces = {f: int(value, 16) for f, value in zip(real, values)}
     held_all = {}
     ws_all = sorted({w for ws in cl.values() for w in ws})
     if ws_all:
         res = rpc.batch([("eth_call", [{"to": addr, "data": "0x70a08231" + word(w)}, "latest"]) for w in ws_all])
         held_all = {w: int(x or "0x0", 16) / unit for w, x in zip(ws_all, res)}
-    r["clusters"] = []
-    for f, ws in cl.items():
-        if busy.get(f) and f != creator:
-            r["notes"].append(f"{f} funded {len(ws)} early buyers but has sent {BUSY_NONCE}+ txs "
-                              "(likely an exchange, faucet or bot), so it isn't counted as a cluster.")
-            continue
-        bought = sum(recv[w] for w in ws) / total
-        if bought < MIN_CLUSTER_SHARE and f != creator:
-            continue  # dust: wallets that got crumbs in the window, not buyers
-        r["clusters"].append({"funder": f, "wallets": ws, "bought_share": bought,
-                              "held_share": sum(held_all.get(w, 0) for w in ws) / total})
+    r["clusters"] = build_funder_clusters(
+        chain, sends, creator, recv, total, held_all, nonces, len(people)
+    )
     import creator as creator_checks
     creator_cant = creator_checks.add_evm_creator_checks(
-        sys.modules[__name__], rpc, r, addr, mint["transactionHash"], t0, t0_ts, head, unit, total, holder_logs
+        sys.modules[__name__], rpc, r, addr, mint["transactionHash"], t0, t0_ts, head, unit, total, holder_logs,
+        early_funders=sends, early_buys=recv,
     )
+    import serial_launcher as serial_checks
+    serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, t0, head)
     out = finish(r, rpc, addr, unit, total, burned, t0, head, holder_logs, too_many=holder_logs is None, lp_history=not old)
-    out["cant_check"] += [x for x in creator_cant + buyers_cant if x not in out["cant_check"]]
+    out["cant_check"] += [x for x in creator_cant + serial_cant + buyers_cant if x not in out["cant_check"]]
     return out
 
 
@@ -1173,11 +1215,12 @@ def first_buy_block(logs, creator, token):
     return hit[0] if hit else None
 
 
-def first_funders(rpc, wallets, t0, end, bt, r):
+def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=None):
     """Who first sent each wallet native coin. Binary-searches each wallet's first funded block using old balances
     (any distance back, same cost on fast and slow chains); where the RPC has pruned that history, falls back to
     scanning blocks in the FUNDING_LOOKBACK_S before the launch."""
-    stop = MONO() + FUNDING_BUDGET_S
+    budget = FUNDING_BUDGET_S if budget_s is None else min(FUNDING_BUDGET_S, max(float(budget_s), 0.0))
+    stop = MONO() + budget
     timed_out = False
     call_count = 0
     balance_search_s = 0.0
@@ -1187,7 +1230,7 @@ def first_funders(rpc, wallets, t0, end, bt, r):
         return MONO() >= stop
 
     def timeout_note(traced):
-        r.setdefault("notes", []).append(f"Funding lookups stopped after {FUNDING_BUDGET_S} s (slow RPC); {traced} of {len(wallets)} early buyers traced. "
+        r.setdefault("notes", []).append(f"Funding lookups stopped after {budget:g} s (slow RPC); {traced} of {len(wallets)} early buyers traced. "
                                          "A faster RPC (RPC_<CHAIN>) traces the rest.")
 
     def set_timing():
@@ -1231,7 +1274,8 @@ def first_funders(rpc, wallets, t0, end, bt, r):
                         out.append(rpc.call(method, params, deadline=stop))
             return out
 
-    lo0 = max(t0 - int(FUNDING_LOOKBACK_DAYS * 86400 / bt), 1)
+    days = FUNDING_LOOKBACK_DAYS if lookback_days is None else max(float(lookback_days), 0.0)
+    lo0 = max(t0 - int(days * 86400 / bt), 1)
     lo = {w: lo0 for w in wallets}
     hi = {w: end for w in wallets}  # buyers still hold gas money at the end of the launch window
     found = None
@@ -1256,7 +1300,7 @@ def first_funders(rpc, wallets, t0, end, bt, r):
                         else:
                             lo[w] = mids[w] + 1
                 found = {w: lo[w] for w in wallets if lo[w] == hi[w]}
-                r["launch"]["funding_method"] = f"first-funded block per wallet, up to {FUNDING_LOOKBACK_DAYS} days back"
+                r["launch"]["funding_method"] = f"first-funded block per wallet, up to {days:g} days back"
             except PrunedState:  # no archive state at old blocks: switch to block scans for this RPC
                 rpc._funding_balance_pruned = True
                 found = None
@@ -1266,6 +1310,7 @@ def first_funders(rpc, wallets, t0, end, bt, r):
             balance_search_s += max(MONO() - bal_started, 0.0)
     sends, unresolved, traced = [], 0, set()
     why = r["launch"].setdefault("funding_unresolved", collections.Counter())
+    details = r["launch"].setdefault("funding_details", {})
     if found:
         blocks = sorted(set(found.values()))
         txs = {}
@@ -1291,6 +1336,7 @@ def first_funders(rpc, wallets, t0, end, bt, r):
             if hits:
                 sends.append((hits[0], w))
                 traced.add(w)
+                details[w] = {"funder": hits[0], "how": "direct native transfer", "block": b}
             elif lo0 < b < end:  # funded inside a contract call (multisend/disperse): group by the block it happened in
                 by_block[b].append(w)
             else:  # b == lo0: funded before the lookback; b == end: no native coin at any point in the window
@@ -1300,6 +1346,8 @@ def first_funders(rpc, wallets, t0, end, bt, r):
             if len(ws) >= 3:
                 sends += [(f"contract call in block {b}", w) for w in ws]
                 traced.update(ws)
+                for w in ws:
+                    details[w] = {"funder": f"contract call in block {b}", "how": "contract call", "block": b}
             else:
                 unresolved += len(ws)
         unresolved += len(set(wallets) - set(found))
@@ -1331,6 +1379,8 @@ def first_funders(rpc, wallets, t0, end, bt, r):
                     if to in wallet_set and int(tx["value"], 16) > 0:
                         sends.append((tx["from"].lower(), to))
                         seen.add(to)
+                        details.setdefault(to, {"funder": tx["from"].lower(), "how": "direct native transfer",
+                                                "block": int(tx.get("blockNumber", "0x0"), 16) or None})
     finally:
         block_scan_s += max(MONO() - scan_started, 0.0)
     if timed_out:
@@ -1339,7 +1389,25 @@ def first_funders(rpc, wallets, t0, end, bt, r):
     return sends, len(set(wallets) - seen)
 
 
+def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
+    scratch = {"launch": {}, "notes": []}
+    kwargs = {}
+    if budget_s is not None:
+        kwargs["budget_s"] = budget_s
+    if lookback_days is not None:
+        kwargs["lookback_days"] = lookback_days
+    sends, _ = first_funders(rpc, [wallet], t0, end, bt, scratch, **kwargs)
+    detail = scratch["launch"].get("funding_details", {}).get(wallet)
+    if detail:
+        return detail
+    if sends:
+        return {"funder": sends[0][0], "how": "native transfer", "block": None}
+    return None
+
+
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True):
+    import serial_launcher as serial_checks
+
     creator = r.get("creator")
     m = r.get("market") or {}
     pools_all = set(m.get("pairs") or [])
@@ -1434,10 +1502,21 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         contract_traps_cant = [f"Contract trap checks couldn't finish: this RPC refused one of the calls ({type(e).__name__})."]
     r["flags"] = flags(r)
     r["flag_codes"] = verdict.flag_codes(r["flags"])
-    r["verdict"] = verdict.main_verdict(r["flags"], launch_checks_ran=bool(r.get("launch")), notes=r["notes"])
+    unresolved_share = (r.get("launch") or {}).get("funding_unresolved_share", 0.0)
+    serial_result = r.get("serial")
+    serial_complete = (
+        None if serial_result is None else
+        not serial_result.get("error")
+        and not (serial_result.get("partial")
+                 and serial_result.get("siblings_30d", 0) < serial_checks.SERIAL_MIN)
+    )
+    r["verdict"] = verdict.main_verdict(
+        r["flags"], launch_checks_ran=bool(r.get("launch")), notes=r["notes"],
+        unresolved_funder_share=unresolved_share, serial_complete=serial_complete,
+    )
     r["cant_check"] = [
         "Funding sent as tokens (USDC/USDT) rather than the native coin.",
-        "Funding through a bridge or an exchange withdrawal (the funder then looks like a busy wallet and is skipped).",
+        "Funding through a bridge or an exchange withdrawal (the funder can look like a busy wallet).",
         "Who controls the creator wallet, or whether its tokens are promised to an airdrop or vesting.",
         "Contract functions found only by name (a renamed mint or blacklist function is missed); sell simulation needs a v2-style pool.",
         "LP control and liquidity pulls cover Uniswap v2/v3/v4-style pools; Aerodrome and other non-Uniswap designs are not covered yet.",
@@ -1462,11 +1541,25 @@ def human_span(seconds):
 
 
 def fmt(r):
+    import serial_launcher as serial_checks
+
     m = r.get("market") or {}
     s = r["supply"]
     lines = [f"Launch check: {r['symbol']} on {r['chain']} · {r['address']}"]
-    lines.append(r.get("verdict") or verdict.main_verdict(r.get("flags", []), launch_checks_ran=bool(r.get("launch")),
-                                                          notes=r.get("notes")))
+    unresolved_share = (r.get("launch") or {}).get("funding_unresolved_share", 0.0)
+    serial_result = r.get("serial")
+    serial_complete = (
+        None if serial_result is None else
+        not serial_result.get("error")
+        and not (serial_result.get("partial")
+                 and serial_result.get("siblings_30d", 0) < serial_checks.SERIAL_MIN)
+    )
+    lines.append(r.get("verdict") or verdict.main_verdict(
+        r.get("flags", []), launch_checks_ran=bool(r.get("launch")), notes=r.get("notes"),
+        unresolved_funder_share=unresolved_share, serial_complete=serial_complete,
+    ))
+    if r.get("serial"):
+        lines += serial_checks.card_lines(r)
     if m:
         liq = "unknown (DexScreener gives no figure)" if m.get("liquidity") is None else f"${m['liquidity']:,.0f}"
         lines.append(f"Price ${m['price']:.8g} · liquidity {liq} · DexScreener FDV ${m['dex_fdv'] or 0:,.0f}"
@@ -1481,9 +1574,22 @@ def fmt(r):
                          f"(block {L['first_buy_block']}), {human_span(L['first_buy_ts'] - L['ts'])} after the mint")
         if L.get("early_buyers") is not None and L.get("early_bought_share") is not None:
             lines.append(f"First {L.get('window_s', LAUNCH_WINDOW_S)}s of trading: {L['early_buyers']} wallets took {L['early_bought_share']:.1%} of supply")
+        unresolved = L.get("funding_unresolved_count")
+        if unresolved is None and isinstance(L.get("funding_unresolved"), int):
+            unresolved = L["funding_unresolved"]
+        if unresolved and L.get("early_buyers"):
+            lines.append(
+                f"Couldn't trace the funder of {unresolved} of {L['early_buyers']} early buyers "
+                f"({unresolved / L['early_buyers']:.1%})"
+            )
+    display_flags = [
+        item["text"] for item in verdict.flag_codes(r["flags"]) if item["code"] != "SERIAL_NET"
+    ]
     lines.append("")
-    lines.append("Red flags:" if r["flags"] else "Red flags: none (see the verdict above).")
-    lines += [f"- {f}" for f in r["flags"]]
+    lines.append("Red flags:" if display_flags else
+                 "Red flags: none beyond the serial-launcher finding above." if len(display_flags) < len(r["flags"]) else
+                 "Red flags: none (see the verdict above).")
+    lines += [f"- {flag}" for flag in display_flags]
     h = r["holders"]
     if h.get("top"):
         lines.append("")

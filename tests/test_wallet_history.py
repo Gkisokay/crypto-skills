@@ -229,6 +229,30 @@ class EvmWalletHistory(unittest.TestCase):
         self.assertEqual(wallet_history.evm_sent_transactions(MissingRpc([10]), self.WALLET, state=state), [])
         self.assertTrue(any("pinned nonce" in note for note in state["cant_check"]))
 
+    def test_type_4_authorization_nonce_is_silently_consumed(self):
+        class AuthorizationRpc(self.Rpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getBlockByNumber":
+                    block = int(params[0], 16)
+                    return {"timestamp": hex(block), "transactions": [{
+                        "from": EvmWalletHistory.WALLET,
+                        "to": addr(9),
+                        "nonce": "0x0",
+                        "value": "0x1",
+                        "input": "0x",
+                        "hash": "0x" + "01" * 32,
+                        "type": "0x4",
+                        "authorizationList": [{"nonce": "0x1"}],
+                    }]}
+                return super().call(method, params, deadline=deadline)
+
+        state = {}
+        got = wallet_history.evm_sent_transactions(
+            AuthorizationRpc([10, 10]), self.WALLET, state=state,
+        )
+        self.assertEqual([row["nonce"] for row in got], [0])
+        self.assertEqual(state["cant_check"], [])
+
     def test_later_pruned_round_returns_pinned_rows_with_note(self):
         import launch_check
 

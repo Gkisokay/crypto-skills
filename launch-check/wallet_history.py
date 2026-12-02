@@ -159,9 +159,19 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
 
         def resolve(nonce, block):
             block_row = block_rows[block] or {}
-            hit = next((tx for tx in block_row.get("transactions", [])
+            transactions = block_row.get("transactions", [])
+            hit = next((tx for tx in transactions
                         if (tx.get("from") or "").lower() == wallet and _int(tx.get("nonce")) == nonce), None)
             if hit is None:
+                authorized = any(
+                    (tx.get("from") or "").lower() == wallet and _int(tx.get("type")) == 4
+                    and any(authorization.get("nonce") is not None
+                            and _int(authorization["nonce"]) == nonce
+                            for authorization in tx.get("authorizationList", []))
+                    for tx in transactions
+                )
+                if authorized:
+                    return
                 _cant(state, "couldn't check: transaction for a pinned nonce was missing from its block")
                 return
             input_data = hit.get("input") or "0x"

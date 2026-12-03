@@ -283,7 +283,7 @@ def evm_holder_pattern_flags(rpc, token, total_supply, unit, market, logs, repla
     if cs_cant:
         cant.append(cs_cant)
 
-    if logs and replay_bal and total_supply > 0:
+    if replay_bal is not None and total_supply > 0 and (logs is not None or first_receive_block is not None):
         excluded = {token.lower(), "0x" + "0" * 40, "0x000000000000000000000000000000000000dead"}
         excluded.update(p.lower() for p in (pools or []))
         holders = [(a, (b / unit) / total_supply) for a, b in replay_bal.items() if b > 0 and a not in excluded]
@@ -305,7 +305,7 @@ def evm_holder_pattern_flags(rpc, token, total_supply, unit, market, logs, repla
                     if first_receive_block and wallet in first_receive_block
                 }
                 if len(first_receive) < len(targets):
-                    for l in logs:
+                    for l in logs or []:
                         ts = l.get("topics") or []
                         if len(ts) < 3:
                             continue

@@ -62,13 +62,17 @@ history, so it takes minutes; the liquidity checks stay skipped. When DexScreene
 contract-trap checks still run. The old `--any-age` flag is still accepted but is no longer needed. Solana always
 scans its capped launch window, including liquidity-pull checks, so `--quick` does not change the Solana path.
 
-Independent EVM stages run in parallel once their inputs are ready. Creator history and serial-launcher each have a
-45-second default limit; `--deep` raises serial-launcher to 120 seconds and `--no-serial` skips it with an explicit
-couldn't-check line. While deeper checks run, the CLI prints an `Early look (LP + contract only)` line that never
+Independent EVM stages run in parallel once their inputs are ready. This speed branch deliberately raises creator
+history's limit from 15 to 45 seconds, which can find more prior launches. It deliberately lowers serial-launcher
+from 120 to 45 seconds by default (`--deep` restores 120 seconds); Agora candidate fetching gets at most 15 seconds,
+so the serial result can be marked partial. `--no-serial` skips it with an explicit couldn't-check line. While deeper checks run, the CLI prints an `Early look (LP + contract only)` line that never
 claims the whole coin has no red flags; the final report recomputes the full verdict after bundles, early buyers,
 holder patterns and the funder-dependent stages finish. `--timings` prints per-stage wall time, RPC calls and rate
-limits. Holder replay streams balances as log chunks arrive, retaining full entries only for the launch window plus
-300 seconds and the latest 24 hours. Its cap is 150,000 transfers on public RPCs and 500,000 with a keyed endpoint.
+limits. Holder replay keeps every transfer through 150,000. On keyed RPCs, this branch deliberately raises the cap
+from 150,000 to 500,000, so coins in that range get the full holder checks instead of only the summary; beyond
+150,000 it retains creator/mint, launch-window and latest-24-hour entries plus the full balances and wallet-flow
+aggregates those checks need. The latest-24-hour cutoff uses the chain's current block time. Public RPCs keep the
+150,000 cap.
 
 It will never tell you a coin is "safe". The best it can say is that these checks found no red flags.
 

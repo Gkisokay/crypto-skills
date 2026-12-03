@@ -33,8 +33,10 @@ python3 -m unittest discover -s tests -q                            # from repo 
 ```
 
 It takes from a few seconds to about two minutes on Base and from one to several minutes on other chains or busy
-tokens. Creator history and serial-launcher each stop after 45 seconds by default; `--deep` gives serial-launcher
-up to 120 seconds, and `--no-serial` skips it. Independent EVM work (transfer replay, creator history, LP/contract
+tokens. This branch deliberately raises creator history's limit from 15 to 45 seconds, so it can find more prior
+launches. It deliberately lowers serial-launcher from 120 to 45 seconds by default; `--deep` restores 120 seconds.
+Agora candidate fetching gets at most 15 seconds and can make the serial result partial. `--no-serial` skips it.
+Independent EVM work (transfer replay, creator history, LP/contract
 checks, then the funder-dependent serial/creator-network/dump stages) overlaps where its inputs allow. The CLI can
 therefore print `Early look (LP + contract only): ...` while deeper checks continue; this is not the full verdict,
 which is recomputed for the final report. `--timings` prints stage wall time, RPC-call and rate-limit counts. Tell the
@@ -48,10 +50,12 @@ provides the coin's age, add `--quick` to skip those slow history checks; supply
 holder-summary/pattern, copycat and contract-trap checks still run. In code, `check(address, chain)` keeps the quick
 behavior, `any_age=None` is automatic and `any_age=True` explicitly runs the full checks. The old `--any-age` flag
 is still accepted but is no longer needed. Solana always scans its capped launch window, including liquidity-pull
-checks, so `--quick` does not change the Solana path. Holder balances are replayed as transfer chunks arrive; only
-the launch window (plus 300 seconds) and the latest 24 hours of full transfer entries are retained. The replay cap
-is 150,000 transfers on public RPCs and 500,000 when a keyed `RPC_<CHAIN>` endpoint or applicable PublicNode token is
-configured; above the cap the holder list falls back to the summary.
+checks, so `--quick` does not change the Solana path. Holder balances are replayed as transfer chunks arrive and all
+transfer entries are kept through 150,000. On keyed RPCs this branch deliberately raises the replay cap from 150,000
+to 500,000, so coins in that range get the full holder checks instead of only the summary. Past 150,000 it retains
+creator/mint, launch-window and latest-24-hour entries plus full balances and wallet-flow aggregates; the recent
+cutoff uses the chain's current block time. Public RPCs retain the 150,000 cap, and above the applicable cap the
+holder list falls back to the summary.
 
 If the script exits with an error line instead of a report, show the user that line and what it suggests. An error
 is not a result: do not say or imply anything about the coin from a failed run. If the address isn't listed on

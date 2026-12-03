@@ -563,7 +563,6 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
         launch_ts = (r.get("launch") or {}).get("ts") or now
         launches.sort(key=lambda row: (abs(row["created"] - launch_ts), -row["volume"], -row["created"]))
         launches = launches[:AGORA_CANDIDATE_CAP]
-        serial["total"] = len(launches)
 
         cant.extend(_ensure_source_hops(cc, rpc, r, launch_block, stop))
         serial["sources"] = _eligible_sources(cc, rpc, r, stop)
@@ -572,6 +571,7 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
             serial["error"] = "no eligible creator or early-buyer funding source was traced"
             r["serial"] = serial
             return [NO_SOURCES]
+        serial["total"] = len(launches)
         head_ts = _block_times(rpc, [head], stop)[head]
         block_time_s = (r.get("launch") or {}).get("block_time_s") or 1.0
         workers = 4 if getattr(rpc, "rps", None) is None else 1
@@ -579,22 +579,25 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
         def find_creator(row):
             token_cached = cache["tokens"].get(row["address"]) or {}
             creator = (token_cached.get("creator") or "").lower()
+            detail_failed = False
             if not creator:
                 try:
                     detail = _fetch(fetch_json, AGORA_TOKEN.format(address=row["address"]), stop)
                     creator = _detail_creator(detail)
                 except (TimeoutError, OSError):
                     creator = ""
-            return row, token_cached, creator
+                    detail_failed = True
+            return row, token_cached, creator, detail_failed
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
             creator_rows = list(executor.map(find_creator, launches))
 
         new_creators = 0
         prepared = []
-        for row, token_cached, creator in creator_rows:
+        for row, token_cached, creator, detail_failed in creator_rows:
             if not creator:
-                serial["malformed"] += 1
+                if not detail_failed:
+                    serial["malformed"] += 1
                 serial["partial"] = True
                 continue
             creator_cached = cache["creators"].get(creator)

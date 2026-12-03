@@ -509,6 +509,17 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(any("creator funder hop 2" in line for line in cant), cant)
         self.assertTrue(any("creator funder hop 1" in note for note in r["notes"]), r["notes"])
 
+    def test_no_sources_does_not_report_unchecked_agora_candidates_as_total(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        r["clusters"] = []
+        cc.first_funder = lambda *args, **kwargs: None
+        sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": self.launches(3)},
+        )
+        self.assertEqual(r["serial"]["total"], 0)
+
     def test_agora_limits_nearest_candidates_new_pages_and_block_boundaries(self):
         launch_ts = self.NOW - 1000
         rows = [
@@ -614,7 +625,7 @@ class SerialLauncherTests(unittest.TestCase):
 
         self.assertTrue(report["serial"]["partial"])
         self.assertEqual(report["serial"]["traced"], 2)
-        self.assertEqual(report["serial"]["malformed"], 1)
+        self.assertEqual(report["serial"]["malformed"], 0)
 
     def test_chain_specific_cache_paths_under_override(self):
         self.assertEqual(sl.cache_path("base"), Path(self.temp.name) / "serial-base.json")

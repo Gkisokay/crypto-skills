@@ -647,6 +647,71 @@ class ParallelMergeOrder(unittest.TestCase):
             "bundle; they hold 0.0% now.", "lp", "holder", "copycat", "contract",
         ])
 
+    def test_finish_time_notes_follow_funder_creator_and_serial_notes(self):
+        import contract_traps
+        import creator
+        import creator_network
+        import dump_explainer
+        import serial_launcher
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def batch(self, calls, deadline=None):
+                return []
+
+        report = {
+            "address": CREATOR, "chain": "base",
+            "market": {
+                "pairs": [], "pairs_any": [], "pair_liquidity": {},
+                "copycat_note": "finish note",
+            },
+            "notes": ["entry note"], "extra_flags": [], "supply": {},
+        }
+
+        def note(name):
+            def add(*args, **kwargs):
+                args[2]["notes"].append(name)
+                return []
+            return add
+
+        def serial(*args, **kwargs):
+            args[2]["notes"].append("serial note")
+            args[2]["serial"] = {"partial": False, "provider": "fixture"}
+            return []
+
+        def network(*args, **kwargs):
+            args[2]["notes"].append("network note")
+            args[2]["creator_network"] = {"cant_check": []}
+
+        def dump(*args, **kwargs):
+            args[2]["notes"].append("dump note")
+            args[2]["dump_explainer"] = {"cant_check": []}
+
+        def funder(local):
+            local["notes"].append("funder note")
+            return []
+
+        with mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "v4_manager", return_value=None), \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
+                mock.patch.object(creator, "add_evm_creator_history", side_effect=note("creator note")), \
+                mock.patch.object(serial_launcher, "check", side_effect=serial), \
+                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=network), \
+                mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=dump):
+            result = cc.finish(
+                report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[],
+                run_creator_history=True, post_early_stage=funder,
+            )
+
+        markers = [line for line in result["notes"] if line.endswith(" note")]
+        self.assertEqual(markers, [
+            "entry note", "funder note", "creator note", "serial note",
+            "network note", "dump note", "finish note",
+        ])
+
 
 class SerialFunderDependency(unittest.TestCase):
     def test_cluster_funder_is_available_to_serial_and_can_be_the_only_match(self):
@@ -695,7 +760,7 @@ class SerialFunderDependency(unittest.TestCase):
 
         def serial_check(cc_module, rpc, local, *args, **kwargs):
             self.assertEqual(local["clusters"][0]["funder"], funder)
-            self.assertEqual(local["_creator_funding_lookups"], 2)
+            self.assertNotIn("_creator_funding_lookups", local)
             local["serial"] = {"partial": False, "provider": "fixture"}
             local.setdefault("extra_flags", []).insert(
                 0, "Serial launcher: the wallet that funded an early buyer also funded other launches"
@@ -723,6 +788,82 @@ class SerialFunderDependency(unittest.TestCase):
 
         self.assertIn("SERIAL_NET", [row["code"] for row in result["flag_codes"]])
 
+    def test_serial_source_retry_is_shared_with_network_and_dump(self):
+        import contract_traps
+        import creator_network
+        import dump_explainer
+        import serial_launcher
+
+        upstream = "0x" + "f2" * 20
+        seen = {"network": [], "dump": []}
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def batch(self, calls, deadline=None):
+                return []
+
+            def eth_call(self, addr, data):
+                return "0x0"
+
+        report = {
+            "address": CREATOR,
+            "chain": "base",
+            "creator": CREATOR,
+            "launch": {"block": 10, "ts": 100, "block_time_s": 1.0},
+            "market": {"pairs": [], "pairs_any": [], "pair_liquidity": {}},
+            "notes": [],
+            "extra_flags": [],
+            "supply": {},
+        }
+
+        def funder(local):
+            local["creator_funding"] = {
+                "funder": None, "funder_of_funder": None, "how": None, "block": 10,
+            }
+            local["_creator_funding_lookups"] = 1
+            return []
+
+        def serial_check(cc_module, rpc, local, token, launch_block, head, **kwargs):
+            serial_launcher._ensure_source_hops(
+                cc_module, rpc, local, launch_block, time.monotonic() + 1,
+            )
+            self.assertEqual(local["creator_funding"]["funder"], upstream)
+            local["serial"] = {"partial": False, "provider": "fixture"}
+            return []
+
+        def network(*args, **kwargs):
+            local = args[2]
+            seen["network"].append(dict(local.get("creator_funding") or {}))
+            local["creator_network"] = {"cant_check": []}
+
+        def dump(*args, before_classify=None, **kwargs):
+            local = args[2]
+            before_classify(local)
+            seen["dump"].append(dict(local.get("creator_funding") or {}))
+            local["dump_explainer"] = {"cant_check": []}
+
+        with mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "v4_manager", return_value=None), \
+                mock.patch.object(cc, "first_funder", return_value={
+                    "funder": upstream, "how": "native transfer", "block": 9,
+                }), \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
+                mock.patch.object(serial_launcher, "check", side_effect=serial_check), \
+                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=network), \
+                mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=dump):
+            result = cc.finish(
+                report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[],
+                post_early_stage=funder,
+            )
+
+        self.assertEqual(seen["network"][0]["funder"], upstream)
+        self.assertEqual(seen["dump"][0]["funder"], upstream)
+        self.assertEqual(result["creator_funding"]["funder"], upstream)
+        self.assertNotIn("_creator_funding_lookups", result)
+
 
 class Replay(unittest.TestCase):
     def test_balances_from_transfers(self):
@@ -732,7 +873,7 @@ class Replay(unittest.TestCase):
         bal = cc.replay([log(z, a, 100), log(a, b, 30)])
         self.assertEqual((bal[a], bal[b], bal[z]), (70, 30, -100))
 
-    def test_streaming_replay_matches_full_replay_above_public_cap(self):
+    def test_streaming_replay_keeps_full_history_through_public_cap(self):
         def log(frm, to, amt, block):
             return {
                 "blockNumber": hex(block),
@@ -742,7 +883,7 @@ class Replay(unittest.TestCase):
             }
 
         a, b = "0x" + "a" * 40, "0x" + "b" * 40
-        logs = [log(cc.ZERO, a, 200_000, 1)] + [log(a, b, 1, block) for block in range(2, 150_003)]
+        logs = [log(cc.ZERO, a, 150_000, 1)] + [log(a, b, 1, block) for block in range(2, 150_001)]
         streamed = cc.TransferReplay(
             cap=500_000, creator=a, token=CREATOR, swap_sources=set(),
             launch_block=1, launch_window_blocks=180, recent_from_block=100_000,
@@ -753,9 +894,52 @@ class Replay(unittest.TestCase):
         self.assertTrue(streamed.complete)
         self.assertEqual(streamed.transfer_count, len(logs))
         self.assertEqual(streamed.balances, cc.replay(logs))
-        self.assertLess(len(streamed.logs), len(logs))
+        self.assertEqual(streamed.logs, logs)
 
-    def test_streaming_replay_replaces_provisional_window_when_pool_sale_is_found(self):
+    def test_streaming_replay_snapshots_pre_state_at_first_any_sale(self):
+        def log(frm, to, amt, block):
+            return {
+                "blockNumber": hex(block),
+                "transactionHash": "0x" + f"{block:064x}",
+                "topics": [cc.TRANSFER, "0x" + "0" * 24 + frm[2:], "0x" + "0" * 24 + to[2:]],
+                "data": hex(amt),
+            }
+
+        token = "0x" + "9" * 40
+        first, late = "0x" + "a" * 40, "0x" + "b" * 40
+        seller = "0x" + "c" * 40
+        streamed = cc.TransferReplay(
+            cap=500_000, creator=CREATOR, token=token, swap_sources=set(),
+            launch_block=1, launch_window_blocks=10, recent_from_block=1_000,
+        )
+        streamed.consume([
+            log(CREATOR, first, 10, 2),
+            log(seller, first, 1, 3),
+            log(CREATOR, late, 20, 10_000),
+        ])
+
+        pairs, recipients, receipts = streamed.pre_state(source=False)
+        self.assertEqual(pairs, [(CREATOR, first)])
+        self.assertEqual(recipients, {first})
+        self.assertEqual(receipts, {first: 10})
+
+    def test_streaming_replay_records_an_inferred_pool_sender(self):
+        pool = "0x" + "c" * 40
+        buyer = "0x" + "a" * 40
+        streamed = cc.TransferReplay(
+            cap=500_000, creator=CREATOR, token="0x" + "9" * 40, swap_sources=set(),
+            launch_block=1, launch_window_blocks=10, recent_from_block=1_000,
+        )
+        streamed.consume([{
+            "blockNumber": "0x2",
+            "transactionHash": "0x" + "1" * 64,
+            "topics": [cc.TRANSFER, "0x" + "0" * 24 + pool[2:], "0x" + "0" * 24 + buyer[2:]],
+            "data": "0x1",
+        }])
+
+        self.assertIn(pool, streamed.senders_seen)
+
+    def test_streaming_replay_keeps_provisional_window_below_public_cap(self):
         def log(frm, to, block):
             return {
                 "blockNumber": hex(block),
@@ -777,7 +961,7 @@ class Replay(unittest.TestCase):
             log(pool, a, 101),
         ])
 
-        self.assertEqual([int(row["blockNumber"], 16) for row in streamed.logs], [100, 101])
+        self.assertEqual([int(row["blockNumber"], 16) for row in streamed.logs], [2, 3, 100, 101])
 
     def test_streaming_replay_normalizes_creator_prelaunch_receipts(self):
         recipient = "0x" + "a" * 40
@@ -807,6 +991,209 @@ class Replay(unittest.TestCase):
         self.assertIn("RPC_ELYSIUM", cc.holder_replay_advice("elysium"))
         self.assertNotIn("PUBLICNODE_TOKEN", cc.holder_replay_advice("elysium"))
         self.assertIn("PUBLICNODE_TOKEN", cc.holder_replay_advice("base"))
+
+
+class RealRpcReplayParity(unittest.TestCase):
+    TOKEN = "0x" + "91" * 20
+    CREATOR = "0x" + "92" * 20
+    POOL = "0x" + "93" * 20
+    FUNDER = "0x" + "94" * 20
+    BUYERS = ["0x" + f"{value:02x}" * 20 for value in range(0xa1, 0xa5)]
+    DESTINATIONS = ["0x" + f"{value:02x}" * 20 for value in range(0xb1, 0xb5)]
+    HEAD = 200_000
+    MINT_BLOCK = 1_000
+    MINT_TX = "0x" + "11" * 32
+    LP_TX = "0x" + "12" * 32
+
+    @staticmethod
+    def transfer(frm, to, amount, block, tx_hash):
+        return {
+            "address": RealRpcReplayParity.TOKEN,
+            "blockNumber": hex(block),
+            "transactionIndex": "0x0",
+            "logIndex": "0x0",
+            "transactionHash": tx_hash,
+            "topics": [cc.TRANSFER, "0x" + "0" * 24 + frm[2:], "0x" + "0" * 24 + to[2:]],
+            "data": hex(amount),
+        }
+
+    def history(self, filler_count):
+        rows = [
+            self.transfer(cc.ZERO, self.CREATOR, 1_000, self.MINT_BLOCK, self.MINT_TX),
+            self.transfer(self.CREATOR, self.POOL, 800, self.MINT_BLOCK + 1, self.LP_TX),
+        ]
+        rows.extend(
+            self.transfer(self.POOL, buyer, 10, self.MINT_BLOCK + 10 + index, "0x" + f"{20 + index:064x}")
+            for index, buyer in enumerate(self.BUYERS)
+        )
+        filler = self.transfer(
+            "0x" + "d1" * 20, "0x" + "d2" * 20, 0, 10_000, "0x" + "13" * 32,
+        )
+        rows.extend([filler] * filler_count)
+        rows.append(self.transfer(self.CREATOR, cc.DEAD, 10, 40_000, "0x" + "14" * 32))
+        for index, (buyer, destination) in enumerate(zip(self.BUYERS, self.DESTINATIONS)):
+            rows.append(self.transfer(buyer, self.POOL, 8, 50_000 + index, "0x" + f"{40 + index:064x}"))
+            rows.append(self.transfer(buyer, destination, 1, 50_100 + index, "0x" + f"{50 + index:064x}"))
+        return rows
+
+    def run_check(self, filler_count, streaming, listed=True, replay_cap=500_000,
+                  variable_block_time=False):
+        import contract_traps
+        import creator
+        import creator_network
+        import dump_explainer
+        import serial_launcher
+        import snipers
+
+        logs = self.history(filler_count)
+        balances = cc.replay(logs)
+        holder_calls = []
+
+        def result(method, params):
+            if method == "eth_blockNumber":
+                return hex(self.HEAD)
+            if method == "eth_getBlockByNumber":
+                block = int(params[0], 16)
+                timestamp = (block * 3 if block <= 2_000 else 6_000 + block - 2_000) if variable_block_time else block * 3
+                return {"timestamp": hex(timestamp), "transactions": []}
+            if method == "eth_getTransactionByHash":
+                return {"from": self.CREATOR}
+            if method == "eth_getTransactionReceipt":
+                tx_hash = params[0]
+                return {"logs": ([{"address": self.POOL, "topics": [cc.MINT_V2]}]
+                                  if tx_hash == self.LP_TX else [])}
+            if method == "eth_getLogs":
+                flt = params[0]
+                frm, to = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
+                topics = flt.get("topics")
+                if topics == [cc.TRANSFER, cc.ZERO_TOPIC]:
+                    source = [logs[0]]
+                elif topics == [cc.TRANSFER]:
+                    source = logs
+                elif flt.get("address") == self.POOL and topics == [cc.POOL_TRADE]:
+                    source = [{"blockNumber": hex(self.MINT_BLOCK + 10)}]
+                else:
+                    source = []
+                return [row for row in source if frm <= int(row["blockNumber"], 16) <= to]
+            if method == "eth_call":
+                data = params[0]["data"]
+                if data == "0x313ce567":
+                    return "0x0"
+                if data == "0x18160ddd":
+                    return hex(1_000)
+                if data.startswith("0x70a08231"):
+                    return hex(max(balances.get("0x" + data[-40:], 0), 0))
+                raise AssertionError((method, params))
+            if method == "eth_getCode":
+                return "0x6080" if params[0] in (self.POOL, self.TOKEN) else "0x"
+            if method == "eth_getTransactionCount":
+                return "0x1"
+            raise AssertionError((method, params))
+
+        def http_json(url, body=None, **kwargs):
+            calls = body if isinstance(body, list) else [body]
+            replies = [{"jsonrpc": "2.0", "id": item["id"], "result": result(item["method"], item["params"])}
+                       for item in calls]
+            return replies if isinstance(body, list) else replies[0]
+
+        def holder_patterns(*args, **kwargs):
+            holder_calls.append((args[5], args[6], kwargs.get("first_receive_block")))
+            return [], []
+
+        def serial(*args, **kwargs):
+            report = args[2]
+            report["serial"] = {
+                "sources": [], "siblings_7d": 0, "siblings_30d": 0, "examples": [],
+                "traced": 0, "total": 0, "partial": False, "provider": "fixture", "cached": 0,
+            }
+            return []
+
+        original_logs = cc.Rpc.logs
+
+        def non_streaming_logs(rpc, *args, **kwargs):
+            return original_logs(rpc, *args, **kwargs)
+
+        settings = {
+            "url": "https://rpc.invalid", "chunk": self.HEAD + 1, "workers": 1,
+            "batch": 100, "rps": None, "max_inflight": 2, "replay_cap": replay_cap,
+        }
+        market = {
+            "symbol": "SYN", "price": 1.0, "liquidity": 50_000.0, "dex_fdv": 1_000.0,
+            "first_pair_ts": self.MINT_BLOCK * 3,
+            "pairs": [self.POOL] if listed else [], "pairs_any": [self.POOL] if listed else [],
+            "pair_liquidity": {self.POOL: 50_000.0} if listed else {},
+        }
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(cc, "_rpc_settings", return_value=settings))
+            stack.enter_context(mock.patch.object(cc, "http_json", side_effect=http_json))
+            stack.enter_context(mock.patch.object(cc, "market", return_value=("base", market)))
+            stack.enter_context(mock.patch.object(cc, "gt_holders", return_value=None))
+            stack.enter_context(mock.patch.object(cc.copycat, "find_copycat_flag", return_value=(None, None, None)))
+            stack.enter_context(mock.patch.object(cc, "first_funders", side_effect=lambda rpc, wallets, *a, **k: ([(self.FUNDER, w) for w in wallets], 0)))
+            stack.enter_context(mock.patch.object(cc, "first_funder", return_value=None))
+            stack.enter_context(mock.patch.object(cc, "lp_control", return_value=([], [])))
+            stack.enter_context(mock.patch.object(cc, "lp_control_v4", return_value=([], [])))
+            stack.enter_context(mock.patch.object(cc, "liquidity_pulls", return_value=[]))
+            stack.enter_context(mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", side_effect=holder_patterns))
+            stack.enter_context(mock.patch.object(contract_traps, "check_contract_traps", return_value={}))
+            stack.enter_context(mock.patch.object(creator, "add_evm_creator_history", return_value=[]))
+            stack.enter_context(mock.patch.object(serial_launcher, "check", side_effect=serial))
+            stack.enter_context(mock.patch.object(creator_network, "add_evm_creator_network", side_effect=lambda *a, **k: a[2].update(creator_network={"cant_check": []})))
+            stack.enter_context(mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=lambda *a, **k: a[2].update(dump_explainer={"cant_check": []})))
+            stack.enter_context(mock.patch.object(snipers, "evm_wallet_profiles", return_value={}))
+            stack.enter_context(mock.patch.object(cc, "MAX_LOGS", 500_000 if not streaming else 150_000))
+            if not streaming:
+                stack.enter_context(mock.patch.object(cc.Rpc, "logs", new=non_streaming_logs))
+            report = cc.check(self.TOKEN, "base", any_age=True)
+        return report, holder_calls
+
+    def assert_parity(self, filler_count):
+        streamed, holder_calls = self.run_check(filler_count, streaming=True)
+        full, _ = self.run_check(filler_count, streaming=False)
+        for key in ("flags", "verdict", "launch", "clusters", "holders"):
+            self.assertEqual(streamed[key], full[key], key)
+        self.assertTrue(holder_calls)
+        self.assertIsNotNone(holder_calls[0][1])
+        return streamed
+
+    def test_real_rpc_streaming_matches_full_history_below_public_cap(self):
+        report = self.assert_parity(2)
+        self.assertTrue(any("moved 1.00%" in flag and cc.DEAD in flag for flag in report["flags"]), report["flags"])
+        self.assertIn("sold 3.2% into the pools", report["clusters"][0]["flow_note"])
+        self.assertIn("0.4% moved to 4 other addresses", report["clusters"][0]["flow_note"])
+
+    def test_real_rpc_trimmed_history_keeps_creator_exit_and_wallet_flow_text(self):
+        report = self.assert_parity(150_001)
+        self.assertTrue(any("moved 1.00%" in flag and cc.DEAD in flag for flag in report["flags"]), report["flags"])
+        self.assertIn("sold 3.2% into the pools", report["clusters"][0]["flow_note"])
+        self.assertIn("0.4% moved to 4 other addresses", report["clusters"][0]["flow_note"])
+
+    def test_real_rpc_streaming_counts_buyers_from_an_inferred_v2_pool(self):
+        report, _ = self.run_check(2, streaming=True, listed=False)
+        self.assertEqual(report["launch"]["early_buyers"], 4)
+        self.assertEqual(report["launch"]["early_bought_share"], 0.04)
+        self.assertEqual(len(report["clusters"]), 1)
+
+    def test_incomplete_streaming_scan_ignores_all_provisional_launch_state(self):
+        report, holder_calls = self.run_check(2, streaming=True, replay_cap=2)
+        self.assertEqual(report["launch"]["first_buy_block"], self.MINT_BLOCK)
+        self.assertNotIn("airdropped", report["launch"])
+        self.assertIsNone(holder_calls[0][0])
+        self.assertIsNone(holder_calls[0][1])
+
+    def test_recent_retention_uses_current_not_launch_era_block_time(self):
+        seen = []
+        original = cc.TransferReplay
+
+        class RecordingReplay(original):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                seen.append(self.recent_from_block)
+
+        with mock.patch.object(cc, "TransferReplay", RecordingReplay):
+            self.run_check(2, streaming=True, variable_block_time=True)
+
+        self.assertEqual(seen, [self.HEAD - 86_400])
 
 
 class Flags(unittest.TestCase):
@@ -1285,6 +1672,11 @@ class AgeGate(unittest.TestCase):
         self.assertIn("couldn't check: serial-launcher skipped (--no-serial)", r["cant_check"])
         self.assertEqual(r["serial"]["error"], "serial-launcher skipped (--no-serial)")
 
+    def test_quick_old_coin_early_line_says_lp_checks_were_skipped(self):
+        r = cc.check("0x" + "ab" * 20, "base", any_age=False)
+        self.assertIn("LP checks were skipped", r["early_verdict"]["verdict"])
+        self.assertNotEqual(r["early_verdict"]["verdict"], "No LP or contract trap found yet.")
+
     def test_market_keeps_each_pool_native_price_for_v4_currency_order(self):
         token = "0x" + "ab" * 20
         pool = "0x" + "cd" * 32
@@ -1530,33 +1922,78 @@ class AnyAge(unittest.TestCase):
             raise outcome["error"]
 
     def test_transfer_failure_cancels_prestarted_stages(self):
-        base_rpc = cc.Rpc
-        original_shutdown = cc._PrestartedEvmStages.shutdown
-        shutdown_calls = []
+        base_rpc = next(value for module, name, value in self._saved if module is cc and name == "Rpc")
+        rpc = base_rpc("https://rpc.invalid", 100, 1, max_inflight=2)
+        release = threading.Event()
+        all_started = threading.Event()
+        started = 0
+        lock = threading.Lock()
+        stage_value = {"report": {}, "flags": [], "notes": [], "cant": []}
 
-        class FailingTransferRpc(base_rpc):
-            def logs(self, flt, frm, to, cap=None):
-                if flt.get("topics") == [cc.TRANSFER] and cap == cc.MAX_LOGS:
-                    raise OSError("fixture transfer failure")
-                return super().logs(flt, frm, to, cap=cap)
+        def mark_started():
+            nonlocal started
+            with lock:
+                started += 1
+                if started == 3:
+                    all_started.set()
 
-        def shutdown(stages, cancel_futures=False):
-            shutdown_calls.append(cancel_futures)
-            return original_shutdown(stages)
+        def spin():
+            mark_started()
+            while not release.is_set():
+                rpc.call("eth_blockNumber", [])
 
-        cc.Rpc = FailingTransferRpc
-        market_data = cc.market(self.TOKEN, "base")[1]
-        market_data["first_pair_ts"] = self.MINT
-        cc.market = lambda addr, chain: ("base", market_data)
-        old_max_age = cc.MAX_AGE_DAYS
-        cc.MAX_AGE_DAYS = 30
+        def history(*args):
+            spin()
+            return stage_value
+
+        def contract(*args):
+            spin()
+            return stage_value
+
+        def lp(*args):
+            spin()
+            return stage_value, None
+
+        def http_json(url, body=None, **kwargs):
+            item = body[0] if isinstance(body, list) else body
+            if item["method"] == "eth_getLogs":
+                raise OSError("fixture transfer failure")
+            reply = {"jsonrpc": "2.0", "id": item["id"], "result": "0x1"}
+            return [reply] if isinstance(body, list) else reply
+
+        report = {
+            "address": self.TOKEN, "chain": "base", "creator": self.MAKER,
+            "market": {"pairs": [], "pairs_any": [], "pair_liquidity": {}},
+            "notes": [], "extra_flags": [], "supply": {},
+        }
         try:
-            with mock.patch.object(cc._PrestartedEvmStages, "shutdown", new=shutdown):
+            with mock.patch.object(cc, "http_json", side_effect=http_json), \
+                    mock.patch.object(cc, "_creator_history_stage", side_effect=history), \
+                    mock.patch.object(cc, "_contract_stage", side_effect=contract), \
+                    mock.patch.object(cc, "_lp_stage", side_effect=lp):
+                stages = cc._PrestartedEvmStages(
+                    report, rpc, self.TOKEN, 1, 1, 10, 100, 20, True,
+                    time.monotonic(), None, True, True, False,
+                )
+                self.assertTrue(all_started.wait(0.5))
                 with self.assertRaisesRegex(OSError, "fixture transfer failure"):
-                    cc.check(self.TOKEN, "base", any_age=True)
+                    rpc.logs(
+                        {"address": self.TOKEN, "topics": [cc.TRANSFER]}, 10, 20,
+                        cap=cc.MAX_LOGS, on_chunk=lambda rows: None,
+                    )
+                stages.shutdown(cancel_futures=True)
+                ended = True
+                for future in stages.futures.values():
+                    try:
+                        future.result(timeout=0.2)
+                    except TimeoutError:
+                        ended = False
         finally:
-            cc.MAX_AGE_DAYS = old_max_age
-        self.assertEqual(shutdown_calls, [True])
+            release.set()
+            if "stages" in locals():
+                for future in stages.futures.values():
+                    future.result(timeout=1.0)
+        self.assertTrue(ended)
 
     def test_cancelled_prestarted_stages_do_not_publish_an_early_look(self):
         import contract_traps

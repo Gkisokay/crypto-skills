@@ -94,7 +94,7 @@ MONO = time.monotonic
 MAX_HUMAN_SPAN_S = 30 * 86400
 
 
-def http_json(url, body=None, tries=7, deadline=None):
+def http_json(url, body=None, tries=7, deadline=None, retry_hook=None):
     data = json.dumps(body).encode() if body is not None else None
     for i in range(tries):
         if deadline is None:
@@ -104,6 +104,8 @@ def http_json(url, body=None, tries=7, deadline=None):
             if left <= 0:
                 raise TimeoutError("RPC deadline reached")
             timeout = max(min(left, 60), 0.05)
+        if i and retry_hook is not None:
+            retry_hook(1)
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data, UA), timeout=timeout) as r:
                 return json.load(r)
@@ -151,13 +153,15 @@ class Rpc:
         self.url, self.chunk, self.workers, self.batch_size = url, chunk, workers, batch_size
         self.rps, self._next, self._lock = rps, 0.0, threading.Lock()
 
-    def _pace(self, n):
+    def _pace(self, n, deadline=None):
         """Hold requests to the RPC's published rate; a batch of n calls counts as n requests (Conduit, Helius)."""
         if not self.rps:
             return
         with self._lock:
-            now = time.monotonic()
+            now = MONO()
             start = max(now, self._next)
+            if deadline is not None and start >= deadline:
+                raise TimeoutError("RPC deadline reached")
             self._next = start + n / self.rps
         time.sleep(max(start - now, 0))
 
@@ -183,8 +187,10 @@ class Rpc:
         return any(k in msg for k in ("historical state", "missing trie node", "header not found", "state not available"))
 
     @staticmethod
-    def _request(url, body, deadline=None):
-        return http_json(url, body, deadline=deadline)
+    def _request(url, body, deadline=None, retry_hook=None):
+        if retry_hook is None:
+            return http_json(url, body, deadline=deadline)
+        return http_json(url, body, deadline=deadline, retry_hook=retry_hook)
 
     @staticmethod
     def _retry_sleep(i, deadline=None):
@@ -197,10 +203,22 @@ class Rpc:
         if wait > 0:
             time.sleep(wait)
 
-    def call(self, method, params, deadline=None):
+    def call(self, method, params, deadline=None, request_hook=None, retry_hook=None):
+        retry_hook = request_hook if retry_hook is None else retry_hook
         for i in range(6):
-            self._pace(1)
-            d = self._request(self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, deadline=deadline)
+            if deadline is not None and MONO() >= deadline:
+                raise TimeoutError("RPC deadline reached")
+            hook = request_hook if i == 0 else retry_hook
+            if hook is not None:
+                hook(1)
+            self._pace(1, deadline=deadline)
+            request_kwargs = {"deadline": deadline}
+            if retry_hook is not None:
+                request_kwargs["retry_hook"] = retry_hook
+            d = self._request(
+                self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                **request_kwargs,
+            )
             if "error" not in d:
                 return d["result"]
             err = d["error"]
@@ -215,12 +233,14 @@ class Rpc:
                 raise RuntimeError(f"{method}: {err}")
             self._retry_sleep(i, deadline)
 
-    def call_once(self, method, params, deadline=None):
-        self._pace(1)
+    def call_once(self, method, params, deadline=None, retry_hook=None):
+        self._pace(1, deadline=deadline)
+        request_kwargs = {"deadline": deadline}
+        if retry_hook is not None:
+            request_kwargs["retry_hook"] = retry_hook
         d = self._request(
-            self.url,
-            {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            deadline=deadline,
+            self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            **request_kwargs,
         )
         if "error" not in d:
             return d["result"]
@@ -231,20 +251,32 @@ class Rpc:
             raise PrunedState(f"{method}: {err}")
         raise RuntimeError(f"{method}: {err}")
 
-    def _call_or_none(self, method, params, deadline=None):
+    def _call_or_none(self, method, params, deadline=None, request_hook=None, retry_hook=None):
         try:
-            return self.call(method, params, deadline=deadline)
+            kwargs = {"deadline": deadline}
+            if request_hook is not None:
+                kwargs["request_hook"] = request_hook
+            if retry_hook is not None:
+                kwargs["retry_hook"] = retry_hook
+            return self.call(method, params, **kwargs)
         except Reverted:
             return None  # same contract as a batch item: a reverted call reads as None
 
-    def _batch(self, part, deadline=None):
+    def _batch(self, part, deadline=None, retry_hook=None):
         body = [{"jsonrpc": "2.0", "id": j, "method": m, "params": p} for j, (m, p) in enumerate(part)]
         last = None
         for i in range(6):
-            self._pace(len(part))
-            res = self._request(self.url, body, deadline=deadline)
+            if i and retry_hook is not None:
+                retry_hook(len(part))
+            self._pace(len(part), deadline=deadline)
+            request_kwargs = {"deadline": deadline}
+            if retry_hook is not None:
+                request_kwargs["retry_hook"] = lambda _count: retry_hook(len(part))
+            res = self._request(self.url, body, **request_kwargs)
             if not isinstance(res, list):  # some RPCs don't take batches
-                return [self._call_or_none(m, p, deadline=deadline) for m, p in part]
+                return [self._call_or_none(
+                    m, p, deadline=deadline, request_hook=retry_hook, retry_hook=retry_hook,
+                ) for m, p in part]
             got = {}
             retry = False
             errs = []
@@ -270,17 +302,28 @@ class Rpc:
             self._retry_sleep(i, deadline)
         raise RuntimeError(f"batch kept failing: {last[:1]}")
 
-    def batch(self, calls, size=None, deadline=None):
+    def batch(self, calls, size=None, deadline=None, retry_hook=None):
         size = size or self.batch_size
         parts = [calls[i:i + size] for i in range(0, len(calls), size)]
         with ThreadPoolExecutor(self.workers) as ex:
-            return [x for part in ex.map(lambda p: self._batch(p, deadline=deadline), parts) for x in part]
+            return [x for part in ex.map(
+                lambda p: self._batch(p, deadline=deadline, retry_hook=retry_hook), parts,
+            ) for x in part]
 
-    def _range(self, flt, a, b, seen=None):
+    def _range(self, flt, a, b, seen=None, deadline=None, charge=None, retry_charge=None):
         if seen and seen[0] > seen[1]:
             return []  # past the caller's cap: logs() reports the scan as incomplete, so the rest isn't read
+        if deadline is not None and MONO() >= deadline:
+            raise TimeoutError("RPC deadline reached")
+        kwargs = {}
+        if deadline is not None:
+            kwargs["deadline"] = deadline
+        if charge is not None:
+            kwargs["request_hook"] = charge
+        if retry_charge is not None:
+            kwargs["retry_hook"] = retry_charge
         try:
-            got = self.call("eth_getLogs", [dict(flt, fromBlock=hex(a), toBlock=hex(b))])
+            got = self.call("eth_getLogs", [dict(flt, fromBlock=hex(a), toBlock=hex(b))], **kwargs)
         except RuntimeError as e:
             if b - a < 10:
                 raise
@@ -288,19 +331,26 @@ class Rpc:
             msg = str(e)
             if self._is_logs_range_error(msg):
                 self.chunk = min(self.chunk, max(mid - a + 1, 10))  # hard block-range caps should tune later spans
-            return self._range(flt, a, mid, seen) + self._range(flt, mid + 1, b, seen)
+            return self._range(flt, a, mid, seen, deadline, charge, retry_charge) + self._range(
+                flt, mid + 1, b, seen, deadline, charge, retry_charge
+            )
         if seen:
             seen[0] += len(got)
         return got
 
-    def logs(self, flt, frm, to, cap=None):
+    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, retry_charge=None):
         """Logs from block frm to to, fetched in parallel waves; stops early once past cap."""
         spans = [(b, min(b + self.chunk - 1, to)) for b in range(frm, to + 1, self.chunk)]
         got = []
         seen = [0, cap] if cap else None  # [logs read so far, cap]
         with ThreadPoolExecutor(self.workers) as ex:
             for i in range(0, len(spans), self.workers * 2):
-                for part in ex.map(lambda ab: self._range(flt, *ab, seen), spans[i:i + self.workers * 2]):
+                for part in ex.map(
+                    lambda ab: self._range(
+                        flt, *ab, seen, deadline, charge, retry_charge,
+                    ),
+                    spans[i:i + self.workers * 2],
+                ):
                     got += part
                 if cap and len(got) > cap:
                     return got, False
@@ -1419,6 +1469,7 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True):
+    import creator_network as creator_network_checks
     import serial_launcher as serial_checks
 
     creator = r.get("creator")
@@ -1430,6 +1481,11 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     v4_ids_control = {p for p in v4_ids_all if pair_liq.get(p, MIN_POOL_USD) >= MIN_POOL_USD}
     pools = {p for p in pools_all if pair_liq.get(p.lower(), MIN_POOL_USD) >= MIN_POOL_USD}
     scan_from = t0 if t0 is not None else rug_from
+    if "creator_network" not in r:
+        creator_network_checks.add_evm_creator_network(
+            sys.modules[__name__], rpc, r, addr, head, unit, total, native_unit=10**18,
+        )
+    creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
     h = {}
     replay_bal = None
     if logs is not None:
@@ -1527,7 +1583,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         r["flags"], launch_checks_ran=bool(r.get("launch")), notes=r["notes"],
         unresolved_funder_share=unresolved_share, serial_complete=serial_complete,
     )
-    r["cant_check"] = [
+    r["cant_check"] = list(dict.fromkeys([
         "Funding sent as tokens (USDC/USDT) rather than the native coin.",
         "Funding through a bridge or an exchange withdrawal (the funder can look like a busy wallet).",
         "Who controls the creator wallet, or whether its tokens are promised to an airdrop or vesting.",
@@ -1539,7 +1595,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         "one isn't counted among early buyers, funders or 'person' holders. 'person' means a plain wallet, which can also be a bot or an exchange.",
         "'Creator' means the wallet that sent the transaction that first minted the token. On launchpads that can be the "
         "launchpad's own wallet, not the person behind the coin.",
-    ] + extra_cant + contract_traps_cant
+    ] + extra_cant + contract_traps_cant + creator_network_cant))
     return r
 
 
@@ -1554,6 +1610,7 @@ def human_span(seconds):
 
 
 def fmt(r):
+    import creator_network as creator_network_checks
     import serial_launcher as serial_checks
 
     m = r.get("market") or {}
@@ -1573,6 +1630,8 @@ def fmt(r):
     ))
     if r.get("serial"):
         lines += serial_checks.card_lines(r)
+    if r.get("creator_network"):
+        lines += creator_network_checks.card_lines(r)
     if m:
         liq = "unknown (DexScreener gives no figure)" if m.get("liquidity") is None else f"${m['liquidity']:,.0f}"
         lines.append(f"Price ${m['price']:.8g} · liquidity {liq} · DexScreener FDV ${m['dex_fdv'] or 0:,.0f}"

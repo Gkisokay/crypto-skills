@@ -377,6 +377,9 @@ def check_solana(cc, mint, m):
             cc, call, rpc.url, r, mint, creator, t0, launch_total, txs, set([curve]) | set(pools)
         )
 
+    import creator_network as creator_network_checks
+    creator_network_checks.add_solana_creator_network(cc, call, r)
+
     # top holders: the 20 largest token accounts, labeled by who owns them
     largest = call("getTokenLargestAccounts", [mint])["value"]
     accts = call("getMultipleAccounts", [[a["address"] for a in largest], {"encoding": "jsonParsed"}])["value"]
@@ -418,6 +421,8 @@ def check_solana(cc, mint, m):
     ] + sol_checks["cant_check"] + hp_cant + ([m["copycat_cant_check"]] if m and m.get("copycat_cant_check") else [])
     r["cant_check"].extend(trap_cant_check)
     r["cant_check"] += [x for x in creator_cant if x not in r["cant_check"]]
+    creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
+    r["cant_check"] += [x for x in creator_network_cant if x not in r["cant_check"]]
     return r
 
 

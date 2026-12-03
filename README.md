@@ -41,6 +41,9 @@ Paste a token address, get back:
 - **Wallet farms:** 20+ plain wallets holding near-equal slices of the supply, with a one-hop funder sample.
 - **Creator history and exit:** how many other coins the creator wallet launched, how they're doing now, and when the
   creator sold or moved its tokens after launch.
+- **Creator network:** follows the newest 40 sent transactions per wallet to look for repeated fee-claim calls, fees
+  sent back to creator or early-buyer funders, and contracts deployed or controlled by that funding network
+  (including owner and timelock roles when readable).
 - **Contract traps (EVM):** a simulated sell (honeypot, sell tax), owner-only mint, blacklist and pause functions, and
   upgradeable proxies. **Token traps (Solana):** mint and freeze authority, and Token-2022 extensions that can block
   transfers or take fees.
@@ -67,6 +70,11 @@ It will never tell you a coin is "safe". The best it can say is that these check
 - Fake volume (a few wallets trading back and forth): planned for v2.1.
 - Who is behind a wallet. A "person" is any plain wallet, which can be a bot or an exchange; smart-contract wallets
   (Safe, Coinbase Smart Wallet) are labeled "contract".
+- Creator-network history is capped at the newest 40 sent transactions for the creator and its first two funder hops,
+  the newest 20 for up to six funded wallets, and one extra hop from those wallets. It has one 150-second budget per
+  report and stops at 6,000 EVM RPC calls or 80 Solana RPC calls, so it can add up to 150 seconds to an EVM report.
+  EVM history needs an archive RPC with historical nonce state; without it the card says it couldn't check. Labels such as
+  "likely a bridge, relay or exchange" are transaction-count heuristics, not verified identities.
 
 Check those separately before you buy. Every report ends with a "Couldn't check" list.
 

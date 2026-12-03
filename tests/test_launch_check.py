@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import launch_check as cc  # noqa: E402
@@ -202,6 +203,15 @@ class RpcBatch(unittest.TestCase):
         self.assertEqual(cc.Rpc("u", 1000, 1).batch([("m", []), ("m", [])]), [None, "0x2"])
         self.assertEqual(len(calls), 1)
 
+    def test_non_batch_fallback_keeps_old_call_signature_without_hook(self):
+        class SingleOnlyRpc(cc.Rpc):
+            def call(self, method, params, deadline=None):
+                return method
+
+        rpc = SingleOnlyRpc("u", 1000, 1)
+        rpc._request = lambda url, body, deadline=None: {"error": "batches unsupported"}
+        self.assertEqual(rpc.batch([("first", []), ("second", [])]), ["first", "second"])
+
     def test_block_search_never_asks_for_ancient_blocks(self):
         # publicnode refuses old blocks as archive requests, so the search starts near the target time
         asked = []
@@ -333,12 +343,33 @@ class HttpJson(unittest.TestCase):
         with self.assertRaises(cc.urllib.error.HTTPError):
             cc.http_json("https://rpc.example", {})
 
+    def test_rpc_charge_hook_counts_http_transport_retries(self):
+        import io
+
+        replies = [cc.urllib.error.URLError("reset"), io.BytesIO(b'{"result":"0x1"}')]
+
+        def open_reply(req, timeout=None):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        cc.urllib.request.urlopen = open_reply
+        charges = []
+        self.assertEqual(
+            cc.Rpc("https://rpc.example", 100, 1).call(
+                "eth_blockNumber", [], request_hook=charges.append,
+            ),
+            "0x1",
+        )
+        self.assertEqual(charges, [1, 1])
+
 
 class NoArchive(unittest.TestCase):
     """publicnode Base/BNB without a token (Nov 11): an old token's first pool is past the RPC's recent state."""
 
     def setUp(self):
-        self._saved = cc.Rpc, cc.market, cc.gt_holders
+        self._saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
 
         class FakeRpc:
             url = "https://base-rpc.publicnode.com"
@@ -365,9 +396,10 @@ class NoArchive(unittest.TestCase):
         cc.market = lambda addr, chain: ("base", {"symbol": "OLD", "price": 1.0, "liquidity": 1.0, "dex_fdv": 1.0,
                                                  "first_pair_ts": 1, "pairs": []})
         cc.gt_holders = lambda chain, addr: None
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
 
     def tearDown(self):
-        cc.Rpc, cc.market, cc.gt_holders = self._saved
+        cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = self._saved
 
     def test_old_token_reports_failed_automatic_attempt(self):
         r = cc.check("0x" + "ab" * 20, "base", any_age=None)
@@ -382,7 +414,7 @@ class NoArchive(unittest.TestCase):
 
 class AgeGate(unittest.TestCase):
     def setUp(self):
-        self._saved = cc.Rpc, cc.market, cc.gt_holders
+        self._saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
         made = []
 
         class FakeRpc:
@@ -426,10 +458,11 @@ class AgeGate(unittest.TestCase):
         cc.market = lambda addr, chain: ("base", {"symbol": "OLD", "price": 1.0, "liquidity": 1.0, "dex_fdv": 1.0,
                                                    "first_pair_ts": 2_000_000 - 16 * 86400, "pairs": [], "pairs_any": [], "pair_liquidity": {}})
         cc.gt_holders = lambda chain, addr: None
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         self.made = made
 
     def tearDown(self):
-        cc.Rpc, cc.market, cc.gt_holders = self._saved
+        cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = self._saved
 
     def test_old_coin_skips_launch_checks_without_log_scans(self):
         r = cc.check("0x" + "ab" * 20, "base", any_age=False)
@@ -459,6 +492,7 @@ class AnyAge(unittest.TestCase):
         self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
                         (serial_launcher, "check", serial_launcher.check),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
+                        (cc.copycat, "find_copycat_flag", cc.copycat.find_copycat_flag),
                         (cc.holder_patterns, "evm_holder_pattern_flags", cc.holder_patterns.evm_holder_pattern_flags),
                         (contract_traps, "check_contract_traps", contract_traps.check_contract_traps)]
         made = []
@@ -541,6 +575,7 @@ class AnyAge(unittest.TestCase):
                     "traced": 0, "total": 0, "partial": False, "provider": "fake", "cached": 0}
         ) or []
         snipers.evm_wallet_profiles = lambda rpc, wallets: {}
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         cc.holder_patterns.evm_holder_pattern_flags = lambda *a, **k: ([], [])
         contract_traps.check_contract_traps = lambda *a, **k: {}
         self.made = made
@@ -678,6 +713,7 @@ class SwapSourcedBuyers(unittest.TestCase):
                                                           "lp_control_v4", "liquidity_pulls")]
         self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
+                        (cc.copycat, "find_copycat_flag", cc.copycat.find_copycat_flag),
                         (cc.holder_patterns, "evm_holder_pattern_flags", cc.holder_patterns.evm_holder_pattern_flags),
                         (contract_traps, "check_contract_traps", contract_traps.check_contract_traps)]
         cc.gt_holders = lambda chain, addr: None
@@ -687,6 +723,7 @@ class SwapSourcedBuyers(unittest.TestCase):
         cc.liquidity_pulls = lambda *a, **k: []
         creator.add_evm_creator_checks = lambda *a, **k: []
         snipers.evm_wallet_profiles = lambda rpc, wallets: {}
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         cc.holder_patterns.evm_holder_pattern_flags = lambda *a, **k: ([], [])
         contract_traps.check_contract_traps = lambda *a, **k: {}
 
@@ -889,7 +926,7 @@ class MintMissingRugChecks(unittest.TestCase):
         pool = "0x" + "cd" * 20
         wallet = "0x" + "11" * 20
         wbnb = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
-        saved = cc.Rpc, cc.market, cc.gt_holders
+        saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
 
         class FakeRpc:
             url = "https://bsc-rpc.publicnode.com"
@@ -971,10 +1008,11 @@ class MintMissingRugChecks(unittest.TestCase):
                                           "first_pair_ts": 2_700_000, "pairs": [pool], "pairs_any": [pool],
                                           "pair_liquidity": {pool: 23500.0}})
         cc.gt_holders = lambda c, a: None
+        cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         try:
             r = cc.check(token, "bsc")
         finally:
-            cc.Rpc, cc.market, cc.gt_holders = saved
+            cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = saved
         self.assertTrue(any("Couldn't find the mint within 7 days" in n for n in r["notes"]), r["notes"])
         self.assertTrue(any("Liquidity can be pulled: wallet " + wallet in f for f in r["flags"]), r["flags"])
         self.assertTrue(any("Liquidity pulled: Wallet " + wallet in f and "50 WBNB" in f for f in r["flags"]), r["flags"])
@@ -1066,6 +1104,42 @@ class FirstFunders(unittest.TestCase):
 
 
 class LogRanges(unittest.TestCase):
+    def test_deadline_stops_split_log_requests(self):
+        ticks = iter((0, 0, 2, 2, 2, 2, 2, 2))
+        r = cc.Rpc("u", 100, 1)
+
+        def request(url, body, deadline=None, retry_hook=None):
+            flt = body["params"][0]
+            a, b = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
+            return ({"error": {"code": -32000, "message": "block range too large"}}
+                    if b - a + 1 > 10 else {"result": []})
+
+        r._request = request
+        with mock.patch.object(cc, "MONO", side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                r.logs({}, 0, 99, deadline=1)
+
+    def test_request_hook_stops_split_log_requests_at_call_cap(self):
+        r = cc.Rpc("u", 100, 1)
+
+        def request(url, body, deadline=None, retry_hook=None):
+            flt = body["params"][0]
+            a, b = int(flt["fromBlock"], 16), int(flt["toBlock"], 16)
+            return ({"error": {"code": -32000, "message": "block range too large"}}
+                    if b - a + 1 > 10 else {"result": []})
+
+        r._request = request
+        calls = []
+
+        def charge(count):
+            if len(calls) >= 3:
+                raise TimeoutError("call cap reached")
+            calls.append(count)
+
+        with self.assertRaisesRegex(TimeoutError, "call cap"):
+            r.logs({}, 0, 99, charge=charge)
+        self.assertEqual(calls, [1, 1, 1])
+
     def test_refused_range_shrinks_future_chunks(self):
         # Chainstack's free plan caps eth_getLogs at 100 blocks; the skill should settle on a size that works
         r = cc.Rpc("u", 10000, 1)
@@ -1666,6 +1740,15 @@ class Pacing(unittest.TestCase):
         finally:
             cc.time.sleep = real
         self.assertGreaterEqual(slept[-1], 0.9)  # the second batch of 20 waits ~1s
+
+    def test_pacing_does_not_sleep_past_deadline(self):
+        r = cc.Rpc("u", 1000, 1, rps=1)
+        r._next = 10
+        with mock.patch.object(cc, "MONO", return_value=1), \
+                mock.patch.object(cc.time, "sleep") as sleep:
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                r._pace(1, deadline=5)
+        sleep.assert_not_called()
 
 
 class LiquidityPulls(unittest.TestCase):
@@ -2618,6 +2701,70 @@ class ReportWording(unittest.TestCase):
         low = self.fdv_flag(4_400_000, 17_500_000)[0]
         self.assertNotIn("burned", low)
         self.assertIn("smaller supply", low)
+
+    def test_creator_network_gets_native_unit_separately_from_nine_decimal_token(self):
+        import creator_network
+
+        r = {"address": "0x" + "ab" * 20, "chain": "base", "notes": [], "supply": {}, "market": {}}
+        with mock.patch.object(creator_network, "add_evm_creator_network") as add_network, \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch("contract_traps.check_contract_traps", return_value={"flags": [], "cant_check": []}):
+            cc.finish(r, object(), r["address"], 10**9, 1_000, 0, None, 1)
+
+        self.assertEqual(add_network.call_args.args[5:7], (10**9, 1_000))
+        self.assertEqual(add_network.call_args.kwargs["native_unit"], 10**18)
+
+    def test_finish_merges_creator_network_cant_check_notes(self):
+        import creator_network
+
+        note = "couldn't check related contracts"
+        r = {"address": "0x" + "ab" * 20, "chain": "base", "notes": [], "supply": {}, "market": {}}
+
+        def add_network(module, rpc, report, *args, **kwargs):
+            report["creator_network"] = {"cant_check": [note, note]}
+
+        with mock.patch.object(creator_network, "add_evm_creator_network", side_effect=add_network), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch("contract_traps.check_contract_traps", return_value={"flags": [], "cant_check": []}):
+            out = cc.finish(r, object(), r["address"], 1, 1, 0, None, 1)
+
+        self.assertEqual(out["cant_check"].count(note), 1)
+
+    def test_solana_check_merges_creator_network_cant_check_notes(self):
+        import creator_network
+        import solana_check as sc
+
+        note = "couldn't check on Solana: related contracts, funder hops"
+
+        class Rpc:
+            url = "test"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def call(self, method, params):
+                if method == "getAccountInfo":
+                    return {"value": {"data": {"parsed": {"info": {"supply": "1", "decimals": 0}}}}}
+                if method == "getTokenLargestAccounts":
+                    return {"value": []}
+                if method == "getMultipleAccounts":
+                    return {"value": []}
+                raise AssertionError((method, params))
+
+        with mock.patch.object(cc, "Rpc", Rpc), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(sc, "launch_sigs", return_value=([], False)), \
+                mock.patch.object(sc.solana_traps, "mint_trap_findings", return_value=([], [], [])), \
+                mock.patch.object(sc.holder_patterns, "solana_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(creator_network, "add_solana_creator_network") as add_network:
+            add_network.side_effect = lambda module, call, report: report.update(
+                creator_network={"cant_check": [note]}
+            )
+            out = sc.check_solana(cc, "Mint", None)
+
+        self.assertEqual(out["cant_check"].count(note), 1)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ DROP_THRESHOLD = 0.30
 DUMP_SECONDS = 90
 DUMP_CALL_CAP = 1_200
 DUMP_LOG_CAP = 150_000
+STEEP_HOUR_CAP = 12
+STEEP_FALL_TARGET = 0.60
 
 FALLBACK_ERRORS = (
     RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
@@ -290,7 +292,7 @@ def explain_from_data(drop, sellers, report, liquidity_removals, coin_reserve_at
             f"Dump by insiders: creator-network, early-buyer and funded-cluster wallets accounted for "
             f"{insider_share:.1%} of gross token sold during the largest 7-day drop."
         )
-    else:
+    elif insider_share >= 0.50 and sold_total > 0:
         notes.append("too few sells seen to attribute the drop")
     unchecked = [name for name in ("early_buyers", "creator_network", "funded_clusters")
                  if not classes[name]["checked"]]
@@ -415,6 +417,10 @@ def _load_onchain_price_history(cc, budget, report, token, head, head_ts, block_
     pool = (market.get("main_pool") or "").lower()
     if not pool:
         raise RuntimeError("no listed pool was available for on-chain price history")
+    chain = report.get("chain")
+    manager = cc.V4_POOL_MANAGERS.get(chain)
+    if len(pool) == 66 and manager not in getattr(cc, "V4_EXTSLOAD_MANAGERS", set()):
+        raise RuntimeError("the v4 pool manager layout is not verified for on-chain price history")
     samples = _hourly_blocks(budget, head, head_ts, block_time)
     if len(pool) == 42:
         sample_block = hex(samples[-1][0])
@@ -440,58 +446,87 @@ def _load_onchain_price_history(cc, budget, report, token, head, head_ts, block_
         ])
         coin_is_token0 = token0 == token
     elif len(pool) == 66:
-        manager = cc.V4_POOL_MANAGERS.get(report.get("chain"))
+        import contract_traps
+
         quote = ((market.get("pair_quote_tokens") or {}).get(pool) or "").lower()
         if not manager or not quote.startswith("0x"):
             raise RuntimeError("the v4 pool currencies were unavailable for on-chain price history")
+        zero = contract_traps.ZERO
+        wrapped = contract_traps.WRAPPED_BY_CHAIN.get(chain)
+        native_quote = quote in {"0x0", zero, wrapped}
+        currency_quote = zero if native_quote else quote
         kind = "v4"
         data = "0x1e2eaeaf" + _v4_state_slot(pool)
         values = budget.batch([
             ("eth_call", [{"to": manager, "data": data}, hex(block)]) for block, _ in samples
         ])
-        coin_is_token0 = int(token, 16) < int(quote, 16)
-        current_value = next((value for value in reversed(values) if value), None)
-        current = _decode_pool_sample(kind, current_value, True, unit)["price"]
+        coin_is_token0 = None if currency_quote == token else int(token, 16) < int(currency_quote, 16)
+        current = None
+        for value in reversed(values):
+            try:
+                current = _decode_pool_sample(kind, value, True, unit)["price"]
+                break
+            except (TypeError, ValueError, ArithmeticError):
+                continue
+        if current is None:
+            raise RuntimeError("on-chain hourly prices were unavailable for the last 7 days")
         listed = (market.get("pair_price_native") or {}).get(pool)
-        if listed and current > 0:
-            decimals_value = budget.batch([
-                ("eth_call", [{"to": quote, "data": "0x313ce567"}, hex(samples[-1][0])]),
-            ])[0]
-            quote_unit = 10 ** int(decimals_value, 16)
+        if listed is not None and listed > 0 and current > 0:
+            if native_quote:
+                quote_unit = 10**18
+            elif currency_quote == token:
+                quote_unit = unit
+            else:
+                decimals_value = budget.batch([
+                    ("eth_call", [{"to": currency_quote, "data": "0x313ce567"},
+                                  hex(samples[-1][0])]),
+                ])[0]
+                if not decimals_value or decimals_value == "0x":
+                    raise RuntimeError("the v4 quote-token decimals were unavailable")
+                quote_unit = 10 ** int(decimals_value, 16)
             token0_price = current * unit / quote_unit
-            token1_price = (1 / current) * quote_unit / unit
+            token1_price = (1 / current) * unit / quote_unit
             coin_is_token0 = abs(token0_price - listed) <= abs(token1_price - listed)
+        if coin_is_token0 is None:
+            raise RuntimeError("the v4 coin side couldn't be determined without a listed price")
     else:
         raise RuntimeError("the main pool identifier was not an EVM pool")
     points = []
     for (block, timestamp), value in zip(samples, values):
-        if not value:
+        try:
+            decoded = _decode_pool_sample(kind, value, coin_is_token0, unit)
+        except (TypeError, ValueError, ArithmeticError):
             continue
-        decoded = _decode_pool_sample(kind, value, coin_is_token0, unit)
         points.append({"timestamp": timestamp, "block": block, **decoded})
     if not points:
         raise RuntimeError("on-chain hourly prices were unavailable for the last 7 days")
     return points
 
 
-def _swap_transactions(cc, budget, report, start, end):
+def _swap_transactions(cc, budget, report, start, end, chunk=None):
     market = report.get("market") or {}
     pools = {address.lower() for address in market.get("pairs") or []}
     v4_ids = {address.lower() for address in market.get("pairs_any") or [] if len(address) == 66}
     hashes = set()
     if pools:
+        kwargs = {"cap": DUMP_LOG_CAP}
+        if chunk is not None:
+            kwargs["chunk"] = chunk
         logs, complete = budget.logs(
             {"address": sorted(pools), "topics": [[cc.POOL_TRADE[1], cc.POOL_TRADE[2], cc.POOL_TRADE[3]]]},
-            start, end, cap=DUMP_LOG_CAP,
+            start, end, **kwargs,
         )
         if not complete:
             raise RuntimeError("swap log cap reached")
         hashes.update(log.get("transactionHash") for log in logs if log.get("transactionHash"))
     manager = cc.V4_POOL_MANAGERS.get(report.get("chain"))
     if manager and v4_ids:
+        kwargs = {"cap": DUMP_LOG_CAP}
+        if chunk is not None:
+            kwargs["chunk"] = chunk
         logs, complete = budget.logs(
             {"address": manager, "topics": [cc.SWAP_V4, sorted(v4_ids)]},
-            start, end, cap=DUMP_LOG_CAP,
+            start, end, **kwargs,
         )
         if not complete:
             raise RuntimeError("swap log cap reached")
@@ -499,12 +534,15 @@ def _swap_transactions(cc, budget, report, start, end):
     return hashes, pools, v4_ids, manager
 
 
-def _liquidity_add_transactions(cc, budget, pools, start, end):
+def _liquidity_add_transactions(cc, budget, pools, start, end, chunk=None):
     if not pools:
         return set()
+    kwargs = {"cap": DUMP_LOG_CAP}
+    if chunk is not None:
+        kwargs["chunk"] = chunk
     logs, complete = budget.logs(
         {"address": sorted(pools), "topics": [[cc.MINT_V2, cc.MINT_V3]]},
-        start, end, cap=DUMP_LOG_CAP,
+        start, end, **kwargs,
     )
     if not complete:
         raise RuntimeError("liquidity-addition log cap reached")
@@ -517,13 +555,17 @@ def _tx_senders(budget, hashes):
     return {tx: ((row or {}).get("from") or "").lower() for tx, row in zip(hashes, txs)}
 
 
-def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_ids, manager):
+def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_ids, manager,
+                        chunk=None):
     events = []
     additions = set()
     if pools:
+        kwargs = {"cap": DUMP_LOG_CAP}
+        if chunk is not None:
+            kwargs["chunk"] = chunk
         logs, complete = budget.logs(
             {"address": sorted(pools), "topics": [[cc.BURN_V2, cc.BURN_V3]]},
-            start, end, cap=DUMP_LOG_CAP,
+            start, end, **kwargs,
         )
         if not complete:
             raise RuntimeError("liquidity-removal log cap reached")
@@ -550,9 +592,12 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
                 "size": size, "unit": report.get("symbol") or "tokens", "transaction": tx,
             })
     if manager and v4_ids:
+        kwargs = {"cap": DUMP_LOG_CAP}
+        if chunk is not None:
+            kwargs["chunk"] = chunk
         logs, complete = budget.logs(
             {"address": manager, "topics": [cc.MODIFY_V4, sorted(v4_ids)]},
-            start, end, cap=DUMP_LOG_CAP,
+            start, end, **kwargs,
         )
         if not complete:
             raise RuntimeError("liquidity-removal log cap reached")
@@ -603,6 +648,83 @@ def _implied_drop_volume(history, drop):
     return total if seen and total > 0 else None
 
 
+def _steepest_windows(history, drop, target=STEEP_FALL_TARGET, limit=STEEP_HOUR_CAP):
+    rows = sorted((_point(raw) for raw in history), key=lambda row: row["timestamp"])
+    total_fall = float(drop.get("peak_price") or 0) - float(drop.get("trough_price") or 0)
+    if total_fall <= 0:
+        peak = next((row["high"] for row in rows if row["timestamp"] == drop["peak_ts"]), 0)
+        trough = next((row["low"] for row in rows
+                       if row["trough_timestamp"] == drop["trough_ts"]), 0)
+        total_fall = peak - trough
+    candidates = []
+    for index, row in enumerate(rows):
+        if "open" in row:
+            start_ts = max(row["timestamp"], drop["peak_ts"])
+            end_ts = min(row["trough_timestamp"], drop["trough_ts"])
+            if end_ts <= start_ts:
+                continue
+            start_price = (drop.get("peak_price") if start_ts == drop["peak_ts"]
+                           else rows[index - 1].get("close") if index else row.get("open"))
+            end_price = (drop.get("trough_price") if end_ts == drop["trough_ts"]
+                         else row.get("close"))
+            start_block = row.get("block") if start_ts == row["timestamp"] else None
+            end_block = row.get("block") if end_ts == row["trough_timestamp"] else None
+        elif index:
+            previous = rows[index - 1]
+            start_ts = max(previous["timestamp"], drop["peak_ts"])
+            end_ts = min(row["timestamp"], drop["trough_ts"])
+            if end_ts <= start_ts:
+                continue
+            start_price = (drop.get("peak_price") if start_ts == drop["peak_ts"]
+                           else previous["close"])
+            end_price = (drop.get("trough_price") if end_ts == drop["trough_ts"]
+                         else row["close"])
+            start_block = previous.get("block") if start_ts == previous["timestamp"] else None
+            end_block = row.get("block") if end_ts == row["timestamp"] else None
+        else:
+            continue
+        if start_price is None or end_price is None:
+            continue
+        fall = max(float(start_price) - float(end_price), 0.0)
+        if fall <= 0:
+            continue
+        candidates.append({
+            "index": index, "start_ts": start_ts, "end_ts": end_ts,
+            "start_block": start_block, "end_block": end_block, "fall": fall,
+        })
+    selected = []
+    covered = 0.0
+    remaining = list(candidates)
+    while remaining and len(selected) < limit and (total_fall <= 0 or covered < target * total_fall):
+        indexes = {row["index"] for row in selected}
+        best = max(
+            remaining,
+            key=lambda row: (
+                row["fall"], row["index"] - 1 in indexes or row["index"] + 1 in indexes,
+                -row["index"],
+            ),
+        )
+        remaining.remove(best)
+        selected.append(best)
+        covered += best["fall"]
+    selected.sort(key=lambda row: row["index"])
+    share = min(covered / total_fall, 1.0) if total_fall > 0 else 0.0
+    return selected, share
+
+
+def _merge_scan_windows(windows):
+    merged = []
+    for row in sorted(windows, key=lambda item: item["index"]):
+        if merged and row["index"] == merged[-1]["last_index"] + 1:
+            merged[-1].update({
+                "end_block": row["end_block"], "end_ts": row["end_ts"],
+                "last_index": row["index"], "fall": merged[-1]["fall"] + row["fall"],
+            })
+        else:
+            merged.append({**row, "last_index": row["index"]})
+    return merged
+
+
 def _run_evm(cc, report, token, head, unit, budget):
     head_ts = _block_timestamp(budget, head)
     reference = max(head - 1000, 0)
@@ -626,14 +748,55 @@ def _run_evm(cc, report, token, head, unit, budget):
     if drop is None:
         return {"status": "no_drop", "cant_check": [], "price_source": price_source}
 
-    start = _block_at(budget, drop["peak_ts"], head, head_ts, block_time)
-    end = _block_at(budget, drop["trough_ts"], head, head_ts, block_time)
-    end = max(end, start)
-    estimated = _estimated_scan_calls(
-        cc, report, start, end, chunk=getattr(getattr(budget, "rpc", None), "chunk", None),
-    )
+    windows, _ = _steepest_windows(history, drop)
+    if not windows:
+        windows = [{
+            "index": 0, "start_ts": drop["peak_ts"], "end_ts": drop["trough_ts"],
+            "start_block": drop.get("peak_block"), "end_block": drop.get("trough_block"),
+            "fall": max(float(drop.get("peak_price") or 1) -
+                        float(drop.get("trough_price") or 0), 1.0),
+        }]
+    block_cache = {}
+
+    def block_for(timestamp, known, drop_key):
+        if known is not None:
+            return known
+        if timestamp == drop.get(drop_key.replace("_block", "_ts")) and drop.get(drop_key) is not None:
+            return drop[drop_key]
+        if timestamp not in block_cache:
+            block_cache[timestamp] = _block_at(budget, timestamp, head, head_ts, block_time)
+        return block_cache[timestamp]
+
+    if drop.get("peak_block") is None:
+        drop["peak_block"] = block_for(drop["peak_ts"], None, "peak_block")
+    if drop.get("trough_block") is None:
+        drop["trough_block"] = block_for(drop["trough_ts"], None, "trough_block")
+    for row in windows:
+        row["start_block"] = block_for(row["start_ts"], row.get("start_block"), "peak_block")
+        row["end_block"] = max(
+            block_for(row["end_ts"], row.get("end_block"), "trough_block"),
+            row["start_block"],
+        )
+    base_chunk = getattr(getattr(budget, "rpc", None), "chunk", None)
+    if not isinstance(base_chunk, (int, float)):
+        base_chunk = (cc.CHAINS.get(report.get("chain")) or {}).get("chunk") or 1
+    filtered_chunk = max(int(base_chunk) * 4, 1)
+
+    def scan_estimate(rows):
+        return sum(
+            _estimated_scan_calls(
+                cc, report, row["start_block"], row["end_block"], chunk=filtered_chunk,
+            )
+            for row in _merge_scan_windows(rows)
+        )
+
+    estimated = scan_estimate(windows)
     remaining = max(budget.call_cap - budget.state.get("calls", 0), 0)
-    if estimated > remaining:
+    while len(windows) > 1 and estimated > 0.8 * remaining:
+        remove = min(windows, key=lambda row: (row["fall"], -row["index"]))
+        windows.remove(remove)
+        estimated = scan_estimate(windows)
+    if estimated > 0.8 * remaining:
         return {
             "status": "unavailable", "drop": drop, "price_source": price_source,
             "cant_check": [
@@ -641,23 +804,46 @@ def _run_evm(cc, report, token, head, unit, budget):
                 f"(~{estimated} calls)"
             ],
         }
-    swaps, pools, v4_ids, manager = _swap_transactions(cc, budget, report, start, end)
-    token_logs, complete = budget.logs(
-        {"address": token, "topics": [cc.TRANSFER]}, start, end, cap=DUMP_LOG_CAP,
-    )
-    if not complete:
-        raise RuntimeError("token transfer log cap reached")
+    scan_windows = _merge_scan_windows(windows)
+    swaps = set()
+    pools = set()
+    v4_ids = set()
+    manager = None
+    token_logs = []
+    additions = set()
+    removals = []
+    v4_additions = set()
+    for window in scan_windows:
+        start, end = window["start_block"], window["end_block"]
+        window_swaps, window_pools, window_v4_ids, window_manager = _swap_transactions(
+            cc, budget, report, start, end, chunk=filtered_chunk,
+        )
+        swaps.update(window_swaps)
+        pools.update(window_pools)
+        v4_ids.update(window_v4_ids)
+        manager = window_manager or manager
+        logs, complete = budget.logs(
+            {"address": token, "topics": [cc.TRANSFER]}, start, end,
+            cap=DUMP_LOG_CAP, chunk=filtered_chunk,
+        )
+        if not complete:
+            raise RuntimeError("token transfer log cap reached")
+        token_logs.extend(logs)
+        additions.update(_liquidity_add_transactions(
+            cc, budget, window_pools, start, end, chunk=filtered_chunk,
+        ))
+        window_removals, window_v4_additions = _liquidity_removals(
+            cc, budget, report, token, start, end, unit, window_pools, window_v4_ids,
+            window_manager, chunk=filtered_chunk,
+        )
+        removals.extend(window_removals)
+        v4_additions.update(window_v4_additions)
     routers = creator_network._router_addresses(cc, report.get("chain"))
     pool_targets = set(pools) | ({manager.lower()} if manager and v4_ids else set())
-    additions = _liquidity_add_transactions(cc, budget, pools, start, end)
-    removals, v4_additions = _liquidity_removals(
-        cc, budget, report, token, start, end, unit, pools, v4_ids, manager,
-    )
     sellers = aggregate_sellers(
         token_logs, pool_targets, routers, swaps, unit,
         excluded_transactions=additions | v4_additions,
     )
-    drop.update({"peak_block": start, "trough_block": end})
     excluded_upstream = _excluded_upstream(cc, budget, report) if sellers else set()
     result = explain_from_data(
         drop, sellers, report, removals,
@@ -666,6 +852,11 @@ def _run_evm(cc, report, token, head, unit, budget):
         excluded_upstream=excluded_upstream,
     )
     result["price_source"] = price_source
+    result["scan_hours"] = len(windows)
+    total_fall = float(drop.get("peak_price") or 0) - float(drop.get("trough_price") or 0)
+    result["scan_fall_share"] = min(
+        sum(row["fall"] for row in windows) / total_fall, 1.0,
+    ) if total_fall > 0 else 0.0
     return result
 
 
@@ -768,9 +959,15 @@ def card_lines(report):
     class_parts.append(class_text("other", "others"))
     source = result.get("price_source")
     source_text = f"; price source: {source}" if source else ""
+    scan_hours = result.get("scan_hours")
+    scan_text = (
+        f"sellers in the {scan_hours} steepest hour{'s' if scan_hours != 1 else ''}, "
+        f"{_pct(result.get('scan_fall_share', 0))} of the fall: "
+        if scan_hours else ""
+    )
     return [
         f"Dump explained: -{drop['drop_share']:.0%} from {_when(drop['peak_ts'])} to "
-        f"{_when(drop['trough_ts'])}; {count} seller{'s' if count != 1 else ''}; "
+        f"{_when(drop['trough_ts'])}; {scan_text}{count} seller{'s' if count != 1 else ''}; "
         f"{', '.join(class_parts)}; {result['concentration']['label']}; "
         f"{_liquidity_text(result['liquidity_removals'])}{source_text}."
     ]

@@ -121,8 +121,13 @@ class PriceHistory(unittest.TestCase):
                         out.append({"timestamp": hex(1_000_000 - (1_000 - block) * 3600)})
                     elif params[0]["data"] == "0x0902f1ac":
                         block = int(params[1], 16)
-                        quote = 50 if block >= 950 else 100
-                        out.append("0x" + f"{100:064x}{quote:064x}{0:064x}")
+                        if block == 833:
+                            out.append("0x")
+                        elif block == 834:
+                            out.append("0x" + "0" * (64 * 3))
+                        else:
+                            quote = 50 if block >= 950 else 100
+                            out.append("0x" + f"{100:064x}{quote:064x}{0:064x}")
                     elif params[0]["data"] == "0x3850c7bd":
                         out.append(None)
                     elif params[0]["data"] == "0x0dfe1681":
@@ -137,12 +142,12 @@ class PriceHistory(unittest.TestCase):
             {"chain": "elysium", "market": {"main_pool": pool, "pairs": [pool]}},
             token, 1_000, 1_000_000, 3600, 1,
         )
-        self.assertEqual(len(points), 168)
+        self.assertEqual(len(points), 166)
         self.assertLessEqual(budget.calls, 510)
         self.assertEqual(points[-1]["price"], 0.5)
 
-    def test_v4_uses_extsload_and_native_currency_order_from_current_price(self):
-        token, pool, manager = addr(1), "0x" + "ab" * 32, addr(90)
+    def test_v4_mixed_decimals_currency1_order_uses_coin_unit_over_quote_unit(self):
+        token, pool = addr(1), "0x" + "ab" * 32
         sqrt = 2 * 2**96
 
         class Budget:
@@ -166,21 +171,112 @@ class PriceHistory(unittest.TestCase):
                 return out
 
         budget = Budget()
-        old = cc.V4_POOL_MANAGERS.get("elysium")
-        cc.V4_POOL_MANAGERS["elysium"] = manager
-        try:
-            points = de._load_onchain_price_history(
-                cc, budget,
-                {"chain": "elysium", "market": {
-                    "main_pool": pool, "pairs_any": [pool],
-                    "pair_quote_tokens": {pool: addr(2)}, "pair_price_native": {pool: 2.5e11},
-                }},
-                token, 1_000, 1_000_000, 3600, 10**6,
-            )
-        finally:
-            cc.V4_POOL_MANAGERS["elysium"] = old
+        points = de._load_onchain_price_history(
+            cc, budget,
+            {"chain": "elysium", "market": {
+                "main_pool": pool, "pairs_any": [pool],
+                "pair_quote_tokens": {pool: addr(2)}, "pair_price_native": {pool: 2.5e-10},
+            }},
+            token, 1_000, 1_000_000, 3600, 10**9,
+        )
         self.assertTrue(all(data.startswith("0x1e2eaeaf") for data in budget.calldata))
         self.assertEqual(points[-1]["price"], 0.25)
+
+    def test_v4_native_quote_skips_empty_samples_and_never_calls_zero_decimals(self):
+        import contract_traps
+
+        token, pool = addr(99), "0x" + "cd" * 32
+        sqrt = 2 * 2**96
+
+        class Budget:
+            state = {"calls": 0}
+
+            def __init__(self):
+                self.decimals_calls = 0
+
+            def batch(self, calls):
+                self.state["calls"] += len(calls)
+                out = []
+                for method, params in calls:
+                    if method == "eth_getBlockByNumber":
+                        block = int(params[0], 16)
+                        out.append({"timestamp": hex(1_000_000 - (1_000 - block) * 3600)})
+                    elif params[0]["data"] == "0x313ce567":
+                        self.decimals_calls += 1
+                        out.append("0x")
+                    else:
+                        block = int(params[1], 16)
+                        out.append("0x" if block == 833 else
+                                   "0x" + f"{0 if block == 834 else sqrt:064x}")
+                return out
+
+        budget = Budget()
+        points = de._load_onchain_price_history(
+            cc, budget,
+            {"chain": "base", "market": {
+                "main_pool": pool, "pairs_any": [pool],
+                "pair_quote_tokens": {pool: contract_traps.WRAPPED_BY_CHAIN["base"]},
+            }},
+            token, 1_000, 1_000_000, 3600, 10**9,
+        )
+        self.assertEqual(len(points), 166)
+        self.assertEqual(points[-1]["price"], 0.25)
+        self.assertEqual(budget.decimals_calls, 0)
+
+    def test_v4_ambiguous_coin_side_without_listed_price_is_not_guessed(self):
+        token, pool = addr(1), "0x" + "ef" * 32
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        with mock.patch.object(de, "_hourly_blocks", return_value=[(1, 1)]):
+            budget.batch.return_value = ["0x" + f"{2**96:064x}"]
+            with self.assertRaisesRegex(RuntimeError, "coin side"):
+                de._load_onchain_price_history(
+                    cc, budget,
+                    {"chain": "base", "market": {
+                        "main_pool": pool, "pairs_any": [pool],
+                        "pair_quote_tokens": {pool: token},
+                    }},
+                    token, 1, 1, 1, 10**9,
+                )
+
+    def test_v4_empty_quote_decimals_is_reported_without_hex_parse_failure(self):
+        token, pool = addr(1), "0x" + "ac" * 32
+        sqrt = 2 * 2**96
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        with mock.patch.object(de, "_hourly_blocks", return_value=[(1, 1)]):
+            budget.batch.side_effect = [["0x" + f"{sqrt:064x}"], ["0x"]]
+            with self.assertRaisesRegex(RuntimeError, "quote-token decimals"):
+                de._load_onchain_price_history(
+                    cc, budget,
+                    {"chain": "base", "market": {
+                        "main_pool": pool, "pairs_any": [pool],
+                        "pair_quote_tokens": {pool: addr(2)},
+                        "pair_price_native": {pool: 1.0},
+                    }},
+                    token, 1, 1, 1, 10**9,
+                )
+
+    def test_v4_fallback_rejects_unverified_manager_layout(self):
+        with self.assertRaisesRegex(RuntimeError, "layout"):
+            de._load_onchain_price_history(
+                cc, mock.Mock(),
+                {"chain": "robinhood", "market": {"main_pool": "0x" + "ab" * 32}},
+                addr(1), 1, 1, 1, 1,
+            )
+
+    def test_v4_fallback_rejects_an_unverified_manager_on_an_allowed_chain(self):
+        manager = cc.V4_POOL_MANAGERS["elysium"]
+        cc.V4_POOL_MANAGERS["elysium"] = addr(90)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "layout"):
+                de._load_onchain_price_history(
+                    cc, mock.Mock(),
+                    {"chain": "elysium", "market": {"main_pool": "0x" + "ab" * 32}},
+                    addr(1), 1, 1, 1, 1,
+                )
+        finally:
+            cc.V4_POOL_MANAGERS["elysium"] = manager
 
     def test_geckoterminal_http_failure_falls_back_to_onchain_and_names_source(self):
         drop = {"drop_share": 0.31, "peak_ts": 1, "trough_ts": 2}
@@ -199,6 +295,28 @@ class PriceHistory(unittest.TestCase):
             result["cant_check"],
             ["couldn't check dump sellers: drop window too long to scan on this RPC (~101 calls)"],
         )
+
+    def test_onchain_drop_blocks_are_reused_without_timestamp_search(self):
+        history = [
+            {"timestamp": 1, "high": 100, "low": 100, "close": 100, "block": 10},
+            {"timestamp": 3601, "high": 60, "low": 60, "close": 60, "block": 20},
+        ]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = 100
+        budget.rpc.chunk = 100
+        budget.logs.return_value = ([], True)
+        with mock.patch.object(de, "_block_timestamp", side_effect=[10_000, 9_000]), \
+                mock.patch.object(de, "_load_price_history", side_effect=RuntimeError("offline")), \
+                mock.patch.object(de, "_load_onchain_price_history", return_value=history), \
+                mock.patch.object(de, "_block_at", side_effect=AssertionError("searched by time")), \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=1), \
+                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)), \
+                mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
+                mock.patch.object(de, "_liquidity_removals", return_value=([], set())):
+            result = de._run_evm(cc, {"chain": "base", "market": {}}, addr(99), 200, 10, budget)
+        self.assertEqual(result["drop"]["peak_block"], 10)
+        self.assertEqual(result["drop"]["trough_block"], 20)
 
 
 class SellerReading(unittest.TestCase):
@@ -291,6 +409,19 @@ class SellerReading(unittest.TestCase):
             1, 2, cap=de.DUMP_LOG_CAP,
         )
 
+    def test_filtered_log_scans_request_four_times_the_chain_chunk(self):
+        pool = addr(90)
+        budget = mock.Mock()
+        budget.logs.return_value = ([], True)
+        de._swap_transactions(
+            cc, budget, {"chain": "base", "market": {"pairs": [pool]}}, 1, 2,
+            chunk=200_000,
+        )
+        budget.logs.assert_called_once_with(
+            {"address": [pool], "topics": [[cc.POOL_TRADE[1], cc.POOL_TRADE[2], cc.POOL_TRADE[3]]]},
+            1, 2, cap=de.DUMP_LOG_CAP, chunk=200_000,
+        )
+
 
 class Concentration(unittest.TestCase):
     def test_labels_change_at_the_exact_thresholds(self):
@@ -330,7 +461,7 @@ class LiquidityAndFlagging(unittest.TestCase):
 
         result = de.explain_from_data(
             {"drop_share": 0.60, "peak_ts": 1000, "trough_ts": 2000},
-            {addr(1): 49, addr(2): 51},
+            {addr(1): 50, addr(2): 50},
             {
                 "creator": addr(1), "creator_funding": {}, "creator_network": {},
                 "launch": {"early_buyers": 0, "early_buyer_wallets": []}, "clusters": [],
@@ -352,6 +483,23 @@ class LiquidityAndFlagging(unittest.TestCase):
         )
         self.assertIsNone(result["flag"])
         self.assertIn("too few sells seen to attribute the drop", result["notes"])
+
+    def test_thin_note_is_only_for_majority_insiders_that_miss_another_gate(self):
+        report = {
+            "creator": addr(999), "creator_network": {},
+            "launch": {"early_buyers": 0, "early_buyer_wallets": []}, "clusters": [],
+        }
+        others = {addr(i): 1 for i in range(1, 300)}
+        result = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000},
+            others, report, [], coin_reserve_at_peak=100,
+        )
+        self.assertEqual(result["notes"], [])
+        empty = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000},
+            {}, report, [], coin_reserve_at_peak=100,
+        )
+        self.assertEqual(empty["notes"], [])
 
     def test_zero_sellers_on_a_drop_is_not_a_clean_explanation(self):
         result = de.explain_from_data(
@@ -433,11 +581,59 @@ class BoundsAndCards(unittest.TestCase):
         with mock.patch.object(de, "_block_timestamp", side_effect=[10_000, 9_000]), \
                 mock.patch.object(de, "_load_price_history", return_value=[(1, 100), (2, 60)]), \
                 mock.patch.object(de, "_block_at", side_effect=[1, 2_500]), \
-                mock.patch.object(de, "_estimated_scan_calls", return_value=12):
+                mock.patch.object(de, "_estimated_scan_calls", return_value=9):
             result = de._run_evm(cc, self.report(), addr(99), 200, 1, budget)
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(len(result["cant_check"]), 1)
         budget.logs.assert_not_called()
+
+    def test_steepest_hours_cover_the_target_and_prefer_large_falls(self):
+        history = [
+            {"timestamp": 0, "high": 100, "low": 100, "close": 100, "block": 0},
+            {"timestamp": 3600, "high": 70, "low": 70, "close": 70, "block": 100},
+            {"timestamp": 7200, "high": 69, "low": 69, "close": 69, "block": 200},
+            {"timestamp": 10800, "high": 39, "low": 39, "close": 39, "block": 300},
+            {"timestamp": 14400, "high": 38, "low": 38, "close": 38, "block": 400},
+        ]
+        drop = de.largest_drop(history)
+        windows, share = de._steepest_windows(history, drop)
+        self.assertEqual([(row["start_block"], row["end_block"]) for row in windows], [
+            (0, 100), (200, 300),
+        ])
+        self.assertAlmostEqual(share, 60 / 62)
+
+    def test_budget_reduces_steep_hours_and_reports_covered_share(self):
+        history = [
+            {"timestamp": 0, "high": 100, "low": 100, "close": 100, "block": 0},
+            {"timestamp": 3600, "high": 70, "low": 70, "close": 70, "block": 100},
+            {"timestamp": 7200, "high": 69, "low": 69, "close": 69, "block": 200},
+            {"timestamp": 10800, "high": 39, "low": 39, "close": 39, "block": 300},
+            {"timestamp": 14400, "high": 38, "low": 38, "close": 38, "block": 400},
+        ]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = 10
+        budget.rpc.chunk = 100
+        budget.logs.return_value = ([], True)
+        explained = {
+            "status": "explained", "drop": {}, "seller_count": 1, "classes": {},
+            "concentration": {"label": "one seller"}, "liquidity_removals": [],
+            "cant_check": [], "notes": [], "flag": None,
+        }
+        with mock.patch.object(de, "_block_timestamp", side_effect=[20_000, 19_000]), \
+                mock.patch.object(de, "_load_price_history", return_value=history), \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=5), \
+                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)) as swaps, \
+                mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
+                mock.patch.object(de, "_liquidity_removals", return_value=([], set())), \
+                mock.patch.object(de, "explain_from_data", return_value=explained):
+            result = de._run_evm(cc, self.report(), addr(99), 500, 1, budget)
+        self.assertEqual(result["scan_hours"], 1)
+        self.assertAlmostEqual(result["scan_fall_share"], 30 / 62)
+        self.assertEqual(
+            [(call.args[3], call.args[4]) for call in swaps.call_args_list],
+            [(0, 100)],
+        )
 
     def test_outer_boundary_catches_non_network_runtime_failures(self):
         class Rpc:
@@ -521,6 +717,18 @@ class BoundsAndCards(unittest.TestCase):
         self.assertIn("busy clusters 20%", line)
         self.assertIn("token contract (tax) 30%", line)
         self.assertIn("price source: GeckoTerminal hourly", line)
+
+    def test_explained_card_names_steep_hours_and_covered_fall(self):
+        result = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000},
+            {addr(8): 50},
+            {"creator_network": {}, "launch": {"early_buyers": 0, "early_buyer_wallets": []},
+             "clusters": []},
+            [], coin_reserve_at_peak=100,
+        )
+        result.update({"scan_hours": 7, "scan_fall_share": 0.68})
+        line = de.card_lines({"dump_explainer": result})[0]
+        self.assertIn("sellers in the 7 steepest hours, 68% of the fall", line)
 
 
 if __name__ == "__main__":

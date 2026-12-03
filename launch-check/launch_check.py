@@ -61,6 +61,7 @@ V4_POOL_MANAGERS = {"ethereum": "0x000000000004444c5dc75cb358380d2e3de08a90",
                     "bsc": "0x28e2ea090877bf75740558f6bfb36a5ffee9e9df",
                     "robinhood": "0x8366a39cc670b4001a1121b8f6a443a643e40951",
                     "elysium": "0xe2e105d3f7209a9da11f83ccf3e7398a753823f1"}
+V4_EXTSLOAD_MANAGERS = {V4_POOL_MANAGERS[chain] for chain in ("ethereum", "base", "elysium")}
 MINIMUM_LIQUIDITY = 1000
 
 # chunk = blocks per eth_getLogs call that the default RPC accepted in testing (Nov 10 2026)
@@ -338,9 +339,10 @@ class Rpc:
             seen[0] += len(got)
         return got
 
-    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, retry_charge=None):
+    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, retry_charge=None, chunk=None):
         """Logs from block frm to to, fetched in parallel waves; stops early once past cap."""
-        spans = [(b, min(b + self.chunk - 1, to)) for b in range(frm, to + 1, self.chunk)]
+        chunk = max(int(chunk or self.chunk), 1)
+        spans = [(b, min(b + chunk - 1, to)) for b in range(frm, to + 1, chunk)]
         got = []
         seen = [0, cap] if cap else None  # [logs read so far, cap]
         with ThreadPoolExecutor(self.workers) as ex:

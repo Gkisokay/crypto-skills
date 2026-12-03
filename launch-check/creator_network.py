@@ -133,11 +133,13 @@ class BudgetRpc:
             kwargs["retry_hook"] = self._retry
         return self.rpc.call_once(method, params, **kwargs)
 
-    def logs(self, flt, frm, to, cap=None):
+    def logs(self, flt, frm, to, cap=None, chunk=None):
         try:
             kwargs = {"cap": cap, "deadline": self.deadline, "charge": self._take}
             if self._accepts(self.rpc.logs, "retry_charge"):
                 kwargs["retry_charge"] = self._retry
+            if chunk is not None and self._accepts(self.rpc.logs, "chunk"):
+                kwargs["chunk"] = chunk
             return self.rpc.logs(flt, frm, to, **kwargs)
         except TimeoutError:
             self.state["capped"] = True

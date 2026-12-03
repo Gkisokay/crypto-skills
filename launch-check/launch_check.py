@@ -965,10 +965,14 @@ def market(addr, chain):
         return chain, None
     top = max(pairs, key=lambda p: usd(p) or 0)
     pair_liquidity = {}  # only pools with a figure: a missing figure means unknown, not $0
+    pair_quote_tokens = {}
     for p in pairs:
         a = norm(p.get("pairAddress") or "")
         if a and usd(p) is not None:
             pair_liquidity[a] = pair_liquidity.get(a, 0.0) + float(usd(p))
+        quote = norm((p.get("quoteToken") or {}).get("address") or "")
+        if a and quote:
+            pair_quote_tokens[a] = quote
     # real money: the listed figure minus the coin's own tokens in the pool; None when DexScreener omits the coin side
     coin_side = lambda p: (float((p.get("liquidity") or {})["base"]) * float(p["priceUsd"])
                            if usd(p) is not None and (p.get("liquidity") or {}).get("base") is not None and p.get("priceUsd")
@@ -986,6 +990,7 @@ def market(addr, chain):
         "pairs": sorted({norm(p["pairAddress"]) for p in pairs if evm and len(p.get("pairAddress") or "") == 42}),
         "pairs_any": sorted({norm(p["pairAddress"]) for p in pairs if p.get("pairAddress")}),
         "pair_liquidity": pair_liquidity,
+        "pair_quote_tokens": pair_quote_tokens,
         "real_liquidity": (sum(pair_real_liquidity.values())
                            if pair_liquidity and pair_real_liquidity.keys() == pair_liquidity.keys() else None),
         "pair_real_liquidity": pair_real_liquidity,
@@ -1220,6 +1225,7 @@ def check(addr, chain=None, any_age=False):
                 live += amt
             peak_held = max(peak_held, live)
         r["launch"]["early_bought_share"] = peak_held / total if total else 0
+    r["launch"]["early_buyer_wallets"] = sorted(people)
     if people:
         open_ts = t0_ts if start == t0 else r["launch"]["first_buy_ts"]
         blocks = sorted({first_block[a] for a in people if a in first_block})
@@ -1470,6 +1476,7 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True):
     import creator_network as creator_network_checks
+    import dump_explainer as dump_checks
     import serial_launcher as serial_checks
 
     creator = r.get("creator")
@@ -1486,6 +1493,9 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             sys.modules[__name__], rpc, r, addr, head, unit, total, native_unit=10**18,
         )
     creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
+    if "dump_explainer" not in r:
+        dump_checks.add_evm_dump_explainer(sys.modules[__name__], rpc, r, addr, head, unit)
+    dump_cant = (r.get("dump_explainer") or {}).get("cant_check") or []
     h = {}
     replay_bal = None
     if logs is not None:
@@ -1595,7 +1605,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         "one isn't counted among early buyers, funders or 'person' holders. 'person' means a plain wallet, which can also be a bot or an exchange.",
         "'Creator' means the wallet that sent the transaction that first minted the token. On launchpads that can be the "
         "launchpad's own wallet, not the person behind the coin.",
-    ] + extra_cant + contract_traps_cant + creator_network_cant))
+    ] + extra_cant + contract_traps_cant + creator_network_cant + dump_cant))
     return r
 
 
@@ -1611,6 +1621,7 @@ def human_span(seconds):
 
 def fmt(r):
     import creator_network as creator_network_checks
+    import dump_explainer as dump_checks
     import serial_launcher as serial_checks
 
     m = r.get("market") or {}
@@ -1632,6 +1643,8 @@ def fmt(r):
         lines += serial_checks.card_lines(r)
     if r.get("creator_network"):
         lines += creator_network_checks.card_lines(r)
+    if r.get("dump_explainer"):
+        lines += dump_checks.card_lines(r)
     if m:
         liq = "unknown (DexScreener gives no figure)" if m.get("liquidity") is None else f"${m['liquidity']:,.0f}"
         lines.append(f"Price ${m['price']:.8g} · liquidity {liq} · DexScreener FDV ${m['dex_fdv'] or 0:,.0f}"

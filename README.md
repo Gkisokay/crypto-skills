@@ -44,6 +44,10 @@ Paste a token address, get back:
 - **Creator network:** follows the newest 40 sent transactions per wallet to look for repeated fee-claim calls, fees
   sent back to creator or early-buyer funders, and contracts deployed or controlled by that funding network
   (including owner and timelock roles when readable).
+- **Dump explainer:** for the largest 30%+ peak-to-trough fall in the last seven days, reports who sent tokens into
+  listed pools or known routers, the sold-volume share from creator-network wallets, funded clusters, other early
+  buyers and everyone else, seller concentration, and liquidity removals in the same window. A 50%+ combined insider
+  share gets the stable `DUMP_BY_INSIDERS` flag; smaller shares do not change the verdict.
 - **Contract traps (EVM):** a simulated sell (honeypot, sell tax), owner-only mint, blacklist and pause functions, and
   upgradeable proxies. **Token traps (Solana):** mint and freeze authority, and Token-2022 extensions that can block
   transfers or take fees.
@@ -70,6 +74,12 @@ It will never tell you a coin is "safe". The best it can say is that these check
 - Fake volume (a few wallets trading back and forth): planned for v2.1.
 - Who is behind a wallet. A "person" is any plain wallet, which can be a bot or an exchange; smart-contract wallets
   (Safe, Coinbase Smart Wallet) are labeled "contract".
+- Dump-explainer amounts are gross token sends, not sale proceeds or net positions. Its window is the largest
+  seven-day drop and its hourly-candle endpoints are approximate. It only sees listed pools and known routers, and
+  its creator-network, funded-cluster and early-buyer classes depend on those earlier checks having run. The bounded
+  EVM stage stops after 90 seconds or 1,200 calls and reports one "couldn't check" line rather than treating partial
+  data as clean. Solana dump sellers are not checked yet because the current bounded reader cannot list arbitrary
+  seven-day trades.
 - Creator-network history is capped at the newest 40 sent transactions for the creator and its first two funder hops,
   the newest 20 for up to six funded wallets, and one extra hop from those wallets. It has one 150-second budget per
   report and stops at 6,000 EVM RPC calls or 80 Solana RPC calls, so it can add up to 150 seconds to an EVM report.

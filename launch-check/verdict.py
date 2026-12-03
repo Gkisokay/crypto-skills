@@ -12,7 +12,7 @@ class Rule:
 
 # Ordered rows: add one row for each new flag family.
 # Severity order (1 highest): liquidity pulled/can pull; honeypot/sell blocked; snipers, BUNDLE,
-# SERIAL_NET, CREATOR_FEES_TO_FUNDERS, SELF_SEED, BUSY_CLUSTER and wallet farms; taxes/mint/freeze; rest.
+# SERIAL_NET, CREATOR_FEES_TO_FUNDERS, SELF_SEED, BUSY_CLUSTER, insider dumps and wallet farms; taxes/mint/freeze; rest.
 RULES = [
     Rule("LP_PULLED", r"^liquidity pulled\b", 1, "liquidity was pulled from a pool"),
     Rule("LP_CAN_PULL", r"^liquidity can be pulled\b", 1, "one wallet can remove most pool liquidity"),
@@ -28,6 +28,8 @@ RULES = [
          "the creator's funding side also funded the launch crowd"),
     Rule("BUSY_CLUSTER", r"^one busy wallet .* funded \d+ of \d+ first-window buyers", 3,
          "one busy wallet funded many first-window buyers"),
+    Rule("DUMP_BY_INSIDERS", r"^dump by insiders:", 3,
+         "creator-network, early-buyer or funded-cluster wallets drove the largest recent drop"),
     Rule("WALLET_FARM", r"in near-equal slices", 3, "a wallet farm holds a large share in equal slices"),
     Rule("TOKEN_CONTROL_TRAP", r"^selling loses about|^tax getter|^transfers pay|^transfer fee authority|^transfers use a fixed fee"
          r"|^mint authority is still set|^owner 0x[0-9a-f]+ can call|getter .* reports .* of total supply|^has .* functions;", 4,

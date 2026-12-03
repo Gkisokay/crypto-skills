@@ -414,7 +414,10 @@ class NoArchive(unittest.TestCase):
 
 class AgeGate(unittest.TestCase):
     def setUp(self):
+        import dump_explainer
         self._saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
+        self._dump_saved = dump_explainer.add_evm_dump_explainer
+        dump_explainer.add_evm_dump_explainer = lambda *args, **kwargs: None
         made = []
 
         class FakeRpc:
@@ -462,7 +465,9 @@ class AgeGate(unittest.TestCase):
         self.made = made
 
     def tearDown(self):
+        import dump_explainer
         cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = self._saved
+        dump_explainer.add_evm_dump_explainer = self._dump_saved
 
     def test_old_coin_skips_launch_checks_without_log_scans(self):
         r = cc.check("0x" + "ab" * 20, "base", any_age=False)
@@ -484,12 +489,14 @@ class AnyAge(unittest.TestCase):
     def setUp(self):
         import contract_traps
         import creator
+        import dump_explainer
         import serial_launcher
         import snipers
         t = self
         self._saved = [(cc, n, getattr(cc, n)) for n in ("Rpc", "market", "gt_holders", "first_funders", "lp_control",
                                                           "lp_control_v4", "liquidity_pulls", "check")]
         self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
+                        (dump_explainer, "add_evm_dump_explainer", dump_explainer.add_evm_dump_explainer),
                         (serial_launcher, "check", serial_launcher.check),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
                         (cc.copycat, "find_copycat_flag", cc.copycat.find_copycat_flag),
@@ -567,6 +574,7 @@ class AnyAge(unittest.TestCase):
         cc.lp_control_v4 = lambda *a, **k: self.lp_scans.append("control v4") or ([], [])
         cc.liquidity_pulls = lambda *a, **k: self.lp_scans.append("pulls") or []
         creator.add_evm_creator_checks = lambda *a, **k: []
+        dump_explainer.add_evm_dump_explainer = lambda *a, **k: None
         self.serial_calls = []
         serial_launcher.check = lambda cc, rpc, r, token, launch_block, head: self.serial_calls.append(
             (token, launch_block, head)
@@ -708,10 +716,12 @@ class SwapSourcedBuyers(unittest.TestCase):
     def setUp(self):
         import contract_traps
         import creator
+        import dump_explainer
         import snipers
         self._saved = [(cc, n, getattr(cc, n)) for n in ("Rpc", "market", "gt_holders", "first_funders", "lp_control",
                                                           "lp_control_v4", "liquidity_pulls")]
         self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
+                        (dump_explainer, "add_evm_dump_explainer", dump_explainer.add_evm_dump_explainer),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
                         (cc.copycat, "find_copycat_flag", cc.copycat.find_copycat_flag),
                         (cc.holder_patterns, "evm_holder_pattern_flags", cc.holder_patterns.evm_holder_pattern_flags),
@@ -722,6 +732,7 @@ class SwapSourcedBuyers(unittest.TestCase):
         cc.lp_control_v4 = lambda *a, **k: ([], [])
         cc.liquidity_pulls = lambda *a, **k: []
         creator.add_evm_creator_checks = lambda *a, **k: []
+        dump_explainer.add_evm_dump_explainer = lambda *a, **k: None
         snipers.evm_wallet_profiles = lambda rpc, wallets: {}
         cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
         cc.holder_patterns.evm_holder_pattern_flags = lambda *a, **k: ([], [])
@@ -922,11 +933,13 @@ class SwapSourcedBuyers(unittest.TestCase):
 
 class MintMissingRugChecks(unittest.TestCase):
     def test_rug_checks_run_when_mint_missing_but_pool_block_known(self):
+        import dump_explainer
         token = "0x" + "ab" * 20
         pool = "0x" + "cd" * 20
         wallet = "0x" + "11" * 20
         wbnb = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
         saved = cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag
+        saved_dump = dump_explainer.add_evm_dump_explainer
 
         class FakeRpc:
             url = "https://bsc-rpc.publicnode.com"
@@ -1009,10 +1022,12 @@ class MintMissingRugChecks(unittest.TestCase):
                                           "pair_liquidity": {pool: 23500.0}})
         cc.gt_holders = lambda c, a: None
         cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)
+        dump_explainer.add_evm_dump_explainer = lambda *a, **k: None
         try:
             r = cc.check(token, "bsc")
         finally:
             cc.Rpc, cc.market, cc.gt_holders, cc.copycat.find_copycat_flag = saved
+            dump_explainer.add_evm_dump_explainer = saved_dump
         self.assertTrue(any("Couldn't find the mint within 7 days" in n for n in r["notes"]), r["notes"])
         self.assertTrue(any("Liquidity can be pulled: wallet " + wallet in f for f in r["flags"]), r["flags"])
         self.assertTrue(any("Liquidity pulled: Wallet " + wallet in f and "50 WBNB" in f for f in r["flags"]), r["flags"])

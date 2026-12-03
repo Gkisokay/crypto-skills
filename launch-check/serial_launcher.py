@@ -540,6 +540,7 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
     cache = _load_cache(path)
     siblings = {}
     cant = []
+    launches = []
     try:
         current_creator = (r.get("creator") or "").lower()
         current_funding = r.get("creator_funding") or {}
@@ -660,6 +661,7 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
             serial["partial"] = True
     except TimeoutError:
         serial["partial"] = True
+        serial["total"] = len(launches)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
         serial["partial"] = True
         serial["error"] = f"Agora or RPC failed ({type(e).__name__})"

@@ -1513,7 +1513,7 @@ class HttpJson(unittest.TestCase):
         rpc = cc.Rpc("https://rpc.example", 100, 1, max_inflight=2)
         active_during_sleep = []
         cc.urllib.request.urlopen = open_reply
-        cc.time.sleep = lambda seconds: active_during_sleep.append(rpc._inflight)
+        rpc._cancelled.wait = lambda seconds: active_during_sleep.append(rpc._inflight) or False
 
         self.assertEqual(rpc.call("eth_blockNumber", []), "0x1")
         self.assertEqual(active_during_sleep, [0])
@@ -3279,13 +3279,9 @@ class Pacing(unittest.TestCase):
         # Conduit (Elysium) allows 25 req/s and counts every call inside a batch
         r = cc.Rpc("u", 1000, 1, rps=20)
         slept = []
-        real = cc.time.sleep
-        cc.time.sleep = lambda s: slept.append(s)
-        try:
-            r._pace(20)
-            r._pace(20)
-        finally:
-            cc.time.sleep = real
+        r._cancelled.wait = lambda seconds: slept.append(seconds) or False
+        r._pace(20)
+        r._pace(20)
         self.assertGreaterEqual(slept[-1], 0.9)  # the second batch of 20 waits ~1s
 
     def test_pacing_does_not_sleep_past_deadline(self):

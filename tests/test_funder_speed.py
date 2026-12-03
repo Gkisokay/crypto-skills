@@ -26,7 +26,7 @@ class RpcPrunedState(unittest.TestCase):
         sleeps = []
         wallets = ["0x" + hex(i)[2:].rjust(40, "0") for i in range(1, 5)]
 
-        def pruned_then_blocks(url, body=None, tries=7, deadline=None):
+        def pruned_then_blocks(url, body=None, tries=7, deadline=None, rate_limit_hook=None):
             if not isinstance(body, list):
                 raise AssertionError(body)
             method = body[0]["method"] if body else None
@@ -81,9 +81,11 @@ class RpcPrunedState(unittest.TestCase):
 
         cc.urllib.request.urlopen = open_then_ok
         cc.time.sleep = lambda s: None
-        got = cc.Rpc("https://rpc.example", 1000, 1).call("eth_blockNumber", [])
+        rpc = cc.Rpc("https://rpc.example", 1000, 1)
+        got = rpc.call("eth_blockNumber", [])
         self.assertEqual(got, "0x2a")
         self.assertEqual(len(attempts), 2)
+        self.assertEqual(rpc.rate_limited, 1)
 
     def test_deadline_timeout_becomes_note_not_crash(self):
         seq = [0.0, 59.0, 61.0]

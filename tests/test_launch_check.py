@@ -120,12 +120,13 @@ class Timings(unittest.TestCase):
     def test_stages_use_fake_clock_and_rpc_deltas(self):
         class FakeRpc:
             request_count = 0
+            rate_limited = 0
 
         rpc = FakeRpc()
-        ticks = iter(((0.0, 0), (1.25, 3), (4.0, 8)))
+        ticks = iter(((0.0, 0, 0), (1.25, 3, 2), (4.0, 8, 3)))
 
         def clock():
-            now, rpc.request_count = next(ticks)
+            now, rpc.request_count, rpc.rate_limited = next(ticks)
             return now
 
         report = {}
@@ -134,9 +135,9 @@ class Timings(unittest.TestCase):
         timer.stage("second")
         timer.finish()
 
-        self.assertEqual(report["timings"]["first"], {"seconds": 1.25, "rpc_calls": 3})
-        self.assertEqual(report["timings"]["second"], {"seconds": 2.75, "rpc_calls": 5})
-        self.assertEqual(report["timings"]["total"], {"seconds": 4.0, "rpc_calls": 8})
+        self.assertEqual(report["timings"]["first"], {"seconds": 1.25, "rpc_calls": 3, "rate_limited": 2})
+        self.assertEqual(report["timings"]["second"], {"seconds": 2.75, "rpc_calls": 5, "rate_limited": 1})
+        self.assertEqual(report["timings"]["total"], {"seconds": 4.0, "rpc_calls": 8, "rate_limited": 3})
 
     def test_timings_cli_prints_sorted_table_and_default_is_unchanged(self):
         report = {"timings": {
@@ -163,6 +164,7 @@ class Timings(unittest.TestCase):
         self.assertIn("Stage", output)
         self.assertIn("Seconds", output)
         self.assertIn("Calls", output)
+        self.assertIn("Rate limited", output)
         self.assertIn("Total wall time", output)
 
 
@@ -302,6 +304,16 @@ class RpcCall(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "query spans"):
             cc.Rpc("u", 1000, 1).call("eth_getLogs", [{}])
         self.assertEqual(len(calls), 1)
+
+    def test_json_rpc_rate_limit_is_counted(self):
+        replies = [
+            {"error": {"code": -32005, "message": "rate limit exceeded"}},
+            {"result": "0x2a"},
+        ]
+        cc.http_json = lambda url, body=None, **kw: replies.pop(0)
+        rpc = cc.Rpc("u", 1000, 1)
+        self.assertEqual(rpc.call("eth_blockNumber", []), "0x2a")
+        self.assertEqual(rpc.rate_limited, 1)
 
     def test_request_count_is_thread_safe(self):
         rpc = cc.Rpc("u", 1000, 8)
@@ -1250,6 +1262,29 @@ class LogRanges(unittest.TestCase):
         self.assertTrue(complete)
         self.assertLessEqual(r.chunk, 100)
 
+    def test_concurrent_chunk_shrinks_are_lock_protected(self):
+        rpc = cc.Rpc("u", 10_000, 8)
+
+        class TrackingLock:
+            def __init__(self):
+                self.lock = cc.threading.Lock()
+                self.entries = 0
+
+            def __enter__(self):
+                self.lock.acquire()
+                self.entries += 1
+
+            def __exit__(self, *args):
+                self.lock.release()
+
+        tracking = TrackingLock()
+        rpc._chunk_lock = tracking
+        limits = list(range(100, 200))
+        with cc.ThreadPoolExecutor(8) as executor:
+            list(executor.map(rpc._shrink_chunk, limits))
+        self.assertEqual(tracking.entries, len(limits))
+        self.assertEqual(rpc.chunk, 100)
+
     def test_max_results_split_does_not_shrink_default_chunk(self):
         r = cc.Rpc("u", 1000, 1)
         calls = []
@@ -1317,6 +1352,40 @@ class ChainChunks(unittest.TestCase):
         self.assertEqual(cc.CHAINS["robinhood"]["chunk"], 5_000_000)
         self.assertEqual(cc.CHAINS["base"]["chunk"], 50_000)
         self.assertEqual(cc.CHAINS["bsc"]["chunk"], 50_000)
+        keyed = {
+            "elysium": (150_000, 6, 20),
+            "hyperevm": (20_000, 6, 20),
+            "ethereum": (50_000, 6, 20),
+            "base": (100_000, 6, 20),
+            "bsc": (100_000, 6, 20),
+            "robinhood": (5_000_000, 4, 10),
+        }
+        for chain, expected in keyed.items():
+            cfg = cc.CHAINS[chain]
+            self.assertEqual((cfg["keyed_chunk"], cfg["keyed_workers"], cfg["keyed_batch"]), expected)
+
+    def test_keyed_config_is_only_selected_for_a_chain_key(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            public = cc._rpc_settings("elysium")
+            self.assertEqual((public["chunk"], public["workers"], public["batch"]), (5_000, 2, 10))
+            os.environ["RPC_ELYSIUM"] = "https://keyed.example"
+            keyed = cc._rpc_settings("elysium")
+        self.assertEqual((keyed["chunk"], keyed["workers"], keyed["batch"]), (150_000, 6, 20))
+        self.assertIsNone(keyed["rps"])
+
+    def test_publicnode_token_selects_keyed_config_only_for_publicnode_chains(self):
+        with mock.patch.dict(os.environ, {"PUBLICNODE_TOKEN": "token"}, clear=True):
+            base = cc._rpc_settings("base")
+            elysium = cc._rpc_settings("elysium")
+        self.assertEqual((base["chunk"], base["workers"], base["batch"]), (100_000, 6, 20))
+        self.assertEqual((elysium["chunk"], elysium["workers"], elysium["batch"]), (5_000, 2, 10))
+
+    def test_chunk_and_worker_env_overrides_take_precedence(self):
+        env = {"RPC_ELYSIUM": "https://keyed.example",
+               "LAUNCH_CHECK_CHUNK": "321", "LAUNCH_CHECK_WORKERS": "3"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            settings = cc._rpc_settings("elysium")
+        self.assertEqual((settings["chunk"], settings["workers"], settings["batch"]), (321, 3, 20))
 
 
 class Solana(unittest.TestCase):

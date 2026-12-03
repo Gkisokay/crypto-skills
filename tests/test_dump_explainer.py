@@ -935,11 +935,13 @@ class BoundsAndCards(unittest.TestCase):
                 mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
                 mock.patch.object(de, "_block_at", side_effect=[10, 20]) as block_at, \
                 mock.patch.object(de, "_estimated_scan_calls", return_value=1), \
-                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)), \
+                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)) as swaps, \
                 mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
                 mock.patch.object(de, "_liquidity_removals", return_value=([], set())):
             de._run_evm(cc, self.report(), addr(99), 500, 1, budget)
         self.assertEqual([call.args[1] for call in block_at.call_args_list], [0, 7200])
+        self.assertEqual(swaps.call_args.kwargs["chunk"], 400)
+        self.assertEqual(budget.logs.call_args.kwargs["chunk"], 400)
 
     def test_preflight_counts_pending_merged_endpoint_lookups(self):
         drop = {

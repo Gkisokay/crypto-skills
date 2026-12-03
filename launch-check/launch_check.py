@@ -67,13 +67,19 @@ MINIMUM_LIQUIDITY = 1000
 
 # chunk = blocks per eth_getLogs call that the default RPC accepted in testing (Nov 10 2026)
 CHAINS = {
-    "ethereum": {"gt": "eth", "rpc": "https://ethereum-rpc.publicnode.com", "chunk": 10000},
-    "base": {"gt": "base", "rpc": "https://base-rpc.publicnode.com", "chunk": 50000},
-    "bsc": {"gt": "bsc", "rpc": "https://bsc-rpc.publicnode.com", "chunk": 50000},
-    "robinhood": {"gt": "robinhood", "rpc": "https://rpc.mainnet.chain.robinhood.com", "chunk": 5000000, "workers": 2, "batch": 5},
-    "elysium": {"gt": None, "rpc": "https://rpc.elysium.kinetiq.xyz", "chunk": 5000, "workers": 2, "batch": 10, "rps": 8},  # Kinetiq official, archive; Boxa's RPC closed to outside sites Nov 10
+    "ethereum": {"gt": "eth", "rpc": "https://ethereum-rpc.publicnode.com", "chunk": 10000,
+                 "keyed_chunk": 50000, "keyed_workers": 6, "keyed_batch": 20},
+    "base": {"gt": "base", "rpc": "https://base-rpc.publicnode.com", "chunk": 50000,
+             "keyed_chunk": 100000, "keyed_workers": 6, "keyed_batch": 20},
+    "bsc": {"gt": "bsc", "rpc": "https://bsc-rpc.publicnode.com", "chunk": 50000,
+            "keyed_chunk": 100000, "keyed_workers": 6, "keyed_batch": 20},
+    "robinhood": {"gt": "robinhood", "rpc": "https://rpc.mainnet.chain.robinhood.com", "chunk": 5000000,
+                  "workers": 2, "batch": 5, "keyed_chunk": 5000000, "keyed_workers": 4, "keyed_batch": 10},
+    "elysium": {"gt": None, "rpc": "https://rpc.elysium.kinetiq.xyz", "chunk": 5000, "workers": 2, "batch": 10,
+                "rps": 8, "keyed_chunk": 150000, "keyed_workers": 6, "keyed_batch": 20},  # Kinetiq official, archive; Boxa's RPC closed to outside sites Nov 10
     "solana": {"gt": "solana", "rpc": None, "chunk": 0},  # handled by solana_check.py
-    "hyperevm": {"gt": "hyperevm", "rpc": "https://hyperliquid-rpc.publicnode.com", "chunk": 1000},  # rpc.hyperliquid.xyz rate-limits too hard
+    "hyperevm": {"gt": "hyperevm", "rpc": "https://hyperliquid-rpc.publicnode.com", "chunk": 1000,
+                 "keyed_chunk": 20000, "keyed_workers": 6, "keyed_batch": 20},  # rpc.hyperliquid.xyz rate-limits too hard
 }
 KNOWN_INFRA = {chain: {} for chain in CHAINS if chain != "solana"}
 
@@ -96,7 +102,26 @@ MONO = time.monotonic
 MAX_HUMAN_SPAN_S = 30 * 86400
 
 
-def http_json(url, body=None, tries=7, deadline=None, retry_hook=None):
+def _rpc_settings(chain):
+    cfg = CHAINS[chain]
+    rpc_env = "RPC_" + chain.upper()
+    custom_url = os.environ.get(rpc_env)
+    token = os.environ.get("PUBLICNODE_TOKEN")
+    publicnode_keyed = bool(token and "publicnode.com" in (cfg.get("rpc") or ""))
+    keyed = bool(custom_url or publicnode_keyed)
+    url = custom_url or cfg["rpc"]
+    if publicnode_keyed and not custom_url:
+        url = url.rstrip("/") + "/" + token
+    chunk = cfg.get("keyed_chunk", cfg["chunk"]) if keyed else cfg["chunk"]
+    workers = cfg.get("keyed_workers", cfg.get("workers", WORKERS)) if keyed else cfg.get("workers", WORKERS)
+    batch = cfg.get("keyed_batch", cfg.get("batch", 20)) if keyed else cfg.get("batch", 20)
+    chunk = max(int(os.environ.get("LAUNCH_CHECK_CHUNK", chunk)), 1)
+    workers = max(int(os.environ.get("LAUNCH_CHECK_WORKERS", workers)), 1)
+    return {"url": url, "chunk": chunk, "workers": workers, "batch": batch,
+            "rps": None if custom_url else cfg.get("rps")}
+
+
+def http_json(url, body=None, tries=7, deadline=None, retry_hook=None, rate_limit_hook=None):
     data = json.dumps(body).encode() if body is not None else None
     for i in range(tries):
         if deadline is None:
@@ -116,6 +141,8 @@ def http_json(url, body=None, tries=7, deadline=None, retry_hook=None):
         except (OSError, http.client.HTTPException, json.JSONDecodeError) as e:
             if isinstance(e, http.client.InvalidURL):
                 raise
+            if isinstance(e, urllib.error.HTTPError) and e.code == 429 and rate_limit_hook is not None:
+                rate_limit_hook(1)
             if isinstance(e, urllib.error.HTTPError) and e.code == 403:
                 msg = e.read().decode(errors="replace")
                 if "archive" in msg.lower():  # publicnode without a token: old state is refused, not throttled
@@ -158,12 +185,17 @@ class StageTimer:
         now = self.clock()
         self.wall_started = now if start_time is None else start_time
         self.total_rpc_started = self._rpc_count()
+        self.total_rate_limited_started = self._rate_limited_count()
         self.active = None
         self.stage_started = now
         self.stage_rpc_started = self.total_rpc_started
+        self.stage_rate_limited_started = self.total_rate_limited_started
 
     def _rpc_count(self):
         return getattr(self.rpc, "request_count", 0) if self.rpc is not None else 0
+
+    def _rate_limited_count(self):
+        return getattr(self.rpc, "rate_limited", 0) if self.rpc is not None else 0
 
     def stage(self, name):
         now = self.clock() if self.active is not None else self.stage_started
@@ -171,6 +203,7 @@ class StageTimer:
         self.active = name
         self.stage_started = now
         self.stage_rpc_started = self._rpc_count()
+        self.stage_rate_limited_started = self._rate_limited_count()
 
     def stop(self):
         if self.active is not None:
@@ -180,10 +213,13 @@ class StageTimer:
         if self.active is None:
             return
         timings = self.report.setdefault("timings", {})
-        previous = timings.get(self.active, {"seconds": 0.0, "rpc_calls": 0})
+        previous = timings.get(self.active, {"seconds": 0.0, "rpc_calls": 0, "rate_limited": 0})
         timings[self.active] = {
             "seconds": round(previous["seconds"] + max(now - self.stage_started, 0.0), 3),
             "rpc_calls": previous["rpc_calls"] + max(self._rpc_count() - self.stage_rpc_started, 0),
+            "rate_limited": previous.get("rate_limited", 0) + max(
+                self._rate_limited_count() - self.stage_rate_limited_started, 0,
+            ),
         }
         self.active = None
 
@@ -193,23 +229,48 @@ class StageTimer:
         self.report.setdefault("timings", {})["total"] = {
             "seconds": round(max(now - self.wall_started, 0.0), 3),
             "rpc_calls": max(self._rpc_count() - self.total_rpc_started, 0),
+            "rate_limited": max(self._rate_limited_count() - self.total_rate_limited_started, 0),
         }
 
 
 class Rpc:
     def __init__(self, url, chunk, workers, batch_size=20, rps=None):
-        self.url, self.chunk, self.workers, self.batch_size = url, chunk, workers, batch_size
+        self.url, self.workers, self.batch_size = url, workers, batch_size
+        self._chunk, self._chunk_lock = chunk, threading.Lock()
         self.rps, self._next, self._lock = rps, 0.0, threading.Lock()
-        self._request_count, self._count_lock = 0, threading.Lock()
+        self._request_count, self._rate_limited, self._count_lock = 0, 0, threading.Lock()
+
+    @property
+    def chunk(self):
+        with self._chunk_lock:
+            return self._chunk
+
+    @chunk.setter
+    def chunk(self, value):
+        with self._chunk_lock:
+            self._chunk = value
 
     @property
     def request_count(self):
         with self._count_lock:
             return self._request_count
 
+    @property
+    def rate_limited(self):
+        with self._count_lock:
+            return self._rate_limited
+
     def _count_requests(self, count):
         with self._count_lock:
             self._request_count += count
+
+    def _count_rate_limits(self, count):
+        with self._count_lock:
+            self._rate_limited += count
+
+    def _shrink_chunk(self, limit):
+        with self._chunk_lock:
+            self._chunk = min(self._chunk, limit)
 
     def _pace(self, n, deadline=None):
         """Hold requests to the RPC's published rate; a batch of n calls counts as n requests (Conduit, Helius)."""
@@ -244,11 +305,25 @@ class Rpc:
         msg = msg.lower()
         return any(k in msg for k in ("historical state", "missing trie node", "header not found", "state not available"))
 
+    def _request(self, url, body, deadline=None, retry_hook=None):
+        kwargs = {"deadline": deadline, "rate_limit_hook": self._count_rate_limits}
+        if retry_hook is not None:
+            kwargs["retry_hook"] = retry_hook
+        response = http_json(url, body, **kwargs)
+        rows = response if isinstance(response, list) else [response]
+        self._count_rate_limits(sum(
+            1 for row in rows
+            if isinstance(row, dict) and "error" in row and self._is_rate_limit(row["error"])
+        ))
+        return response
+
     @staticmethod
-    def _request(url, body, deadline=None, retry_hook=None):
-        if retry_hook is None:
-            return http_json(url, body, deadline=deadline)
-        return http_json(url, body, deadline=deadline, retry_hook=retry_hook)
+    def _is_rate_limit(err):
+        if isinstance(err, dict) and err.get("code") in (429, -32005):
+            return True
+        msg = (err.get("message") if isinstance(err, dict) else str(err)) or ""
+        msg = msg.lower()
+        return any(term in msg for term in ("rate limit", "rate-limit", "too many requests", "throttl"))
 
     @staticmethod
     def _retry_sleep(i, deadline=None):
@@ -372,8 +447,10 @@ class Rpc:
             ) for x in part]
 
     def _range(self, flt, a, b, seen=None, deadline=None, charge=None, retry_charge=None):
-        if seen and seen[0] > seen[1]:
-            return []  # past the caller's cap: logs() reports the scan as incomplete, so the rest isn't read
+        if seen:
+            with seen[2]:
+                if seen[0] > seen[1]:
+                    return []  # past the caller's cap: logs() reports the scan as incomplete, so the rest isn't read
         if deadline is not None and MONO() >= deadline:
             raise TimeoutError("RPC deadline reached")
         kwargs = {}
@@ -391,12 +468,13 @@ class Rpc:
             mid = (a + b) // 2  # the RPC refused the range (too many results or too wide): split it
             msg = str(e)
             if self._is_logs_range_error(msg):
-                self.chunk = min(self.chunk, max(mid - a + 1, 10))  # hard block-range caps should tune later spans
+                self._shrink_chunk(max(mid - a + 1, 10))  # hard block-range caps should tune later spans
             return self._range(flt, a, mid, seen, deadline, charge, retry_charge) + self._range(
                 flt, mid + 1, b, seen, deadline, charge, retry_charge
             )
         if seen:
-            seen[0] += len(got)
+            with seen[2]:
+                seen[0] += len(got)
         return got
 
     def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, retry_charge=None, chunk=None):
@@ -404,7 +482,7 @@ class Rpc:
         chunk = max(int(chunk or self.chunk), 1)
         spans = [(b, min(b + chunk - 1, to)) for b in range(frm, to + 1, chunk)]
         got = []
-        seen = [0, cap] if cap else None  # [logs read so far, cap]
+        seen = [0, cap, threading.Lock()] if cap else None  # [logs read so far, cap, counter lock]
         with ThreadPoolExecutor(self.workers) as ex:
             for i in range(0, len(spans), self.workers * 2):
                 for part in ex.map(
@@ -1111,12 +1189,8 @@ def check(addr, chain=None, any_age=False):
             m["copycat_cant_check"] = ccant
         if cnote:
             m["copycat_note"] = cnote
-    cfg = CHAINS[chain]
-    url = os.environ.get("RPC_" + chain.upper()) or cfg["rpc"]
-    if "publicnode.com" in url and os.environ.get("PUBLICNODE_TOKEN") and not os.environ.get("RPC_" + chain.upper()):
-        url = url.rstrip("/") + "/" + os.environ["PUBLICNODE_TOKEN"]  # free personal token: archive data, fewer limits
-    rpc = Rpc(url, cfg["chunk"], cfg.get("workers", WORKERS), cfg.get("batch", 20),
-              None if os.environ.get("RPC_" + chain.upper()) else cfg.get("rps"))
+    settings = _rpc_settings(chain)
+    rpc = Rpc(settings["url"], settings["chunk"], settings["workers"], settings["batch"], settings["rps"])
     r.update({"address": addr, "chain": chain, "market": m, "notes": []})
     timer.rpc = rpc
     timer.stage("token_info")
@@ -1804,11 +1878,14 @@ def fmt_timings(r):
     rows = sorted(((stage, values) for stage, values in timings.items() if stage != "total"),
                   key=lambda row: row[1]["seconds"], reverse=True)
     width = max([len("Stage")] + [len(stage) for stage, _ in rows])
-    lines = ["Timings:", f"{'Stage':<{width}}  {'Seconds':>7}  {'Calls':>5}"]
-    lines += [f"{stage:<{width}}  {values['seconds']:7.3f}  {values['rpc_calls']:5d}" for stage, values in rows]
+    lines = ["Timings:", f"{'Stage':<{width}}  {'Seconds':>7}  {'Calls':>5}  {'Rate limited':>12}"]
+    lines += [f"{stage:<{width}}  {values['seconds']:7.3f}  {values['rpc_calls']:5d}  "
+              f"{values.get('rate_limited', 0):12d}" for stage, values in rows]
     total = timings.get("total") or {"seconds": sum(values["seconds"] for _, values in rows),
-                                      "rpc_calls": sum(values["rpc_calls"] for _, values in rows)}
-    lines.append(f"Total wall time: {total['seconds']:.3f}s · {total['rpc_calls']} calls")
+                                      "rpc_calls": sum(values["rpc_calls"] for _, values in rows),
+                                      "rate_limited": sum(values.get("rate_limited", 0) for _, values in rows)}
+    lines.append(f"Total wall time: {total['seconds']:.3f}s · {total['rpc_calls']} calls · "
+                 f"{total.get('rate_limited', 0)} rate limited")
     return "\n".join(lines)
 
 

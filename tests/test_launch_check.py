@@ -411,6 +411,75 @@ class EarlyVerdict(unittest.TestCase):
         self.assertEqual(network_funding, [{"funder": CREATOR}])
         self.assertEqual(result["early_verdict"]["verdict"], result["verdict"])
 
+    def test_dump_scans_overlap_slow_creator_network_and_keep_final_classes(self):
+        import contract_traps
+        import creator_network
+        import dump_explainer
+
+        seller = "0x" + "2" * 40
+        scan_started = threading.Event()
+        network_started = threading.Event()
+        release_network = threading.Event()
+
+        def add_network(cc_module, rpc, report, *args, **kwargs):
+            network_started.set()
+            self.assertTrue(scan_started.wait(0.5))
+            self.assertTrue(release_network.wait(0.5))
+            report["creator_network"] = {
+                "cant_check": [], "related_contracts": [{"address": seller}],
+            }
+
+        def add_dump(cc_module, rpc, report, *args, before_classify=None, **kwargs):
+            self.assertTrue(network_started.wait(0.5))
+            scan_started.set()
+            release_network.set()
+            before_classify(report)
+            related = {
+                row["address"] for row in report["creator_network"]["related_contracts"]
+            }
+            report["dump_explainer"] = {
+                "cant_check": [],
+                "events": [{
+                    "seller": seller,
+                    "class": "creator_network" if seller in related else "other",
+                }],
+            }
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def batch(self, calls, deadline=None):
+                return []
+
+        report = {
+            "address": CREATOR,
+            "chain": "base",
+            "market": {"pairs": [], "pairs_any": [], "pair_liquidity": {}},
+            "notes": [],
+            "extra_flags": [],
+            "supply": {},
+        }
+        with mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "lp_control", return_value=([], [])), \
+                mock.patch.object(cc, "lp_control_v4", return_value=([], [])), \
+                mock.patch.object(cc, "liquidity_pulls", return_value=[]), \
+                mock.patch.object(cc, "v4_manager", return_value=None), \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
+                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=add_network), \
+                mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=add_dump):
+            result = cc.finish(
+                report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[],
+                post_early_stage=lambda local: [],
+            )
+
+        self.assertTrue(scan_started.is_set())
+        self.assertEqual(
+            result["dump_explainer"]["events"],
+            [{"seller": seller, "class": "creator_network"}],
+        )
+
     def test_deep_higher_severity_flag_recomputes_final_verdict_and_prints_mismatch(self):
         import contract_traps
         import creator

@@ -297,7 +297,7 @@ class PriceHistory(unittest.TestCase):
         self.assertEqual(result["price_source"], "on-chain hourly samples")
         self.assertEqual(
             result["cant_check"],
-            ["couldn't check dump sellers: drop window too long to scan on this RPC (~101 calls)"],
+            ["couldn't check dump sellers: drop window too long to scan on this RPC (~103 calls)"],
         )
 
     def test_onchain_drop_blocks_are_reused_without_timestamp_search(self):
@@ -392,14 +392,17 @@ class SellerReading(unittest.TestCase):
             "creator_network": {"sends": []},
         }
         budget = mock.Mock()
-        budget.batch.return_value = [hex(cc.BUSY_NONCE)]
+        budget.batch.return_value = [hex(cc.BUSY_NONCE), "0x"]
         old = cc.KNOWN_INFRA["base"]
         cc.KNOWN_INFRA["base"] = {infra: "bridge"}
         try:
             self.assertEqual(de._excluded_upstream(cc, budget, report), {busy, infra})
         finally:
             cc.KNOWN_INFRA["base"] = old
-        budget.batch.assert_called_once_with([("eth_getTransactionCount", [busy, "latest"])])
+        budget.batch.assert_called_once_with([
+            ("eth_getTransactionCount", [busy, "latest"]),
+            ("eth_getCode", [busy, "latest"]),
+        ])
 
     def test_capped_creator_stage_still_uses_known_creator_and_safe_funding_hops(self):
         creator, funder, excluded, other = [addr(i) for i in range(1, 5)]
@@ -415,6 +418,56 @@ class SellerReading(unittest.TestCase):
         self.assertTrue(classes["creator_network"]["checked"])
         self.assertEqual(classes["creator_network"]["sold"], 50)
         self.assertEqual(classes["other"]["sold"], 50)
+
+    def test_unknown_nonce_and_contract_funding_hops_are_excluded_but_7702_is_an_eoa(self):
+        unknown, contract, delegated = addr(10), addr(11), addr(12)
+
+        class Budget:
+            def batch(self, calls):
+                answers = {
+                    ("eth_getTransactionCount", unknown): None,
+                    ("eth_getCode", unknown): "0x",
+                    ("eth_getTransactionCount", contract): "0x1",
+                    ("eth_getCode", contract): "0x6000",
+                    ("eth_getTransactionCount", delegated): "0x1",
+                    ("eth_getCode", delegated): "0xef0100" + "11" * 20,
+                }
+                return [answers[(method, params[0])] for method, params in calls]
+
+        for hop, excluded in ((unknown, True), (contract, True), (delegated, False)):
+            with self.subTest(hop=hop):
+                report = {
+                    "chain": "base", "creator_funding": {"funder": hop},
+                    "creator_network": {"sends": []},
+                }
+                self.assertEqual(hop in de._excluded_upstream(cc, Budget(), report), excluded)
+
+    def test_creator_network_contract_hop_is_kept_and_excluded_hop_does_not_grow_funded_class(self):
+        contract, excluded, child = addr(20), addr(21), addr(22)
+
+        class Budget:
+            def batch(self, calls):
+                values = {
+                    ("eth_getTransactionCount", contract): "0x1",
+                    ("eth_getCode", contract): "0x6000",
+                    ("eth_getTransactionCount", excluded): None,
+                    ("eth_getCode", excluded): "0x",
+                }
+                return [values[(method, params[0])] for method, params in calls]
+
+        report = {
+            "chain": "base",
+            "creator_funding": {"funder": contract, "funder_of_funder": excluded},
+            "creator_network": {"sends": [], "related_contracts": [{"address": contract}]},
+            "launch": {"funding_details": {child: {"funder": excluded}}},
+            "clusters": [],
+        }
+        excluded_hops = de._excluded_upstream(cc, Budget(), report)
+        self.assertEqual(excluded_hops, {excluded})
+        classes = de.classify_sellers({contract: 1, excluded: 1, child: 1}, report, excluded_hops)
+        self.assertEqual(classes["creator_network"]["sold"], 1)
+        self.assertEqual(classes["funded_clusters"]["sold"], 0)
+        self.assertEqual(classes["other"]["sold"], 2)
 
     def test_pool_liquidity_add_transactions_are_found_for_seller_exclusion(self):
         pool = addr(90)
@@ -462,7 +515,7 @@ class Concentration(unittest.TestCase):
             [], coin_reserve_at_peak=100,
         )
         line = de.card_lines({"dump_explainer": result})[0]
-        self.assertIn("one seller (62% of sold)", line)
+        self.assertIn("one wallet dominates (62% of sold)", line)
 
         sellers = {addr(1): 25, addr(2): 15, addr(3): 15, addr(4): 15, addr(5): 15, addr(6): 15}
         result = de.explain_from_data(
@@ -472,7 +525,7 @@ class Concentration(unittest.TestCase):
             [], coin_reserve_at_peak=100,
         )
         line = de.card_lines({"dump_explainer": result})[0]
-        self.assertIn("a few (top 5: 85%)", line)
+        self.assertIn("a few wallets dominate (top 5: 85%)", line)
 
 
 class LiquidityAndFlagging(unittest.TestCase):
@@ -537,6 +590,49 @@ class LiquidityAndFlagging(unittest.TestCase):
             {"amount": 4, "symbol": "WHYPE"},
         ])
 
+    def test_v3_zero_liquidity_burn_plus_collect_is_not_a_creator_removal(self):
+        creator, token, quote, pool = addr(8), addr(1), addr(2), addr(91)
+        burn = {
+            "address": pool, "topics": [cc.BURN_V3, word(8), word(-10), word(10)],
+            "data": "0x" + word(0) + word(0) + word(0),
+            "transactionHash": "tx", "blockNumber": "0x2", "logIndex": "0x0",
+        }
+        collect = {
+            "address": pool, "topics": [cc.COLLECT_V3, word(8), word(-10), word(10)],
+            "data": "0x" + word(7) + word(8 * 10**9) + word(4 * 10**18),
+            "transactionHash": "tx", "blockNumber": "0x2", "logIndex": "0x1",
+        }
+
+        class Budget:
+            def logs(self, *args, **kwargs):
+                return [burn, collect], True
+
+            def batch(self, calls):
+                answers = []
+                for method, params in calls:
+                    if method == "eth_getTransactionByHash":
+                        answers.append({"from": creator})
+                    elif params[0]["data"] == "0x0dfe1681":
+                        answers.append("0x" + "0" * 24 + token[2:])
+                    elif params[0]["data"] == "0x313ce567":
+                        answers.append(hex(18))
+                    else:
+                        raise AssertionError((method, params))
+                return answers
+
+        report = {
+            "creator": creator, "symbol": "TOKOS",
+            "market": {
+                "pair_quote_tokens": {pool: quote},
+                "pair_quote_symbols": {pool: "WHYPE"},
+            },
+        }
+        events, _ = de._liquidity_removals(
+            cc, Budget(), report, token, 1, 2, 10**9, {pool}, set(), None,
+        )
+        self.assertEqual(events, [])
+        self.assertNotIn("liquidity removed by creator network", de._liquidity_text(events))
+
     def test_v4_amount_math_uses_sampled_price_and_position_ticks(self):
         amount0, amount1 = de._v4_token_amounts(100, 2**96, -6932, 6932)
         self.assertAlmostEqual(amount0, 29.29, places=2)
@@ -579,6 +675,46 @@ class LiquidityAndFlagging(unittest.TestCase):
         self.assertAlmostEqual(events[0]["amounts"][0]["amount"], 29.29, places=2)
         self.assertAlmostEqual(events[0]["amounts"][1]["amount"], 29.29, places=2)
 
+    def test_v4_wrapped_quote_removal_reuses_listed_price_to_choose_coin_side(self):
+        import contract_traps
+
+        token = addr(1)
+        pool = "0x" + word(90)
+        manager = cc.V4_POOL_MANAGERS["base"]
+        removal = {
+            "address": manager, "topics": [cc.MODIFY_V4, pool, word(8)],
+            "data": "0x" + word(-20000) + word(20000) + word(-100 * 10**18) + word(0),
+            "transactionHash": "tx4", "blockNumber": "0x2", "logIndex": "0x0",
+        }
+
+        class Budget:
+            def logs(self, *args, **kwargs):
+                return [removal], True
+
+            def batch(self, calls):
+                answers = []
+                for method, params in calls:
+                    if method == "eth_getTransactionByHash":
+                        answers.append({"from": addr(8)})
+                    elif params[0]["data"] == "0x313ce567":
+                        answers.append(hex(18))
+                    elif params[0]["data"].startswith("0x1e2eaeaf"):
+                        answers.append("0x" + word(2 * 2**96))
+                    else:
+                        raise AssertionError((method, params))
+                return answers
+
+        wrapped = contract_traps.WRAPPED_BY_CHAIN["base"]
+        report = {"chain": "base", "symbol": "TOKOS", "market": {
+            "pair_quote_tokens": {pool: wrapped},
+            "pair_quote_symbols": {pool: "WETH"},
+            "pair_price_native": {pool: 4.0},
+        }}
+        events, _ = de._liquidity_removals(
+            cc, Budget(), report, token, 1, 2, 10**18, set(), {pool}, manager,
+        )
+        self.assertEqual([row["symbol"] for row in events[0]["amounts"]], ["TOKOS", "WETH"])
+
     def test_liquidity_copy_uses_human_amounts_or_omits_unreliable_size(self):
         events = [
             {"size": 10, "amounts": [
@@ -594,6 +730,8 @@ class LiquidityAndFlagging(unittest.TestCase):
             de._liquidity_text([{"creator_network": False}]),
             "liquidity removed by another wallet",
         )
+        self.assertEqual(de._liquidity_text([]), "no liquidity removed in those hours")
+        self.assertTrue(de._liquidity_text(events).startswith("2 liquidity removals in those hours"))
 
     def test_insider_flag_needs_three_insider_sellers_half_the_volume_and_meaningful_sales(self):
         result = de.explain_from_data(
@@ -619,7 +757,7 @@ class LiquidityAndFlagging(unittest.TestCase):
             [], coin_reserve_at_peak=100,
         )
         self.assertIsNone(result["flag"])
-        self.assertIn("too few sells seen to attribute the drop", result["notes"])
+        self.assertIn("too few insider sells to attribute the drop", result["notes"])
 
         result = de.explain_from_data(
             {"drop_share": 0.60, "peak_ts": 1000, "trough_ts": 2000},
@@ -632,7 +770,38 @@ class LiquidityAndFlagging(unittest.TestCase):
             [], coin_reserve_at_peak=100,
         )
         self.assertIsNone(result["flag"])
-        self.assertIn("too few sells seen to attribute the drop", result["notes"])
+        self.assertIn("too few insider sells to attribute the drop", result["notes"])
+
+    def test_insider_flag_names_the_scanned_steepest_hours(self):
+        result = de.explain_from_data(
+            {"drop_share": 0.60, "peak_ts": 1000, "trough_ts": 2000},
+            {addr(1): 20, addr(2): 20, addr(3): 20},
+            {
+                "creator": addr(1), "creator_network": {},
+                "launch": {"early_buyers": 2, "early_buyer_wallets": [addr(2), addr(3)]},
+                "clusters": [],
+            },
+            [], coin_reserve_at_peak=100, scan_hours=3,
+        )
+        self.assertIn("in the 3 steepest hours of the largest 7-day drop", result["flag"])
+
+    def test_thin_data_note_distinguishes_seller_count_from_missing_benchmark(self):
+        report = {
+            "creator": addr(1), "creator_network": {},
+            "launch": {"early_buyers": 2, "early_buyer_wallets": [addr(2), addr(3)]},
+            "clusters": [],
+        }
+        no_benchmark = de.explain_from_data(
+            {"drop_share": 0.60, "peak_ts": 1000, "trough_ts": 2000},
+            {addr(1): 20, addr(2): 20, addr(3): 20}, report, [],
+        )
+        self.assertEqual(no_benchmark["notes"], ["no volume benchmark to judge the sells"])
+
+        too_few = de.explain_from_data(
+            {"drop_share": 0.60, "peak_ts": 1000, "trough_ts": 2000},
+            {addr(1): 50, addr(2): 50}, report, [], coin_reserve_at_peak=100,
+        )
+        self.assertEqual(too_few["notes"], ["too few insider sells to attribute the drop"])
 
     def test_thin_note_is_only_for_majority_insiders_that_miss_another_gate(self):
         report = {
@@ -737,6 +906,67 @@ class BoundsAndCards(unittest.TestCase):
         self.assertEqual(len(result["cant_check"]), 1)
         budget.logs.assert_not_called()
 
+    def test_block_at_returns_the_last_block_at_or_before_the_timestamp(self):
+        budget = mock.Mock()
+        budget.call.side_effect = lambda method, params: {
+            "timestamp": hex(int(params[0], 16) * 10),
+        }
+        self.assertEqual(de._block_at(budget, 25, 10, 100, 10), 2)
+
+    def test_merged_windows_only_resolve_their_outer_endpoints(self):
+        drop = {
+            "drop_share": 0.60, "peak_ts": 0, "trough_ts": 7200,
+            "peak_price": 100, "trough_price": 40,
+        }
+        windows = [
+            {"index": 1, "start_ts": 0, "end_ts": 3600,
+             "start_block": None, "end_block": None, "fall": 30},
+            {"index": 2, "start_ts": 3600, "end_ts": 7200,
+             "start_block": None, "end_block": None, "fall": 30},
+        ]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = 100
+        budget.rpc.chunk = 100
+        budget.logs.return_value = ([], True)
+        with mock.patch.object(de, "_block_timestamp", side_effect=[10_000, 9_000]), \
+                mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (7200, 40)]), \
+                mock.patch.object(de, "largest_drop", return_value=drop), \
+                mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
+                mock.patch.object(de, "_block_at", side_effect=[10, 20]) as block_at, \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=1), \
+                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)), \
+                mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
+                mock.patch.object(de, "_liquidity_removals", return_value=([], set())):
+            de._run_evm(cc, self.report(), addr(99), 500, 1, budget)
+        self.assertEqual([call.args[1] for call in block_at.call_args_list], [0, 7200])
+
+    def test_preflight_counts_pending_merged_endpoint_lookups(self):
+        drop = {
+            "drop_share": 0.60, "peak_ts": 0, "trough_ts": 7200,
+            "peak_price": 100, "trough_price": 40,
+        }
+        windows = [
+            {"index": 1, "start_ts": 0, "end_ts": 3600,
+             "start_block": None, "end_block": None, "fall": 30},
+            {"index": 2, "start_ts": 3600, "end_ts": 7200,
+             "start_block": None, "end_block": None, "fall": 30},
+        ]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = 10
+        budget.rpc.chunk = 100
+        with mock.patch.object(de, "_block_timestamp", side_effect=[10_000, 9_000]), \
+                mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (7200, 40)]), \
+                mock.patch.object(de, "largest_drop", return_value=drop), \
+                mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
+                mock.patch.object(de, "_block_at") as block_at, \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=7):
+            result = de._run_evm(cc, self.report(), addr(99), 500, 1, budget)
+        self.assertEqual(result["status"], "unavailable")
+        block_at.assert_not_called()
+        budget.logs.assert_not_called()
+
     def test_steepest_hours_cover_the_target_and_prefer_large_falls(self):
         history = [
             {"timestamp": 0, "high": 100, "low": 100, "close": 100, "block": 0},
@@ -751,6 +981,18 @@ class BoundsAndCards(unittest.TestCase):
             (0, 100), (200, 300),
         ])
         self.assertAlmostEqual(share, 60 / 62)
+
+    def test_steepest_hour_share_uses_gross_positive_falls_across_rebounds(self):
+        history = [
+            {"timestamp": 0, "high": 100, "low": 100, "close": 100, "block": 0},
+            {"timestamp": 3600, "high": 60, "low": 60, "close": 60, "block": 100},
+            {"timestamp": 7200, "high": 90, "low": 90, "close": 90, "block": 200},
+            {"timestamp": 10800, "high": 50, "low": 50, "close": 50, "block": 300},
+        ]
+        drop = de.largest_drop(history)
+        windows, share = de._steepest_windows(history, drop)
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(share, 1.0)
 
     def test_budget_reduces_steep_hours_and_reports_covered_share(self):
         history = [
@@ -801,13 +1043,13 @@ class BoundsAndCards(unittest.TestCase):
 
         result = {
             "status": "explained", "cant_check": [], "flag": None,
-            "notes": ["too few sells seen to attribute the drop"],
+            "notes": ["too few insider sells to attribute the drop"],
         }
         report = self.report()
         report["notes"] = []
         with mock.patch.object(de, "_run_evm", return_value=result):
             de.add_evm_dump_explainer(cc, Rpc(), report, addr(99), 200, 1, clock=lambda: 0)
-        self.assertIn("too few sells seen to attribute the drop", report["notes"])
+        self.assertIn("too few insider sells to attribute the drop", report["notes"])
 
     def test_no_drop_stage_stops_before_log_reads(self):
         class Rpc:
@@ -850,7 +1092,7 @@ class BoundsAndCards(unittest.TestCase):
         lines = de.card_lines(report)
         self.assertEqual(len(lines), 1)
         self.assertIn("13 sellers; early buyers 4% of sold", lines[0])
-        self.assertIn("many sellers (top 5: 40%); no liquidity removed", lines[0])
+        self.assertIn("many sellers (top 5: 40%); no liquidity removed in those hours", lines[0])
 
     def test_explained_card_names_source_and_non_other_special_classes(self):
         result = de.explain_from_data(
@@ -878,12 +1120,28 @@ class BoundsAndCards(unittest.TestCase):
         )
         result.update({"scan_hours": 7, "scan_fall_share": 0.68})
         line = de.card_lines({"dump_explainer": result})[0]
-        self.assertIn("sellers in the 7 steepest hours, 68% of the fall", line)
+        self.assertIn("sellers in the 7 steepest hours, 68% of the gross fall", line)
+
+    def test_whole_drop_fallback_card_does_not_call_it_one_steepest_hour(self):
+        result = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000},
+            {addr(8): 50},
+            {"creator_network": {}, "launch": {"early_buyers": 0, "early_buyer_wallets": []},
+             "clusters": []},
+            [], coin_reserve_at_peak=100,
+        )
+        result.update({"scan_hours": 1, "scan_fall_share": 1.0, "whole_drop_window": True})
+        line = de.card_lines({"dump_explainer": result})[0]
+        self.assertIn("sellers in the whole drop window", line)
+        self.assertNotIn("1 steepest hour", line)
 
     def test_card_rounds_shares_and_keeps_existing_utc_time_format(self):
         self.assertEqual(de._pct(0), "0%")
         self.assertEqual(de._pct(0.004), "<1%")
         self.assertEqual(de._pct(0.01), "1%")
+        self.assertEqual(de._pct(0.995), ">99%")
+        self.assertEqual(de._pct(0.9999), ">99%")
+        self.assertEqual(de._pct(1), "100%")
         result = de.explain_from_data(
             {"drop_share": 0.96, "peak_ts": 1795804140, "trough_ts": 1796256960},
             {addr(1): 0.4, addr(2): 99.6},

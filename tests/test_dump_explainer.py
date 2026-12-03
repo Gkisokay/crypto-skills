@@ -25,6 +25,10 @@ def transfer(frm, to, amount, tx="0x01", block=100, index=0):
     }
 
 
+def word(value):
+    return f"{value & (2**256 - 1):064x}"
+
+
 class DropDetection(unittest.TestCase):
     def test_threshold_is_inclusive_and_below_threshold_is_ignored(self):
         self.assertIsNone(de.largest_drop([(1, 100), (2, 71)]))
@@ -397,6 +401,21 @@ class SellerReading(unittest.TestCase):
             cc.KNOWN_INFRA["base"] = old
         budget.batch.assert_called_once_with([("eth_getTransactionCount", [busy, "latest"])])
 
+    def test_capped_creator_stage_still_uses_known_creator_and_safe_funding_hops(self):
+        creator, funder, excluded, other = [addr(i) for i in range(1, 5)]
+        report = {
+            "creator": creator,
+            "creator_funding": {"funder": funder, "funder_of_funder": excluded},
+            "creator_network": {"capped": True},
+        }
+        classes = de.classify_sellers(
+            {creator: 20, funder: 30, excluded: 10, other: 40},
+            report, excluded_upstream={excluded},
+        )
+        self.assertTrue(classes["creator_network"]["checked"])
+        self.assertEqual(classes["creator_network"]["sold"], 50)
+        self.assertEqual(classes["other"]["sold"], 50)
+
     def test_pool_liquidity_add_transactions_are_found_for_seller_exclusion(self):
         pool = addr(90)
         tx = "0xadd"
@@ -434,6 +453,27 @@ class Concentration(unittest.TestCase):
         }
         self.assertEqual(de.concentration(many)["label"], "many sellers")
 
+    def test_card_includes_the_share_that_supports_the_concentration_label(self):
+        result = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000},
+            {addr(1): 62, addr(2): 38},
+            {"creator": addr(9), "creator_network": {},
+             "launch": {"early_buyers": 0, "early_buyer_wallets": []}, "clusters": []},
+            [], coin_reserve_at_peak=100,
+        )
+        line = de.card_lines({"dump_explainer": result})[0]
+        self.assertIn("one seller (62% of sold)", line)
+
+        sellers = {addr(1): 25, addr(2): 15, addr(3): 15, addr(4): 15, addr(5): 15, addr(6): 15}
+        result = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000}, sellers,
+            {"creator": addr(9), "creator_network": {},
+             "launch": {"early_buyers": 0, "early_buyer_wallets": []}, "clusters": []},
+            [], coin_reserve_at_peak=100,
+        )
+        line = de.card_lines({"dump_explainer": result})[0]
+        self.assertIn("a few (top 5: 85%)", line)
+
 
 class LiquidityAndFlagging(unittest.TestCase):
     def test_liquidity_remover_is_attributed_to_creator_network(self):
@@ -444,6 +484,116 @@ class LiquidityAndFlagging(unittest.TestCase):
         ], {creator})
         self.assertTrue(events[0]["creator_network"])
         self.assertFalse(events[1]["creator_network"])
+
+    def test_v2_and_v3_removals_keep_both_human_token_amounts(self):
+        token, quote, pool2, pool3 = addr(1), addr(2), addr(90), addr(91)
+        burn2 = {
+            "address": pool2, "topics": [cc.BURN_V2],
+            "data": "0x" + word(1_200_000 * 10**9) + word(94 * 10**18),
+            "transactionHash": "tx2", "blockNumber": "0x1", "logIndex": "0x0",
+        }
+        burn3 = {
+            "address": pool3, "topics": [cc.BURN_V3, word(8), word(-10), word(10)],
+            "data": "0x" + word(500) + word(7 * 10**9) + word(3 * 10**18),
+            "transactionHash": "tx3", "blockNumber": "0x2", "logIndex": "0x0",
+        }
+        collect3 = {
+            "address": pool3, "topics": [cc.COLLECT_V3, word(8), word(-10), word(10)],
+            "data": "0x" + word(7) + word(8 * 10**9) + word(4 * 10**18),
+            "transactionHash": "tx3", "blockNumber": "0x2", "logIndex": "0x1",
+        }
+
+        class Budget:
+            def logs(self, *args, **kwargs):
+                return [burn2, burn3, collect3], True
+
+            def batch(self, calls):
+                answers = []
+                for method, params in calls:
+                    if method == "eth_getTransactionByHash":
+                        answers.append({"from": addr(8)})
+                    elif params[0]["data"] == "0x0dfe1681":
+                        answers.append("0x" + "0" * 24 + token[2:])
+                    elif params[0]["data"] == "0x313ce567":
+                        answers.append(hex(18))
+                    else:
+                        raise AssertionError((method, params))
+                return answers
+
+        report = {"symbol": "TOKOS", "market": {
+            "pair_quote_tokens": {pool2: quote, pool3: quote},
+            "pair_quote_symbols": {pool2: "WHYPE", pool3: "WHYPE"},
+        }}
+        events, _ = de._liquidity_removals(
+            cc, Budget(), report, token, 1, 2, 10**9, {pool2, pool3}, set(), None,
+        )
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["amounts"], [
+            {"amount": 1_200_000, "symbol": "TOKOS"},
+            {"amount": 94, "symbol": "WHYPE"},
+        ])
+        self.assertEqual(events[1]["amounts"], [
+            {"amount": 8, "symbol": "TOKOS"},
+            {"amount": 4, "symbol": "WHYPE"},
+        ])
+
+    def test_v4_amount_math_uses_sampled_price_and_position_ticks(self):
+        amount0, amount1 = de._v4_token_amounts(100, 2**96, -6932, 6932)
+        self.assertAlmostEqual(amount0, 29.29, places=2)
+        self.assertAlmostEqual(amount1, 29.29, places=2)
+
+    def test_v4_removal_uses_event_ticks_and_sqrt_price_sample(self):
+        token = addr(1)
+        pool = "0x" + word(90)
+        manager = cc.V4_POOL_MANAGERS["elysium"]
+        removal = {
+            "address": manager, "topics": [cc.MODIFY_V4, pool, word(8)],
+            "data": "0x" + word(-6932) + word(6932) + word(-100 * 10**18) + word(0),
+            "transactionHash": "tx4", "blockNumber": "0x2", "logIndex": "0x0",
+        }
+
+        class Budget:
+            def logs(self, *args, **kwargs):
+                return [removal], True
+
+            def batch(self, calls):
+                answers = []
+                for method, params in calls:
+                    if method == "eth_getTransactionByHash":
+                        answers.append({"from": addr(8)})
+                    elif params[0]["data"].startswith("0x1e2eaeaf"):
+                        answers.append("0x" + word(2**96))
+                    else:
+                        raise AssertionError((method, params))
+                return answers
+
+        report = {"chain": "elysium", "symbol": "TOKOS", "market": {
+            "pair_quote_tokens": {pool: "0x0"},
+            "pair_quote_symbols": {pool: "WHYPE"},
+        }}
+        events, _ = de._liquidity_removals(
+            cc, Budget(), report, token, 1, 2, 10**18, set(), {pool}, manager,
+        )
+        self.assertEqual(len(events), 1)
+        self.assertEqual([row["symbol"] for row in events[0]["amounts"]], ["WHYPE", "TOKOS"])
+        self.assertAlmostEqual(events[0]["amounts"][0]["amount"], 29.29, places=2)
+        self.assertAlmostEqual(events[0]["amounts"][1]["amount"], 29.29, places=2)
+
+    def test_liquidity_copy_uses_human_amounts_or_omits_unreliable_size(self):
+        events = [
+            {"size": 10, "amounts": [
+                {"amount": 94, "symbol": "WHYPE"},
+                {"amount": 1_200_000, "symbol": "TOKOS"},
+            ], "creator_network": False},
+            {"size": 1, "creator_network": True},
+        ]
+        text = de._liquidity_text(events)
+        self.assertIn("largest took 94 WHYPE + 1.2M TOKOS by another wallet", text)
+        self.assertNotIn("liquidity units", text)
+        self.assertEqual(
+            de._liquidity_text([{"creator_network": False}]),
+            "liquidity removed by another wallet",
+        )
 
     def test_insider_flag_needs_three_insider_sellers_half_the_volume_and_meaningful_sales(self):
         result = de.explain_from_data(
@@ -700,7 +850,7 @@ class BoundsAndCards(unittest.TestCase):
         lines = de.card_lines(report)
         self.assertEqual(len(lines), 1)
         self.assertIn("13 sellers; early buyers 4% of sold", lines[0])
-        self.assertIn("many sellers; no liquidity removed", lines[0])
+        self.assertIn("many sellers (top 5: 40%); no liquidity removed", lines[0])
 
     def test_explained_card_names_source_and_non_other_special_classes(self):
         result = de.explain_from_data(
@@ -729,6 +879,21 @@ class BoundsAndCards(unittest.TestCase):
         result.update({"scan_hours": 7, "scan_fall_share": 0.68})
         line = de.card_lines({"dump_explainer": result})[0]
         self.assertIn("sellers in the 7 steepest hours, 68% of the fall", line)
+
+    def test_card_rounds_shares_and_keeps_existing_utc_time_format(self):
+        self.assertEqual(de._pct(0), "0%")
+        self.assertEqual(de._pct(0.004), "<1%")
+        self.assertEqual(de._pct(0.01), "1%")
+        result = de.explain_from_data(
+            {"drop_share": 0.96, "peak_ts": 1795804140, "trough_ts": 1796256960},
+            {addr(1): 0.4, addr(2): 99.6},
+            {"creator": addr(9), "creator_network": {},
+             "launch": {"early_buyers": 1, "early_buyer_wallets": [addr(1)]}, "clusters": []},
+            [], coin_reserve_at_peak=100,
+        )
+        line = de.card_lines({"dump_explainer": result})[0]
+        self.assertIn("from 2026-11-27 18:29Z to 2026-12-03 00:16Z", line)
+        self.assertIn("early buyers <1% of sold", line)
 
 
 if __name__ == "__main__":

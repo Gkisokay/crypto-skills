@@ -134,8 +134,14 @@ def aggregate_sellers(logs, pools, routers, swap_transactions, unit, excluded_tr
 def _class_checks(report):
     launch = report.get("launch") or {}
     funding_timing = launch.get("funding_timing") or {}
+    funding = report.get("creator_funding") or {}
+    related = (report.get("creator_network") or {}).get("related_contracts") or []
+    creator_known = any((
+        report.get("creator"), funding.get("funder"), funding.get("funder_of_funder"),
+        next((row.get("address") for row in related if row.get("address")), None),
+    ))
     return {
-        "creator_network": "creator_network" in report and not (report.get("creator_network") or {}).get("capped"),
+        "creator_network": creator_known,
         "early_buyers": (
             "launch" in report and "early_buyer_wallets" in launch
             and launch.get("early_buyers", 0) is not None
@@ -152,11 +158,11 @@ def _wallet_sets(report, excluded_upstream=None):
     upstream = {address.lower() for address in (
         funding.get("funder"), funding.get("funder_of_funder"),
     ) if address and address.lower() not in excluded_upstream}
-    creator_wallets = ({creator} | upstream) - {""} if checks["creator_network"] else set()
-    if checks["creator_network"]:
-        for row in (report.get("creator_network") or {}).get("related_contracts") or []:
-            if row.get("address"):
-                creator_wallets.add(row["address"].lower())
+    creator_wallets = ({creator} | upstream) - {""}
+    for row in (report.get("creator_network") or {}).get("related_contracts") or []:
+        if row.get("address"):
+            creator_wallets.add(row["address"].lower())
+    checks["creator_network"] = bool(creator_wallets)
 
     launch = report.get("launch") or {}
     early = ({address.lower() for address in launch.get("early_buyer_wallets") or []}
@@ -258,6 +264,22 @@ def concentration(sellers):
     label = ("no sellers" if not amounts else "one seller" if top >= 0.50 else
              "a few" if top5 >= 0.80 else "many sellers")
     return {"top_seller_share": top, "top5_share": top5, "label": label}
+
+
+def _v4_token_amounts(liquidity, sqrt_price_x96, tick_lower, tick_upper):
+    if liquidity <= 0 or sqrt_price_x96 <= 0 or tick_lower >= tick_upper:
+        raise ValueError("invalid v4 liquidity position")
+    current = sqrt_price_x96 / 2**96
+    lower = 1.0001 ** (tick_lower / 2)
+    upper = 1.0001 ** (tick_upper / 2)
+    if current <= lower:
+        return liquidity * (upper - lower) / (lower * upper), 0.0
+    if current < upper:
+        return (
+            liquidity * (upper - current) / (current * upper),
+            liquidity * (current - lower),
+        )
+    return 0.0, liquidity * (upper - lower)
 
 
 def attribute_liquidity_removals(events, creator_wallets):
@@ -555,6 +577,86 @@ def _tx_senders(budget, hashes):
     return {tx: ((row or {}).get("from") or "").lower() for tx, row in zip(hashes, txs)}
 
 
+def _optional_batch(budget, calls, reserve=2):
+    if not calls:
+        return []
+    state = getattr(budget, "state", None)
+    cap = getattr(budget, "call_cap", None)
+    if isinstance(state, dict) and isinstance(cap, (int, float)):
+        if len(calls) > max(cap - state.get("calls", 0) - reserve, 0):
+            return None
+    try:
+        return budget.batch(calls)
+    except FALLBACK_ERRORS + (TimeoutError,):
+        return None
+
+
+def _quote_metadata(budget, report, pools, block="latest"):
+    market = report.get("market") or {}
+    quote_tokens = {
+        pool.lower(): address.lower()
+        for pool, address in (market.get("pair_quote_tokens") or {}).items()
+        if isinstance(address, str)
+    }
+    quote_symbols = {
+        pool.lower(): symbol
+        for pool, symbol in (market.get("pair_quote_symbols") or {}).items()
+        if symbol
+    }
+    tokens = sorted({
+        address for pool, address in quote_tokens.items()
+        if pool in pools and address.startswith("0x") and int(address, 16) != 0
+    })
+    values = _optional_batch(budget, [
+        ("eth_call", [{"to": address, "data": "0x313ce567"}, block])
+        for address in tokens
+    ])
+    if values is None:
+        return {}
+    units = {
+        address: 10 ** int(value, 16)
+        for address, value in zip(tokens, values) if value not in (None, "", "0x")
+    }
+    out = {}
+    for pool in pools:
+        quote = quote_tokens.get(pool)
+        if not quote:
+            continue
+        if int(quote, 16) == 0:
+            quote_unit = 10**18
+        else:
+            quote_unit = units.get(quote)
+        if quote_unit:
+            out[pool] = {
+                "address": quote,
+                "unit": quote_unit,
+                "symbol": quote_symbols.get(pool) or "quote token",
+            }
+    return out
+
+
+def _human_amounts(amount0, amount1, coin_is_token0, unit, coin_symbol, quote):
+    if coin_is_token0 is None or not quote:
+        return None
+    symbols = ((coin_symbol, quote["symbol"]) if coin_is_token0
+               else (quote["symbol"], coin_symbol))
+    units = ((unit, quote["unit"]) if coin_is_token0 else (quote["unit"], unit))
+    return [
+        {"amount": amount / amount_unit, "symbol": symbol}
+        for amount, amount_unit, symbol in zip((amount0, amount1), units, symbols)
+        if amount > 0
+    ]
+
+
+def _coin_equivalent(amount0, amount1, coin_is_token0, unit, quote, coin_price):
+    if coin_is_token0 is None or not quote:
+        return None
+    coin_raw, quote_raw = (amount0, amount1) if coin_is_token0 else (amount1, amount0)
+    coin_amount = coin_raw / unit
+    quote_amount = quote_raw / quote["unit"]
+    return coin_amount + quote_amount / coin_price if coin_price and coin_price > 0 else coin_amount
+
+
 def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_ids, manager,
                         chunk=None):
     events = []
@@ -564,7 +666,7 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
         if chunk is not None:
             kwargs["chunk"] = chunk
         logs, complete = budget.logs(
-            {"address": sorted(pools), "topics": [[cc.BURN_V2, cc.BURN_V3]]},
+            {"address": sorted(pools), "topics": [[cc.BURN_V2, cc.BURN_V3, cc.COLLECT_V3]]},
             start, end, **kwargs,
         )
         if not complete:
@@ -578,19 +680,51 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
             pool: "0x" + value[-40:].lower()
             for pool, value in zip(sorted(pools), token0_values) if value
         }
+        quote = _quote_metadata(budget, report, pools)
+        pair_prices = {
+            pool.lower(): price
+            for pool, price in ((report.get("market") or {}).get("pair_price_native") or {}).items()
+        }
+        collects = collections.defaultdict(list)
         for log in logs:
+            topics = log.get("topics") or []
+            values = cc.words(log.get("data") or "0x")
+            if topics and topics[0] == cc.COLLECT_V3 and len(topics) >= 4 and len(values) >= 2:
+                key = (log.get("transactionHash"), log.get("address", "").lower(), tuple(topics[1:4]))
+                collects[key].append(values[-2:])
+        for log in logs:
+            kind = (log.get("topics") or [None])[0]
+            if kind == cc.COLLECT_V3:
+                continue
             values = cc.words(log.get("data") or "0x")
             if len(values) < 2:
                 continue
-            amount0, amount1 = values[-2:] if log["topics"][0] == cc.BURN_V3 else values[:2]
-            size = (amount0 if token0.get(log["address"].lower()) == token else amount1) / unit
-            if size <= 0:
+            pool = log["address"].lower()
+            amount0, amount1 = values[-2:] if kind == cc.BURN_V3 else values[:2]
+            collect_key = (log.get("transactionHash"), pool, tuple((log.get("topics") or [])[1:4]))
+            if kind == cc.BURN_V3 and collects.get(collect_key):
+                amount0, amount1 = collects[collect_key].pop(0)
+            coin_is_token0 = token0.get(pool) == token if pool in token0 else None
+            coin_amount = amount0 if coin_is_token0 else amount1 if coin_is_token0 is False else 0
+            if amount0 <= 0 and amount1 <= 0:
                 continue
             tx = log.get("transactionHash")
-            events.append({
-                "pool": log["address"].lower(), "remover": senders.get(tx, ""),
-                "size": size, "unit": report.get("symbol") or "tokens", "transaction": tx,
-            })
+            event = {
+                "pool": pool, "remover": senders.get(tx, ""),
+                "size": coin_amount / unit, "transaction": tx,
+            }
+            value = _coin_equivalent(
+                amount0, amount1, coin_is_token0, unit, quote.get(pool), pair_prices.get(pool),
+            )
+            if value is not None:
+                event["value"] = value
+            amounts = _human_amounts(
+                amount0, amount1, coin_is_token0, unit,
+                report.get("symbol") or "tokens", quote.get(pool),
+            )
+            if amounts:
+                event["amounts"] = amounts
+            events.append(event)
     if manager and v4_ids:
         kwargs = {"cap": DUMP_LOG_CAP}
         if chunk is not None:
@@ -611,13 +745,52 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
         )
         removed = [log for log, delta in deltas if delta < 0]
         senders = _tx_senders(budget, [log.get("transactionHash") for log in removed])
-        for log in removed:
+        pool_ids = {log["topics"][1].lower() for log in removed}
+        quote = _quote_metadata(budget, report, pool_ids)
+        state_values = _optional_batch(budget, [
+            ("eth_call", [{"to": manager, "data": "0x1e2eaeaf" + _v4_state_slot(log["topics"][1].lower())},
+                          log.get("blockNumber") or "latest"])
+            for log in removed
+        ]) if manager.lower() in getattr(cc, "V4_EXTSLOAD_MANAGERS", set()) else None
+        state_values = state_values if state_values is not None else [None] * len(removed)
+        import contract_traps
+        wrapped = contract_traps.WRAPPED_BY_CHAIN.get(report.get("chain"))
+        for log, state_value in zip(removed, state_values):
             delta = cc.i256("0x" + cc.word_u256(cc.words(log["data"])[2]))
             tx = log.get("transactionHash")
-            events.append({
-                "pool": log["topics"][1].lower(), "remover": senders.get(tx, ""),
-                "size": -delta, "unit": "liquidity units", "transaction": tx,
-            })
+            pool = log["topics"][1].lower()
+            event = {"pool": pool, "remover": senders.get(tx, ""), "transaction": tx}
+            words = cc.words(log.get("data") or "0x")
+            quote_row = quote.get(pool)
+            try:
+                sqrt_price = cc.words(state_value)[0] & ((1 << 160) - 1)
+                tick_lower = cc.signed(words[0], 256)
+                tick_upper = cc.signed(words[1], 256)
+                amount0, amount1 = _v4_token_amounts(-delta, sqrt_price, tick_lower, tick_upper)
+                quote_address = quote_row["address"]
+                currency_quote = contract_traps.ZERO if quote_address in {
+                    "0x0", contract_traps.ZERO, wrapped,
+                } else quote_address
+                if currency_quote == token:
+                    raise ValueError("v4 coin side is unknown")
+                coin_is_token0 = int(token, 16) < int(currency_quote, 16)
+                coin_amount = amount0 if coin_is_token0 else amount1
+                event["size"] = coin_amount / unit
+                raw_ratio = (sqrt_price / 2**96) ** 2
+                coin_price = ((raw_ratio if coin_is_token0 else 1 / raw_ratio)
+                              * unit / quote_row["unit"])
+                event["value"] = _coin_equivalent(
+                    amount0, amount1, coin_is_token0, unit, quote_row, coin_price,
+                )
+                amounts = _human_amounts(
+                    amount0, amount1, coin_is_token0, unit,
+                    report.get("symbol") or "tokens", quote_row,
+                )
+                if amounts:
+                    event["amounts"] = amounts
+            except (AttributeError, IndexError, TypeError, ValueError, ArithmeticError):
+                pass
+            events.append(event)
     return events, additions
 
 
@@ -910,11 +1083,27 @@ def add_solana_dump_explainer(report):
 
 
 def _pct(value):
-    return f"{value:.0%}"
+    return "<1%" if 0 < value < 0.01 else f"{value:.0%}"
 
 
 def _when(timestamp):
     return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(timestamp))
+
+
+def _amount_text(value):
+    for threshold, suffix in ((10**15, "Q"), (10**12, "T"), (10**9, "B"),
+                              (10**6, "M"), (10**3, "K")):
+        if abs(value) >= threshold:
+            return f"{value / threshold:.3g}{suffix}"
+    return f"{value:,.4g}"
+
+
+def _event_amounts_text(event):
+    amounts = event.get("amounts") or []
+    return " + ".join(
+        f"{_amount_text(row['amount'])} {row['symbol']}"
+        for row in amounts if row.get("amount", 0) > 0 and row.get("symbol")
+    )
 
 
 def _liquidity_text(events):
@@ -923,12 +1112,27 @@ def _liquidity_text(events):
     if len(events) == 1:
         event = events[0]
         who = "creator network" if event.get("creator_network") else "another wallet"
-        return f"liquidity removed: {event['size']:,.4g} {event['unit']} by {who}"
+        amounts = _event_amounts_text(event)
+        return f"liquidity removed: {amounts} by {who}" if amounts else f"liquidity removed by {who}"
     network = sum(1 for event in events if event.get("creator_network"))
-    largest = max(events, key=lambda event: event.get("size", 0))
+    if any("size" not in event and "value" not in event for event in events):
+        who = ("creator network" if network == len(events) else "other wallets" if not network
+               else "creator network and other wallets")
+        return f"{len(events)} liquidity removals ({network} by creator network); removed by {who}"
+    largest = max(events, key=lambda event: event.get("value", event.get("size", -1)))
     who = "creator network" if largest.get("creator_network") else "another wallet"
-    return (f"{len(events)} liquidity removals ({network} by creator network); largest "
-            f"{largest['size']:,.4g} {largest['unit']} by {who}")
+    amounts = _event_amounts_text(largest)
+    largest_text = f"largest took {amounts} by {who}" if amounts else f"largest by {who}"
+    return f"{len(events)} liquidity removals ({network} by creator network); {largest_text}"
+
+
+def _concentration_text(row):
+    label = row["label"]
+    if label == "no sellers":
+        return label
+    if label == "one seller":
+        return f"{label} ({_pct(row['top_seller_share'])} of sold)"
+    return f"{label} (top 5: {_pct(row['top5_share'])})"
 
 
 def card_lines(report):
@@ -968,6 +1172,6 @@ def card_lines(report):
     return [
         f"Dump explained: -{drop['drop_share']:.0%} from {_when(drop['peak_ts'])} to "
         f"{_when(drop['trough_ts'])}; {scan_text}{count} seller{'s' if count != 1 else ''}; "
-        f"{', '.join(class_parts)}; {result['concentration']['label']}; "
+        f"{', '.join(class_parts)}; {_concentration_text(result['concentration'])}; "
         f"{_liquidity_text(result['liquidity_removals'])}{source_text}."
     ]

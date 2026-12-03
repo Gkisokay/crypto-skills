@@ -42,6 +42,7 @@ ZERO_TOPIC = "0x" + "0" * 64
 DEAD_TOPIC = "0x" + "0" * 24 + DEAD[2:]
 BURN_V2 = "0xdccd412f0b1252819cb1fd330b93224ca42612892bb3f4f789976e6d81936496"  # Uniswap v2 and forks (PancakeSwap)
 BURN_V3 = "0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c"  # Uniswap v3 and forks
+COLLECT_V3 = "0x70935338e69775456a85ddef226c395fb668b63fa0115f5f20610b388e6ca9c0"
 MINT_V2 = "0x4c209b5fc8ad50758f13e2e1088ba56a560dff690a1c6fef26394f4c03821c4f"
 MINT_V3 = "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde"
 INCREASE_V3 = "0x3067048beee31b25b2f1681f88dac838c8bba36af25bfb2b7cf7473a5847e35f"
@@ -968,6 +969,7 @@ def market(addr, chain):
     top = max(pairs, key=lambda p: usd(p) or 0)
     pair_liquidity = {}  # only pools with a figure: a missing figure means unknown, not $0
     pair_quote_tokens = {}
+    pair_quote_symbols = {}
     pair_price_native = {}
     for p in pairs:
         a = norm(p.get("pairAddress") or "")
@@ -976,6 +978,9 @@ def market(addr, chain):
         quote = norm((p.get("quoteToken") or {}).get("address") or "")
         if a and quote:
             pair_quote_tokens[a] = quote
+        quote_symbol = (p.get("quoteToken") or {}).get("symbol")
+        if a and quote_symbol:
+            pair_quote_symbols[a] = quote_symbol
         if a and p.get("priceNative") is not None:
             pair_price_native[a] = float(p["priceNative"])
     # real money: the listed figure minus the coin's own tokens in the pool; None when DexScreener omits the coin side
@@ -996,6 +1001,7 @@ def market(addr, chain):
         "pairs_any": sorted({norm(p["pairAddress"]) for p in pairs if p.get("pairAddress")}),
         "pair_liquidity": pair_liquidity,
         "pair_quote_tokens": pair_quote_tokens,
+        "pair_quote_symbols": pair_quote_symbols,
         "pair_price_native": pair_price_native,
         "real_liquidity": (sum(pair_real_liquidity.values())
                            if pair_liquidity and pair_real_liquidity.keys() == pair_liquidity.keys() else None),

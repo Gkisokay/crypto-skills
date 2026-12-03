@@ -316,7 +316,7 @@ class Rpc:
     def _rate_limited_reply(self, count):
         self._count_rate_limits(count)
         with self._inflight_condition:
-            self._max_inflight = max(self._max_inflight - 1, 2)
+            self._max_inflight = max(self._max_inflight - count, 2)
             self._clean_replies = 0
 
     def _clean_reply(self):
@@ -1263,6 +1263,191 @@ def gt_holders(chain, addr):
     return a.get("holders")
 
 
+def _stage_additions(before, after):
+    remaining = collections.Counter(before)
+    added = []
+    for item in after:
+        if remaining[item]:
+            remaining[item] -= 1
+        else:
+            added.append(item)
+    return added
+
+
+def _isolated_stage_result(base_flags, base_notes, local, cant=None):
+    return {
+        "report": local,
+        "flags": _stage_additions(base_flags, local.get("extra_flags") or []),
+        "notes": _stage_additions(base_notes, local.get("notes") or []),
+        "cant": list(cant or []),
+    }
+
+
+def _timed_stage(rpc, name, stage):
+    started = MONO()
+    before = rpc.stage_counts(name) if hasattr(rpc, "stage_counts") else (
+        getattr(rpc, "request_count", 0), getattr(rpc, "rate_limited", 0),
+    )
+    accounting = rpc.account_stage(name) if hasattr(rpc, "account_stage") else contextlib.nullcontext()
+    with accounting:
+        try:
+            value = stage()
+            error = None
+        except Exception as caught:
+            value = None
+            error = caught
+    after = rpc.stage_counts(name) if hasattr(rpc, "stage_counts") else (
+        getattr(rpc, "request_count", 0), getattr(rpc, "rate_limited", 0),
+    )
+    return {
+        "value": value,
+        "error": error,
+        "timing": {
+            "seconds": round(max(MONO() - started, 0.0), 3),
+            "rpc_calls": max(after[0] - before[0], 0),
+            "rate_limited": max(after[1] - before[1], 0),
+        },
+    }
+
+
+def _creator_history_stage(rpc, report, addr, t0, launch_ts, head):
+    import creator as creator_checks
+
+    local = copy.deepcopy(report)
+    cant = creator_checks.add_evm_creator_history(
+        sys.modules[__name__], rpc, local, addr, t0, launch_ts, head,
+    )
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local, cant,
+    )
+
+
+def _contract_stage(rpc, report, addr, total_raw):
+    import contract_traps
+
+    local = copy.deepcopy(report)
+    cant = []
+    try:
+        traps = contract_traps.check_contract_traps(
+            rpc, addr, local.get("chain"), local.get("market") or {}, total_raw,
+        )
+        local.setdefault("extra_flags", []).extend(traps.get("flags") or [])
+        cant = traps.get("cant_check") or []
+    except RuntimeError as error:
+        cant = [
+            "Contract trap checks couldn't finish: this RPC refused one of the calls "
+            f"({type(error).__name__})."
+        ]
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local, cant,
+    )
+
+
+def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history):
+    local = copy.deepcopy(report)
+    market_data = local.get("market") or {}
+    pools_all = set(market_data.get("pairs") or [])
+    pair_liq = {key.lower(): value for key, value in (market_data.get("pair_liquidity") or {}).items()}
+    v4_ids_all = {pool.lower() for pool in (market_data.get("pairs_any") or []) if len(pool) == 66}
+    v4_ids_control = {
+        pool for pool in v4_ids_all if pair_liq.get(pool, MIN_POOL_USD) >= MIN_POOL_USD
+    }
+    pools = {
+        pool for pool in pools_all if pair_liq.get(pool.lower(), MIN_POOL_USD) >= MIN_POOL_USD
+    }
+    manager = (
+        v4_manager(rpc, addr, v4_ids_all, scan_from, head)
+        if scan_from is not None and v4_ids_all else None
+    )
+    if scan_from is not None and lp_history:
+        start = market_data.get("first_pair_ts") or (local.get("launch") or {}).get("ts") or 0
+        lp_flags, lp_notes = lp_control(rpc, pools, creator, scan_from, head)
+        local.setdefault("extra_flags", []).extend(lp_flags)
+        local.setdefault("notes", []).extend(lp_notes)
+        v4_flags, v4_notes = lp_control_v4(
+            rpc, addr, v4_ids_all, creator, scan_from, head, start,
+            manager, v4_ids_control, pair_liq,
+        )
+        local.setdefault("extra_flags", []).extend(v4_flags)
+        local.setdefault("notes", []).extend(v4_notes)
+        local.setdefault("extra_flags", []).extend(
+            liquidity_pulls(rpc, pools_all, addr, creator, scan_from, head, start)
+        )
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local,
+    ), manager
+
+
+class _PrestartedEvmStages:
+    def __init__(self, report, rpc, addr, unit, total, t0, launch_ts, head, lp_history,
+                 wall_started, early_callback):
+        self.report = report
+        self.rpc = rpc
+        self.addr = addr
+        self.wall_started = wall_started
+        self.early_callback = early_callback
+        self.base = copy.deepcopy(report)
+        self.executor = ThreadPoolExecutor(max_workers=4)
+        self.v4_pool_manager = None
+        self.futures = {
+            "contract_traps": self.executor.submit(
+                _timed_stage, rpc, "contract_traps",
+                lambda: _contract_stage(rpc, self.base, addr, int(total * unit)),
+            ),
+            "creator_history": self.executor.submit(
+                _timed_stage, rpc, "creator_history",
+                lambda: _creator_history_stage(rpc, self.base, addr, t0, launch_ts, head),
+            ),
+        }
+
+        def lp():
+            value, manager = _lp_stage(rpc, self.base, addr, report.get("creator"), t0, head, lp_history)
+            self.v4_pool_manager = manager
+            return value
+
+        self.futures["lp_control_liquidity_pulls"] = self.executor.submit(
+            _timed_stage, rpc, "lp_control_liquidity_pulls", lp,
+        )
+        self.futures["early_verdict"] = self.executor.submit(self._early_verdict)
+
+    def _early_verdict(self):
+        early_report = copy.deepcopy(self.base)
+        for name in ("lp_control_liquidity_pulls", "contract_traps"):
+            outcome = self.futures[name].result()
+            value = outcome.get("value") if isinstance(outcome, dict) else None
+            if value:
+                early_report.setdefault("extra_flags", []).extend(value["flags"])
+                early_report.setdefault("notes", []).extend(value["notes"])
+        early_value = {
+            "verdict": verdict.main_verdict(
+                flags(early_report),
+                launch_checks_ran=bool(early_report.get("launch")),
+                notes=early_report.get("notes"),
+                unresolved_funder_share=(early_report.get("launch") or {}).get("funding_unresolved_share", 0.0),
+            ),
+            "seconds": round(max(MONO() - self.wall_started, 0.0), 3),
+        }
+        self.report["early_verdict"] = early_value
+        if self.early_callback is not None:
+            self.early_callback(early_value)
+        return early_value
+
+    def cheap_outcomes(self):
+        return {
+            name: self.futures[name].result()
+            for name in ("contract_traps", "lp_control_liquidity_pulls")
+        }
+
+    def early_value(self):
+        return self.futures["early_verdict"].result()
+
+    def creator_history_outcome(self):
+        return self.futures["creator_history"].result()
+
+    def shutdown(self):
+        self.executor.shutdown(wait=True)
+
+
 def check(addr, chain=None, any_age=False, serial=True, deep=False, early_callback=None):
     r = {"timings": {}}
     timer = StageTimer(r)
@@ -1398,6 +1583,10 @@ def check(addr, chain=None, any_age=False, serial=True, deep=False, early_callba
                           f"automatically because the coin is {automatic_old_age} days old; this takes minutes. The liquidity "
                           "checks (who controls it, whether it was pulled) were skipped: on an old coin they take many minutes.")
 
+    prestarted = _PrestartedEvmStages(
+        r, rpc, addr, unit, total, t0, t0_ts, head, not old,
+        timer.wall_started, early_callback,
+    )
     win = int(LAUNCH_WINDOW_S / bt)
     timer.stage("transfer_log_fetch")
     all_logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
@@ -1536,7 +1725,7 @@ def check(addr, chain=None, any_age=False, serial=True, deep=False, early_callba
 
     out = finish(r, rpc, addr, unit, total, burned, t0, head, holder_logs, too_many=holder_logs is None,
                  lp_history=not old, timer=timer, launch_ts=t0_ts, run_creator_history=True,
-                 run_serial=serial, deep=deep, early_callback=early_callback,
+                 run_serial=serial, deep=deep, early_callback=early_callback, prestarted=prestarted,
                  post_early_stage=funder_and_creator_context)
     out["cant_check"] += [x for x in buyers_cant if x not in out["cant_check"]]
     return out
@@ -1751,7 +1940,7 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,
            timer=None, launch_ts=None, run_creator_history=False, run_serial=True, deep=False,
-           early_callback=None, post_early_stage=None):
+           early_callback=None, post_early_stage=None, prestarted=None):
     import creator as creator_checks
     import creator_network as creator_network_checks
     import dump_explainer as dump_checks
@@ -1768,6 +1957,9 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     v4_ids_control = {p for p in v4_ids_all if pair_liq.get(p, MIN_POOL_USD) >= MIN_POOL_USD}
     pools = {p for p in pools_all if pair_liq.get(p.lower(), MIN_POOL_USD) >= MIN_POOL_USD}
     scan_from = t0 if t0 is not None else rug_from
+    prestarted_cheap = prestarted.cheap_outcomes() if prestarted is not None else None
+    if prestarted is not None:
+        prestarted.early_value()
     h = {}
     replay_bal = None
     if logs is not None:
@@ -1776,8 +1968,11 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
     else:
         complete = False
-    v4_pool_manager = (v4_manager(rpc, addr, v4_ids_all, scan_from, head, logs if complete else None)
-                       if scan_from is not None and v4_ids_all else None)
+    v4_pool_manager = (
+        prestarted.v4_pool_manager if prestarted is not None else
+        v4_manager(rpc, addr, v4_ids_all, scan_from, head, logs if complete else None)
+        if scan_from is not None and v4_ids_all else None
+    )
     if scan_from is not None and not pools_all and not v4_ids_all:
         r["notes"].append("DexScreener lists no pools for this coin on this chain yet, so the liquidity checks (who controls it, "
                           "whether it was pulled) had nothing to check, and pools show as 'contract' in the holder list. "
@@ -1838,49 +2033,11 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     base_flags = list(r.get("extra_flags") or [])
     base_notes = list(r.get("notes") or [])
 
-    def additions(before, after):
-        remaining = collections.Counter(before)
-        added = []
-        for item in after:
-            if remaining[item]:
-                remaining[item] -= 1
-            else:
-                added.append(item)
-        return added
-
     def stage_result(local, cant=None):
-        return {
-            "report": local,
-            "flags": additions(base_flags, local.get("extra_flags") or []),
-            "notes": additions(base_notes, local.get("notes") or []),
-            "cant": list(cant or []),
-        }
+        return _isolated_stage_result(base_flags, base_notes, local, cant)
 
     def timed_stage(name, stage):
-        started = MONO()
-        before = rpc.stage_counts(name) if hasattr(rpc, "stage_counts") else (
-            getattr(rpc, "request_count", 0), getattr(rpc, "rate_limited", 0),
-        )
-        accounting = rpc.account_stage(name) if hasattr(rpc, "account_stage") else contextlib.nullcontext()
-        with accounting:
-            try:
-                value = stage()
-                error = None
-            except Exception as caught:
-                value = None
-                error = caught
-        after = rpc.stage_counts(name) if hasattr(rpc, "stage_counts") else (
-            getattr(rpc, "request_count", 0), getattr(rpc, "rate_limited", 0),
-        )
-        return {
-            "value": value,
-            "error": error,
-            "timing": {
-                "seconds": round(max(MONO() - started, 0.0), 3),
-                "rpc_calls": max(after[0] - before[0], 0),
-                "rate_limited": max(after[1] - before[1], 0),
-            },
-        }
+        return _timed_stage(rpc, name, stage)
 
     def creator_history_stage():
         local = copy.deepcopy(r)
@@ -1998,41 +2155,48 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             ]
         return stage_result(local, cant)
 
-    cheap_stages = [
-        ("contract_traps", lambda: timed_stage("contract_traps", contract_stage)),
-        ("lp_control_liquidity_pulls", lambda: timed_stage("lp_control_liquidity_pulls", lp_stage)),
-    ]
-    cheap_outcomes = run_parallel_stages(cheap_stages, max_workers=2)
-    early_report = copy.deepcopy(r)
-    for stage_name in ("lp_control_liquidity_pulls", "contract_traps"):
-        wrapped = cheap_outcomes[stage_name]
-        value = wrapped.get("value") if isinstance(wrapped, dict) else None
-        if value:
-            early_report.setdefault("extra_flags", []).extend(value["flags"])
-            early_report.setdefault("notes", []).extend(value["notes"])
-    early_value = {
-        "verdict": verdict.main_verdict(
-            flags(early_report),
-            launch_checks_ran=bool(early_report.get("launch")),
-            notes=early_report.get("notes"),
-            unresolved_funder_share=(early_report.get("launch") or {}).get("funding_unresolved_share", 0.0),
-        ),
-        "seconds": round(max(MONO() - timer.wall_started, 0.0), 3),
-    }
-    r["early_verdict"] = early_value
-    if early_callback is not None:
-        early_callback(early_value)
+    if prestarted_cheap is not None:
+        cheap_outcomes = prestarted_cheap
+    else:
+        cheap_stages = [
+            ("contract_traps", lambda: timed_stage("contract_traps", contract_stage)),
+            ("lp_control_liquidity_pulls", lambda: timed_stage("lp_control_liquidity_pulls", lp_stage)),
+        ]
+        cheap_outcomes = run_parallel_stages(cheap_stages, max_workers=2)
+        early_report = copy.deepcopy(r)
+        for stage_name in ("lp_control_liquidity_pulls", "contract_traps"):
+            wrapped = cheap_outcomes[stage_name]
+            value = wrapped.get("value") if isinstance(wrapped, dict) else None
+            if value:
+                early_report.setdefault("extra_flags", []).extend(value["flags"])
+                early_report.setdefault("notes", []).extend(value["notes"])
+        early_value = {
+            "verdict": verdict.main_verdict(
+                flags(early_report),
+                launch_checks_ran=bool(early_report.get("launch")),
+                notes=early_report.get("notes"),
+                unresolved_funder_share=(early_report.get("launch") or {}).get("funding_unresolved_share", 0.0),
+            ),
+            "seconds": round(max(MONO() - timer.wall_started, 0.0), 3),
+        }
+        r["early_verdict"] = early_value
+        if early_callback is not None:
+            early_callback(early_value)
 
     deep_stages = []
     if post_early_stage is not None:
         deep_stages.append(("funder_tracing", lambda: timed_stage("funder_tracing", funder_stage)))
+    if prestarted is None:
+        deep_stages.append(("creator_history", lambda: timed_stage("creator_history", creator_history_stage)))
     deep_stages += [
-        ("creator_history", lambda: timed_stage("creator_history", creator_history_stage)),
         ("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)),
         ("creator_network", lambda: timed_stage("creator_network", creator_network_stage)),
         ("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)),
     ]
     deep_outcomes = run_parallel_stages(deep_stages, max_workers=len(deep_stages))
+    if prestarted is not None:
+        deep_outcomes["creator_history"] = prestarted.creator_history_outcome()
+        prestarted.shutdown()
     stage_outcomes = {
         "creator_history": deep_outcomes["creator_history"],
         "contract_traps": cheap_outcomes["contract_traps"],

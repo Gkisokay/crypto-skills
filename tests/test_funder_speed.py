@@ -81,11 +81,12 @@ class RpcPrunedState(unittest.TestCase):
 
         cc.urllib.request.urlopen = open_then_ok
         cc.time.sleep = lambda s: None
-        rpc = cc.Rpc("https://rpc.example", 1000, 1)
+        rpc = cc.Rpc("https://rpc.example", 1000, 1, max_inflight=8)
         got = rpc.call("eth_blockNumber", [])
         self.assertEqual(got, "0x2a")
         self.assertEqual(len(attempts), 2)
         self.assertEqual(rpc.rate_limited, 1)
+        self.assertEqual(rpc.max_inflight, 7)
 
     def test_deadline_timeout_becomes_note_not_crash(self):
         seq = [0.0, 59.0, 61.0]

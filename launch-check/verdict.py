@@ -78,7 +78,7 @@ def primary_flag(flags):
         return {"code": "NONE", "severity": None, "text": "", "verdict": ""}
 
     best = None
-    launch_priority = {"BUNDLE": 0, "SERIAL_NET": 1, "CREATOR_FEES_TO_FUNDERS": 2}
+    launch_priority = {"SELF_SEED": 0, "BUNDLE": 1, "SERIAL_NET": 2, "CREATOR_FEES_TO_FUNDERS": 3}
     for i, text in enumerate(flags):
         rule = _classify(text)
         if rule is None:

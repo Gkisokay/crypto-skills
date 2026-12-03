@@ -339,6 +339,60 @@ class EarlyVerdict(unittest.TestCase):
         self.assertEqual(deep_saw_early, [True] * 5)
         self.assertEqual(result["early_verdict"]["verdict"], result["verdict"])
 
+    def test_deep_higher_severity_flag_recomputes_final_verdict_and_prints_mismatch(self):
+        import contract_traps
+        import creator
+        import creator_network
+        import dump_explainer
+        import serial_launcher
+
+        bundle = "Likely bundle: 6 wallets bought 43.0% of supply within 4 s of trading opening."
+
+        def add_history(cc_module, rpc, report, *args):
+            report.setdefault("extra_flags", []).append(
+                "Selling reverts in simulation; this token may be a honeypot."
+            )
+            return []
+
+        def add_network(cc_module, rpc, report, *args, **kwargs):
+            report["creator_network"] = {"cant_check": []}
+
+        def add_dump(cc_module, rpc, report, *args, **kwargs):
+            report["dump_explainer"] = {"cant_check": []}
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def batch(self, calls, deadline=None):
+                return []
+
+        report = {
+            "address": CREATOR,
+            "chain": "base",
+            "symbol": "TEST",
+            "market": None,
+            "notes": [],
+            "extra_flags": [bundle],
+            "supply": {"total": 1, "burned": 0},
+        }
+        with mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "v4_manager", return_value=None), \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
+                mock.patch.object(creator, "add_evm_creator_history", side_effect=add_history), \
+                mock.patch.object(serial_launcher, "check", return_value=[]), \
+                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=add_network), \
+                mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=add_dump):
+            result = cc.finish(
+                report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[],
+                run_creator_history=True,
+            )
+
+        self.assertIn("a group of wallets", result["early_verdict"]["verdict"])
+        self.assertIn("selling can fail", result["verdict"])
+        self.assertIn("Early verdict changed:", cc.fmt(result))
+
 
 class Replay(unittest.TestCase):
     def test_balances_from_transfers(self):
@@ -906,6 +960,94 @@ class AnyAge(unittest.TestCase):
         self.assertTrue(any("16 days old" in n and "ran automatically" in n and "takes minutes" in n
                             for n in r["notes"]), r["notes"])
         self.assertEqual(len(self.serial_calls), 1)
+
+    def test_creator_history_lp_and_traps_start_by_the_full_transfer_fetch(self):
+        import contract_traps
+        import creator
+
+        history_started = threading.Event()
+        lp_started = threading.Event()
+        traps_started = threading.Event()
+        fetch_started = threading.Event()
+        base_rpc = cc.Rpc
+        self_test = self
+
+        class OrderedRpc(base_rpc):
+            def logs(self, flt, frm, to, cap=None):
+                if flt.get("topics") == [cc.TRANSFER] and cap == cc.MAX_LOGS:
+                    fetch_started.set()
+                    self_test.assertTrue(history_started.wait(0.5))
+                    self_test.assertTrue(lp_started.wait(0.5))
+                    self_test.assertTrue(traps_started.wait(0.5))
+                return super().logs(flt, frm, to, cap=cap)
+
+        cc.Rpc = OrderedRpc
+
+        def history(*args, **kwargs):
+            history_started.set()
+            self.assertTrue(fetch_started.wait(0.5))
+            return []
+
+        def lp(*args, **kwargs):
+            lp_started.set()
+            self.assertTrue(fetch_started.wait(0.5))
+            return [], []
+
+        creator.add_evm_creator_history = history
+        cc.lp_control = lp
+        contract_traps.check_contract_traps = lambda *args, **kwargs: traps_started.set() or {}
+        market_data = cc.market(self.TOKEN, "base")[1]
+        market_data["first_pair_ts"] = self.MINT
+        cc.market = lambda addr, chain: ("base", market_data)
+        old_max_age = cc.MAX_AGE_DAYS
+        cc.MAX_AGE_DAYS = 30
+        try:
+            cc.check(self.TOKEN, "base", any_age=True)
+        finally:
+            cc.MAX_AGE_DAYS = old_max_age
+
+    def test_early_verdict_does_not_wait_for_full_transfer_history(self):
+        import contract_traps
+        import creator
+
+        fetch_started = threading.Event()
+        release_fetch = threading.Event()
+        early_ready = threading.Event()
+        base_rpc = cc.Rpc
+
+        class SlowTransferRpc(base_rpc):
+            def logs(self, flt, frm, to, cap=None):
+                if flt.get("topics") == [cc.TRANSFER] and cap == cc.MAX_LOGS:
+                    fetch_started.set()
+                    release_fetch.wait(1.0)
+                return super().logs(flt, frm, to, cap=cap)
+
+        cc.Rpc = SlowTransferRpc
+        creator.add_evm_creator_history = lambda *args, **kwargs: []
+        cc.lp_control = lambda *args, **kwargs: ([], [])
+        contract_traps.check_contract_traps = lambda *args, **kwargs: {}
+        outcome = {}
+
+        def run_check():
+            try:
+                outcome["report"] = cc.check(
+                    self.TOKEN, "base", any_age=True,
+                    early_callback=lambda value: early_ready.set(),
+                )
+            except Exception as error:
+                outcome["error"] = error
+
+        worker = threading.Thread(target=run_check)
+        worker.start()
+        try:
+            self.assertTrue(fetch_started.wait(0.5))
+            self.assertTrue(early_ready.wait(0.5))
+        finally:
+            release_fetch.set()
+            worker.join(2.0)
+        self.assertFalse(worker.is_alive())
+        if "error" in outcome:
+            raise outcome["error"]
 
     def test_default_still_skips_an_old_coin(self):
         r = cc.check(self.TOKEN, "base")

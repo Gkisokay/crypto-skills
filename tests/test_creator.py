@@ -614,7 +614,7 @@ class CreatorChecks(unittest.TestCase):
         cant = creator.add_evm_creator_history(
             cc, FakeRpc(), r, "0x" + "99" * 20, 100, 1700000000, 200,
         )
-        self.assertEqual(cant, ["Creator history check couldn't finish: timed out after 15 seconds."])
+        self.assertEqual(cant, ["Creator history check couldn't finish: timed out after 45 seconds."])
 
     def test_evm_creator_funding_self_seed_and_throwaway(self):
         creator_addr = "0x" + "11" * 20

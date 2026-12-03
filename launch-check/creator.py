@@ -7,7 +7,7 @@ import time
 
 
 MAX_HISTORY_CALLS = 25
-MAX_HISTORY_SECONDS = 15
+MAX_HISTORY_SECONDS = 45
 MAX_HISTORY_CHECKED = 10
 MAX_HISTORY_LAUNCHES = 20  # enough to call a wallet a serial launcher; stop reading there
 SERIAL_LAUNCHER_MIN = 3  # fewer other launches is a note, not a red flag

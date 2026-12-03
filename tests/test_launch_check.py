@@ -1262,6 +1262,25 @@ class LogRanges(unittest.TestCase):
         self.assertTrue(complete)
         self.assertLessEqual(r.chunk, 100)
 
+    def test_range_error_halves_the_adaptive_chunk(self):
+        rpc = cc.Rpc("u", 1_000, 1)
+        refused = {"once": False}
+        ranges = []
+
+        def call(method, params):
+            start = int(params[0]["fromBlock"], 16)
+            end = int(params[0]["toBlock"], 16)
+            ranges.append((start, end))
+            if not refused["once"]:
+                refused["once"] = True
+                raise RuntimeError("eth_getLogs: block range too large")
+            return []
+
+        rpc.call = call
+        self.assertEqual(rpc.logs({}, 0, 999), ([], True))
+        self.assertEqual(ranges[:3], [(0, 999), (0, 499), (500, 999)])
+        self.assertEqual(rpc.chunk, 500)
+
     def test_concurrent_chunk_shrinks_are_lock_protected(self):
         rpc = cc.Rpc("u", 10_000, 8)
 

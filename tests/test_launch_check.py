@@ -483,6 +483,20 @@ class AgeGate(unittest.TestCase):
         self.assertTrue(any("16 days old" in n and "first 7 days" in n for n in r["notes"]), r["notes"])
         self.assertIn("launch checks didn't run", cc.fmt(r))
 
+    def test_market_keeps_each_pool_native_price_for_v4_currency_order(self):
+        token = "0x" + "ab" * 20
+        pool = "0x" + "cd" * 32
+        payload = {"pairs": [{
+            "chainId": "base", "pairAddress": pool, "pairCreatedAt": 1000,
+            "baseToken": {"address": token, "symbol": "COIN"},
+            "quoteToken": {"address": "0x" + "ef" * 20},
+            "priceUsd": "2", "priceNative": "0.25", "fdv": 100,
+            "liquidity": {"usd": 1000, "base": 100},
+        }]}
+        with mock.patch.object(cc, "http_json", return_value=payload):
+            _, market = self._saved[1](token, "base")
+        self.assertEqual(market["pair_price_native"], {pool: 0.25})
+
 
 class AnyAge(unittest.TestCase):
     """Automatic and explicit any-age checks on a 16-day-old coin."""

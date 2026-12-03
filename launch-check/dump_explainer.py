@@ -13,6 +13,11 @@ DUMP_SECONDS = 90
 DUMP_CALL_CAP = 1_200
 DUMP_LOG_CAP = 150_000
 
+FALLBACK_ERRORS = (
+    RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
+    http.client.HTTPException, ArithmeticError, IndexError,
+)
+
 
 def _blank():
     return {
@@ -173,6 +178,44 @@ def _wallet_sets(report, excluded_upstream=None):
     return creator_wallets, early, funded, busy, checks
 
 
+def _excluded_upstream(cc, budget, report):
+    funding = report.get("creator_funding") or {}
+    upstream = {
+        address.lower() for address in (
+            funding.get("funder"), funding.get("funder_of_funder"),
+        ) if isinstance(address, str) and address.startswith("0x")
+    }
+    known = getattr(cc, "KNOWN_INFRA", {}).get(report.get("chain"), {})
+    excluded = upstream & {address.lower() for address in known}
+    profiles = {
+        (row.get("to") or "").lower(): row
+        for row in (report.get("creator_network") or {}).get("sends") or []
+    }
+    for address in upstream:
+        labels = [
+            str(profiles.get(address, {}).get("label") or ""),
+            str(funding.get("funder_label") if address == (funding.get("funder") or "").lower()
+                else funding.get("funder_of_funder_label") or ""),
+        ]
+        if any(any(word in label.lower() for word in ("exchange", "bridge", "relay", "infra"))
+               for label in labels):
+            excluded.add(address)
+    unchecked = sorted(upstream - excluded)
+    cached = {
+        address: profiles[address].get("nonce") for address in unchecked
+        if profiles.get(address, {}).get("nonce") is not None
+    }
+    missing = [address for address in unchecked if address not in cached]
+    values = budget.batch([
+        ("eth_getTransactionCount", [address, "latest"]) for address in missing
+    ]) if missing else []
+    nonces = {**cached, **{
+        address: int(value, 16) for address, value in zip(missing, values) if value is not None
+    }}
+    excluded.update(address for address, nonce in nonces.items() if nonce >= cc.BUSY_NONCE)
+    return excluded
+
+
 def classify_sellers(sellers, report, excluded_upstream=None):
     creator_wallets, early, funded, busy, checks = _wallet_sets(report, excluded_upstream)
     totals = {
@@ -299,6 +342,7 @@ def _load_price_history(cc, budget, report, token, head_ts):
             "timestamp": row[0], "peak_timestamp": row[0],
             "trough_timestamp": min(float(row[0]) + 3599, head_ts),
             "open": row[1], "high": row[2], "low": row[3], "close": row[4],
+            "volume": row[5] if len(row) > 5 else None,
         }
         for row in rows if len(row) >= 5 and cutoff <= float(row[0]) <= head_ts
     ]
@@ -373,12 +417,20 @@ def _load_onchain_price_history(cc, budget, report, token, head, head_ts, block_
         raise RuntimeError("no listed pool was available for on-chain price history")
     samples = _hourly_blocks(budget, head, head_ts, block_time)
     if len(pool) == 42:
+        sample_block = hex(samples[-1][0])
         reserves, slot0, token0_value = budget.batch([
-            ("eth_call", [{"to": pool, "data": "0x0902f1ac"}, "latest"]),
-            ("eth_call", [{"to": pool, "data": "0x3850c7bd"}, "latest"]),
-            ("eth_call", [{"to": pool, "data": "0x0dfe1681"}, "latest"]),
+            ("eth_call", [{"to": pool, "data": "0x0902f1ac"}, sample_block]),
+            ("eth_call", [{"to": pool, "data": "0x3850c7bd"}, sample_block]),
+            ("eth_call", [{"to": pool, "data": "0x0dfe1681"}, sample_block]),
         ])
-        kind = "v2" if reserves else "v3" if slot0 else None
+        kind = None
+        for candidate, value in (("v2", reserves), ("v3", slot0)):
+            try:
+                _decode_pool_sample(candidate, value, True, unit)
+                kind = candidate
+                break
+            except (TypeError, ValueError, ArithmeticError):
+                continue
         if not kind or not token0_value:
             raise RuntimeError("the main pool was not a supported v2 or v3 pool")
         token0 = "0x" + token0_value[-40:].lower()
@@ -398,10 +450,17 @@ def _load_onchain_price_history(cc, budget, report, token, head, head_ts, block_
             ("eth_call", [{"to": manager, "data": data}, hex(block)]) for block, _ in samples
         ])
         coin_is_token0 = int(token, 16) < int(quote, 16)
-        current = _decode_pool_sample(kind, values[-1], True, unit)["price"]
+        current_value = next((value for value in reversed(values) if value), None)
+        current = _decode_pool_sample(kind, current_value, True, unit)["price"]
         listed = (market.get("pair_price_native") or {}).get(pool)
         if listed and current > 0:
-            coin_is_token0 = abs(current - listed) <= abs(1 / current - listed)
+            decimals_value = budget.batch([
+                ("eth_call", [{"to": quote, "data": "0x313ce567"}, hex(samples[-1][0])]),
+            ])[0]
+            quote_unit = 10 ** int(decimals_value, 16)
+            token0_price = current * unit / quote_unit
+            token1_price = (1 / current) * quote_unit / unit
+            coin_is_token0 = abs(token0_price - listed) <= abs(token1_price - listed)
     else:
         raise RuntimeError("the main pool identifier was not an EVM pool")
     points = []
@@ -440,6 +499,18 @@ def _swap_transactions(cc, budget, report, start, end):
     return hashes, pools, v4_ids, manager
 
 
+def _liquidity_add_transactions(cc, budget, pools, start, end):
+    if not pools:
+        return set()
+    logs, complete = budget.logs(
+        {"address": sorted(pools), "topics": [[cc.MINT_V2, cc.MINT_V3]]},
+        start, end, cap=DUMP_LOG_CAP,
+    )
+    if not complete:
+        raise RuntimeError("liquidity-addition log cap reached")
+    return {log.get("transactionHash") for log in logs if log.get("transactionHash")}
+
+
 def _tx_senders(budget, hashes):
     hashes = sorted(set(hashes))
     txs = budget.batch([("eth_getTransactionByHash", [tx]) for tx in hashes]) if hashes else []
@@ -448,6 +519,7 @@ def _tx_senders(budget, hashes):
 
 def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_ids, manager):
     events = []
+    additions = set()
     if pools:
         logs, complete = budget.logs(
             {"address": sorted(pools), "topics": [[cc.BURN_V2, cc.BURN_V3]]},
@@ -484,8 +556,15 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
         )
         if not complete:
             raise RuntimeError("liquidity-removal log cap reached")
-        removed = [log for log in logs if len(cc.words(log.get("data") or "0x")) >= 3
-                   and cc.i256("0x" + cc.word_u256(cc.words(log["data"])[2])) < 0]
+        deltas = [
+            (log, cc.i256("0x" + cc.word_u256(cc.words(log["data"])[2])))
+            for log in logs if len(cc.words(log.get("data") or "0x")) >= 3
+        ]
+        additions.update(
+            log.get("transactionHash") for log, delta in deltas
+            if delta > 0 and log.get("transactionHash")
+        )
+        removed = [log for log, delta in deltas if delta < 0]
         senders = _tx_senders(budget, [log.get("transactionHash") for log in removed])
         for log in removed:
             delta = cc.i256("0x" + cc.word_u256(cc.words(log["data"])[2]))
@@ -494,7 +573,34 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
                 "pool": log["topics"][1].lower(), "remover": senders.get(tx, ""),
                 "size": -delta, "unit": "liquidity units", "transaction": tx,
             })
-    return events
+    return events, additions
+
+
+def _estimated_scan_calls(cc, report, start, end, chunk=None):
+    market = report.get("market") or {}
+    pools = {address.lower() for address in market.get("pairs") or []}
+    v4_ids = {address.lower() for address in market.get("pairs_any") or [] if len(address) == 66}
+    manager = cc.V4_POOL_MANAGERS.get(report.get("chain"))
+    chunk = max(int(chunk or (cc.CHAINS.get(report.get("chain")) or {}).get("chunk") or 1), 1)
+    spans = max((max(end - start, 0) + 1 + chunk - 1) // chunk, 1)
+    scans = 1 + (3 if pools else 0) + (2 if manager and v4_ids else 0)
+    return spans * scans
+
+
+def _implied_drop_volume(history, drop):
+    total = 0.0
+    seen = False
+    for raw in history:
+        row = _point(raw)
+        if not (drop["peak_ts"] <= row["timestamp"] <= drop["trough_ts"]):
+            continue
+        volume = row.get("volume")
+        price = row.get("close")
+        if volume is None or not price or price <= 0:
+            continue
+        total += max(float(volume), 0.0) / price
+        seen = True
+    return total if seen and total > 0 else None
 
 
 def _run_evm(cc, report, token, head, unit, budget):
@@ -504,21 +610,37 @@ def _run_evm(cc, report, token, head, unit, budget):
     block_time = (head_ts - reference_ts) / max(head - reference, 1)
     block_time = block_time if block_time > 0 else 1.0
     history = []
+    price_source = "GeckoTerminal hourly"
     try:
-        history = _load_price_history(cc, budget, report, head_ts)
-    except (RuntimeError, OSError, ValueError, KeyError, TypeError):
+        history = _load_price_history(cc, budget, report, token, head_ts)
+        if not history:
+            raise RuntimeError("GeckoTerminal returned no hourly prices")
+    except FALLBACK_ERRORS:
         history = _load_onchain_price_history(
-            cc, budget, report, token, head, head_ts, block_time,
+            cc, budget, report, token, head, head_ts, block_time, unit,
         )
+        price_source = "on-chain hourly samples"
     if not history:
         raise RuntimeError("price history returned no prices for the last 7 days")
     drop = largest_drop(history)
     if drop is None:
-        return {"status": "no_drop", "cant_check": []}
+        return {"status": "no_drop", "cant_check": [], "price_source": price_source}
 
     start = _block_at(budget, drop["peak_ts"], head, head_ts, block_time)
     end = _block_at(budget, drop["trough_ts"], head, head_ts, block_time)
     end = max(end, start)
+    estimated = _estimated_scan_calls(
+        cc, report, start, end, chunk=getattr(getattr(budget, "rpc", None), "chunk", None),
+    )
+    remaining = max(budget.call_cap - budget.state.get("calls", 0), 0)
+    if estimated > remaining:
+        return {
+            "status": "unavailable", "drop": drop, "price_source": price_source,
+            "cant_check": [
+                "couldn't check dump sellers: drop window too long to scan on this RPC "
+                f"(~{estimated} calls)"
+            ],
+        }
     swaps, pools, v4_ids, manager = _swap_transactions(cc, budget, report, start, end)
     token_logs, complete = budget.logs(
         {"address": token, "topics": [cc.TRANSFER]}, start, end, cap=DUMP_LOG_CAP,
@@ -527,12 +649,24 @@ def _run_evm(cc, report, token, head, unit, budget):
         raise RuntimeError("token transfer log cap reached")
     routers = creator_network._router_addresses(cc, report.get("chain"))
     pool_targets = set(pools) | ({manager.lower()} if manager and v4_ids else set())
-    sellers = aggregate_sellers(token_logs, pool_targets, routers, swaps, unit)
-    removals = _liquidity_removals(
+    additions = _liquidity_add_transactions(cc, budget, pools, start, end)
+    removals, v4_additions = _liquidity_removals(
         cc, budget, report, token, start, end, unit, pools, v4_ids, manager,
     )
+    sellers = aggregate_sellers(
+        token_logs, pool_targets, routers, swaps, unit,
+        excluded_transactions=additions | v4_additions,
+    )
     drop.update({"peak_block": start, "trough_block": end})
-    return explain_from_data(drop, sellers, report, removals)
+    excluded_upstream = _excluded_upstream(cc, budget, report) if sellers else set()
+    result = explain_from_data(
+        drop, sellers, report, removals,
+        coin_reserve_at_peak=drop.get("coin_reserve_at_peak"),
+        implied_volume=_implied_drop_volume(history, drop),
+        excluded_upstream=excluded_upstream,
+    )
+    result["price_source"] = price_source
+    return result
 
 
 def _failure_reason(error):
@@ -557,9 +691,11 @@ def add_evm_dump_explainer(cc, rpc, report, token, head, unit, clock=time.monoto
             "calls": state["calls"], "retries": state["retries"], "capped": state["capped"],
         })
         report["dump_explainer"] = result
+        notes = report.setdefault("notes", [])
+        notes.extend(note for note in result.get("notes") or [] if note not in notes)
         if result.get("flag"):
             report.setdefault("extra_flags", []).append(result["flag"])
-    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError, TimeoutError) as error:
+    except FALLBACK_ERRORS + (TimeoutError,) as error:
         state["cant_check"] = [f"couldn't check dump sellers: {_failure_reason(error)}"]
     finally:
         result = report["dump_explainer"]
@@ -573,7 +709,7 @@ def add_evm_dump_explainer(cc, rpc, report, token, head, unit, clock=time.monoto
 def add_solana_dump_explainer(report):
     report["dump_explainer"] = {
         "status": "unavailable",
-        "cant_check": ["couldn't check on Solana: dump sellers"],
+        "cant_check": ["couldn't check dump sellers: Solana not supported yet"],
         "calls": 0,
         "retries": 0,
         "seconds": 0.0,
@@ -606,20 +742,35 @@ def _liquidity_text(events):
 
 def card_lines(report):
     result = report.get("dump_explainer") or {}
-    if result.get("cant_check"):
-        return []
     if result.get("status") == "no_drop":
-        return ["Dump explained: no drop of 30%+ in the last 7 days"]
+        source = result.get("price_source")
+        suffix = f" (price source: {source})" if source else ""
+        return [f"Dump explained: no drop of 30%+ in the last 7 days{suffix}"]
     if result.get("status") != "explained":
         return []
     drop = result["drop"]
     classes = result["classes"]
     count = result["seller_count"]
+    def class_text(name, label, suffix=""):
+        row = classes[name]
+        return (f"{label} {_pct(row['share'])}{suffix}" if row.get("checked", True)
+                else f"{label} not checked")
+
+    class_parts = [
+        class_text("early_buyers", "early buyers", " of sold"),
+        class_text("creator_network", "creator network"),
+        class_text("funded_clusters", "funded clusters"),
+    ]
+    if classes["busy_clusters"]["sold"]:
+        class_parts.append(class_text("busy_clusters", "busy clusters"))
+    if classes["token_contract_tax"]["sold"]:
+        class_parts.append(class_text("token_contract_tax", "token contract (tax)"))
+    class_parts.append(class_text("other", "others"))
+    source = result.get("price_source")
+    source_text = f"; price source: {source}" if source else ""
     return [
         f"Dump explained: -{drop['drop_share']:.0%} from {_when(drop['peak_ts'])} to "
         f"{_when(drop['trough_ts'])}; {count} seller{'s' if count != 1 else ''}; "
-        f"early buyers {_pct(classes['early_buyers']['share'])} of sold, creator network "
-        f"{_pct(classes['creator_network']['share'])}, funded clusters "
-        f"{_pct(classes['funded_clusters']['share'])}, others {_pct(classes['other']['share'])}; "
-        f"{result['concentration']['label']}; {_liquidity_text(result['liquidity_removals'])}."
+        f"{', '.join(class_parts)}; {result['concentration']['label']}; "
+        f"{_liquidity_text(result['liquidity_removals'])}{source_text}."
     ]

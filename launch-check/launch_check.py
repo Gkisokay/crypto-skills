@@ -966,6 +966,7 @@ def market(addr, chain):
     top = max(pairs, key=lambda p: usd(p) or 0)
     pair_liquidity = {}  # only pools with a figure: a missing figure means unknown, not $0
     pair_quote_tokens = {}
+    pair_price_native = {}
     for p in pairs:
         a = norm(p.get("pairAddress") or "")
         if a and usd(p) is not None:
@@ -973,6 +974,8 @@ def market(addr, chain):
         quote = norm((p.get("quoteToken") or {}).get("address") or "")
         if a and quote:
             pair_quote_tokens[a] = quote
+        if a and p.get("priceNative") is not None:
+            pair_price_native[a] = float(p["priceNative"])
     # real money: the listed figure minus the coin's own tokens in the pool; None when DexScreener omits the coin side
     coin_side = lambda p: (float((p.get("liquidity") or {})["base"]) * float(p["priceUsd"])
                            if usd(p) is not None and (p.get("liquidity") or {}).get("base") is not None and p.get("priceUsd")
@@ -991,6 +994,7 @@ def market(addr, chain):
         "pairs_any": sorted({norm(p["pairAddress"]) for p in pairs if p.get("pairAddress")}),
         "pair_liquidity": pair_liquidity,
         "pair_quote_tokens": pair_quote_tokens,
+        "pair_price_native": pair_price_native,
         "real_liquidity": (sum(pair_real_liquidity.values())
                            if pair_liquidity and pair_real_liquidity.keys() == pair_liquidity.keys() else None),
         "pair_real_liquidity": pair_real_liquidity,
@@ -1071,6 +1075,11 @@ def check(addr, chain=None, any_age=False):
                                   "for older coins; this run used --quick.")
                 import serial_launcher as serial_checks
                 serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, None, head)
+                r["dump_explainer"] = {
+                    "status": "unavailable", "calls": 0, "retries": 0, "seconds": 0.0,
+                    "capped": False,
+                    "cant_check": ["couldn't check dump sellers: skipped by --quick"],
+                }
                 out = finish(r, rpc, addr, unit, total, burned, None, head)
                 out["cant_check"] += [line for line in serial_cant if line not in out["cant_check"]]
                 return out

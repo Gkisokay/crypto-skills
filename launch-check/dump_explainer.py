@@ -1,5 +1,6 @@
 """Bounded price-drop seller and liquidity-removal explanation."""
 import collections
+import http.client
 import time
 import urllib.parse
 
@@ -26,36 +27,53 @@ def _blank():
 
 def _point(row):
     if isinstance(row, (list, tuple)):
-        return float(row[0]), float(row[1]), float(row[1]), float(row[0])
+        return {
+            "timestamp": float(row[0]), "high": float(row[1]), "low": float(row[1]),
+            "close": float(row[1]), "trough_timestamp": float(row[0]),
+        }
     timestamp = row.get("timestamp", row.get("ts"))
     peak = row.get("high", row.get("price", row.get("close")))
     trough = row.get("low", row.get("price", row.get("close")))
-    return (
-        float(row.get("peak_timestamp", timestamp)), float(peak), float(trough),
-        float(row.get("trough_timestamp", timestamp)),
-    )
+    return {
+        **row,
+        "timestamp": float(row.get("peak_timestamp", timestamp)),
+        "high": float(peak),
+        "low": float(trough),
+        "close": float(row.get("close", trough)),
+        "trough_timestamp": float(row.get("trough_timestamp", timestamp)),
+    }
 
 
 def largest_drop(points, threshold=DROP_THRESHOLD):
-    rows = sorted((_point(row) for row in points), key=lambda row: row[0])
+    rows = sorted((_point(row) for row in points), key=lambda row: row["timestamp"])
     best = None
     peak_price = 0.0
-    peak_ts = None
-    for timestamp, high, low, trough_timestamp in rows:
-        if high > peak_price:
-            peak_price = high
-            peak_ts = timestamp
-        if peak_price <= 0 or low < 0:
+    peak = None
+    for row in rows:
+        new_peak = row["high"] > peak_price
+        if new_peak:
+            peak_price = row["high"]
+            peak = row
+        trough_price = row["close"] if new_peak else row["low"]
+        trough_timestamp = row["trough_timestamp"]
+        if peak_price <= 0 or trough_price < 0 or trough_timestamp <= peak["timestamp"]:
             continue
-        share = (peak_price - low) / peak_price
+        share = (peak_price - trough_price) / peak_price
         if best is None or share > best["drop_share"]:
             best = {
                 "drop_share": share,
-                "peak_ts": peak_ts,
+                "peak_ts": peak["timestamp"],
                 "trough_ts": trough_timestamp,
                 "peak_price": peak_price,
-                "trough_price": low,
+                "trough_price": trough_price,
             }
+            for source, target in (
+                ("block", "peak_block"), ("coin_reserve", "coin_reserve_at_peak"),
+            ):
+                if peak.get(source) is not None:
+                    best[target] = peak[source]
+            if row.get("block") is not None:
+                best["trough_block"] = row["block"]
     if best is None or best["drop_share"] + 1e-12 < threshold:
         return None
     return best
@@ -73,10 +91,10 @@ def _log_order(log):
     )
 
 
-def aggregate_sellers(logs, pools, routers, swap_transactions, unit):
+def aggregate_sellers(logs, pools, routers, swap_transactions, unit, excluded_transactions=None):
     pools = {address.lower() for address in pools}
     routers = {address.lower() for address in routers}
-    swap_transactions = set(swap_transactions)
+    swap_transactions = set(swap_transactions) - set(excluded_transactions or ())
     by_tx = collections.defaultdict(list)
     for log in sorted(logs or [], key=_log_order):
         topics = log.get("topics") or []
@@ -106,47 +124,73 @@ def aggregate_sellers(logs, pools, routers, swap_transactions, unit):
     return dict(sold)
 
 
-def _wallet_sets(report):
+def _class_checks(report):
+    launch = report.get("launch") or {}
+    funding_timing = launch.get("funding_timing") or {}
+    return {
+        "creator_network": "creator_network" in report and not (report.get("creator_network") or {}).get("capped"),
+        "early_buyers": (
+            "launch" in report and "early_buyer_wallets" in launch
+            and launch.get("early_buyers", 0) is not None
+        ),
+        "funded_clusters": "clusters" in report and not funding_timing.get("capped"),
+    }
+
+
+def _wallet_sets(report, excluded_upstream=None):
+    checks = _class_checks(report)
+    excluded_upstream = {address.lower() for address in excluded_upstream or ()}
     creator = (report.get("creator") or "").lower()
     funding = report.get("creator_funding") or {}
-    creator_wallets = {
-        address.lower() for address in (
-            creator, funding.get("funder"), funding.get("funder_of_funder"),
-        ) if address
-    }
-    for row in (report.get("creator_network") or {}).get("related_contracts") or []:
-        if row.get("address"):
-            creator_wallets.add(row["address"].lower())
+    upstream = {address.lower() for address in (
+        funding.get("funder"), funding.get("funder_of_funder"),
+    ) if address and address.lower() not in excluded_upstream}
+    creator_wallets = ({creator} | upstream) - {""} if checks["creator_network"] else set()
+    if checks["creator_network"]:
+        for row in (report.get("creator_network") or {}).get("related_contracts") or []:
+            if row.get("address"):
+                creator_wallets.add(row["address"].lower())
 
     launch = report.get("launch") or {}
-    early = {address.lower() for address in launch.get("early_buyer_wallets") or []}
+    early = ({address.lower() for address in launch.get("early_buyer_wallets") or []}
+             if checks["early_buyers"] else set())
+    busy = {
+        address.lower()
+        for cluster in report.get("clusters") or [] if cluster.get("busy")
+        for address in cluster.get("wallets") or []
+    } if checks["funded_clusters"] else set()
     funded = {
         address.lower()
-        for cluster in report.get("clusters") or []
+        for cluster in report.get("clusters") or [] if not cluster.get("busy")
         for address in cluster.get("wallets") or []
-    }
-    upstream = {address for address in (
-        (funding.get("funder") or "").lower(),
-        (funding.get("funder_of_funder") or "").lower(),
-    ) if address}
-    funded.update(
-        wallet.lower()
-        for wallet, detail in (launch.get("funding_details") or {}).items()
-        if (detail.get("funder") or "").lower() in upstream
-    )
-    return creator_wallets, early, funded
+    } if checks["funded_clusters"] else set()
+    if checks["funded_clusters"]:
+        funded.update(
+            wallet.lower()
+            for wallet, detail in (launch.get("funding_details") or {}).items()
+            if (detail.get("funder") or "").lower() in upstream
+        )
+    return creator_wallets, early, funded, busy, checks
 
 
-def classify_sellers(sellers, report):
-    creator_wallets, early, funded = _wallet_sets(report)
+def classify_sellers(sellers, report, excluded_upstream=None):
+    creator_wallets, early, funded, busy, checks = _wallet_sets(report, excluded_upstream)
     totals = {
-        name: {"sold": 0.0, "seller_count": 0, "share": 0.0}
-        for name in ("creator_network", "early_buyers", "funded_clusters", "other")
+        name: {"sold": 0.0, "seller_count": 0, "share": 0.0, "checked": checks.get(name, True)}
+        for name in (
+            "creator_network", "early_buyers", "funded_clusters", "busy_clusters",
+            "token_contract_tax", "other",
+        )
     }
+    token = (report.get("address") or "").lower()
     for wallet, amount in sellers.items():
         wallet = wallet.lower()
-        if wallet in creator_wallets:
+        if token and wallet == token:
+            name = "token_contract_tax"
+        elif wallet in creator_wallets:
             name = "creator_network"
+        elif wallet in busy:
+            name = "busy_clusters"
         elif wallet in funded:
             name = "funded_clusters"
         elif wallet in early:
@@ -181,36 +225,59 @@ def attribute_liquidity_removals(events, creator_wallets):
     return out
 
 
-def explain_from_data(drop, sellers, report, liquidity_removals):
-    classes = classify_sellers(sellers, report)
+def explain_from_data(drop, sellers, report, liquidity_removals, coin_reserve_at_peak=None,
+                      implied_volume=None, excluded_upstream=None):
+    classes = classify_sellers(sellers, report, excluded_upstream)
     concentrated = concentration(sellers)
-    creator_wallets, _, _ = _wallet_sets(report)
+    creator_wallets, _, _, _, _ = _wallet_sets(report, excluded_upstream)
     liquidity_removals = attribute_liquidity_removals(liquidity_removals, creator_wallets)
     insider_share = sum(classes[name]["share"] for name in (
         "creator_network", "early_buyers", "funded_clusters",
     ))
+    insider_sellers = sum(classes[name]["seller_count"] for name in (
+        "creator_network", "early_buyers", "funded_clusters",
+    ))
+    sold_total = sum(max(float(amount), 0.0) for amount in sellers.values())
+    benchmark = coin_reserve_at_peak if coin_reserve_at_peak and coin_reserve_at_peak > 0 else implied_volume
+    meaningful = benchmark is not None and benchmark > 0 and sold_total >= 0.20 * benchmark
+    notes = []
     flag = None
-    if insider_share >= 0.50:
+    if insider_share >= 0.50 and insider_sellers >= 3 and meaningful:
         flag = (
             f"Dump by insiders: creator-network, early-buyer and funded-cluster wallets accounted for "
             f"{insider_share:.1%} of gross token sold during the largest 7-day drop."
         )
+    else:
+        notes.append("too few sells seen to attribute the drop")
+    unchecked = [name for name in ("early_buyers", "creator_network", "funded_clusters")
+                 if not classes[name]["checked"]]
+    cant_check = []
+    if unchecked:
+        labels = {"early_buyers": "early buyers", "creator_network": "creator network",
+                  "funded_clusters": "funded clusters"}
+        cant_check.append(
+            "couldn't check dump seller classes: " + ", ".join(labels[name] for name in unchecked)
+        )
+    seller_count = len([amount for amount in sellers.values() if amount > 0])
+    if not seller_count:
+        cant_check = ["couldn't check dump sellers: no sells seen in the listed pools"]
     return {
-        "status": "explained",
+        "status": "explained" if seller_count else "unavailable",
         "drop": drop,
         "sellers": dict(sellers),
-        "seller_count": len([amount for amount in sellers.values() if amount > 0]),
-        "sold_total": sum(max(float(amount), 0.0) for amount in sellers.values()),
+        "seller_count": seller_count,
+        "sold_total": sold_total,
         "classes": classes,
         "concentration": concentrated,
         "liquidity_removals": liquidity_removals,
         "insider_share": insider_share,
         "flag": flag,
-        "cant_check": [],
+        "notes": notes,
+        "cant_check": cant_check,
     }
 
 
-def _load_price_history(cc, budget, report, head_ts):
+def _load_price_history(cc, budget, report, token, head_ts):
     market = report.get("market") or {}
     pool = market.get("main_pool")
     if not pool:
@@ -222,8 +289,9 @@ def _load_price_history(cc, budget, report, head_ts):
     url = (
         f"https://api.geckoterminal.com/api/v2/networks/{urllib.parse.quote(network)}/pools/"
         f"{urllib.parse.quote(pool)}/ohlcv/hour?aggregate=1&before_timestamp={int(head_ts) + 1}&limit=168"
+        f"&token={urllib.parse.quote(token)}"
     )
-    data = cc.http_json(url, deadline=budget.deadline)
+    data = cc.http_json(url, deadline=budget.deadline, retry_hook=budget._retry)
     rows = (((data or {}).get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
     cutoff = head_ts - DROP_WINDOW_DAYS * 86400
     return [
@@ -257,60 +325,94 @@ def _block_at(budget, timestamp, head, head_ts, block_time):
     return lo
 
 
-def _logs_to_price_points(cc, logs, token, token0, head, head_ts, block_time):
-    decoded = []
-    for log in sorted(logs, key=_log_order):
-        values = cc.words(log.get("data") or "0x")
-        if log["topics"][0] == cc.POOL_TRADE[0]:
-            if len(values) < 2 or not values[0] or not values[1]:
-                continue
-            ratio = values[1] / values[0]
-        else:
-            if len(values) < 3 or not values[2]:
-                continue
-            ratio = (values[2] / 2**96) ** 2
-        price = ratio if token0 == token else 1 / ratio if ratio else 0.0
-        if price > 0:
-            block = int(log["blockNumber"], 16)
-            timestamp = head_ts - max(head - block, 0) * block_time
-            decoded.append({"timestamp": timestamp, "price": price})
-    return decoded
+def _decode_pool_sample(kind, value, coin_is_token0, unit):
+    words = [int(value[i:i + 64], 16) for i in range(2, len(value), 64)] if value else []
+    if kind == "v2":
+        if len(words) < 2 or not words[0] or not words[1]:
+            raise ValueError("empty v2 reserves")
+        ratio = words[1] / words[0]
+        reserve = words[0] if coin_is_token0 else words[1]
+        return {"price": ratio if coin_is_token0 else 1 / ratio, "coin_reserve": reserve / unit}
+    if not words:
+        raise ValueError(f"empty {kind} pool state")
+    sqrt_price = words[0] & ((1 << 160) - 1)
+    if not sqrt_price:
+        raise ValueError(f"empty {kind} sqrt price")
+    ratio = (sqrt_price / 2**96) ** 2
+    return {"price": ratio if coin_is_token0 else 1 / ratio}
 
 
-def _load_onchain_price_history(cc, budget, report, token, head, head_ts, block_time):
+def _hourly_blocks(budget, head, head_ts, block_time):
+    timestamps = [head_ts - hour * 3600 for hour in range(167, -1, -1)]
+    blocks = [max(min(round(head - (head_ts - timestamp) / block_time), head), 0)
+              for timestamp in timestamps]
+    rows = budget.batch([("eth_getBlockByNumber", [hex(block), False]) for block in blocks])
+    blocks = [
+        max(min(block + round((timestamp - int(row["timestamp"], 16)) / block_time), head), 0)
+        for timestamp, block, row in zip(timestamps, blocks, rows) if row
+    ]
+    if len(blocks) != len(timestamps):
+        raise RuntimeError("hourly sample blocks were unavailable")
+    rows = budget.batch([("eth_getBlockByNumber", [hex(block), False]) for block in blocks])
+    if any(not row for row in rows):
+        raise RuntimeError("refined hourly sample blocks were unavailable")
+    return [(block, int(row["timestamp"], 16)) for block, row in zip(blocks, rows)]
+
+
+def _v4_state_slot(pool):
+    import contract_traps
+
+    encoded = bytes.fromhex(pool[2:]) + (6).to_bytes(32, "big")
+    return contract_traps.keccak256(encoded).hex()
+
+
+def _load_onchain_price_history(cc, budget, report, token, head, head_ts, block_time, unit):
     market = report.get("market") or {}
     pool = (market.get("main_pool") or "").lower()
     if not pool:
         raise RuntimeError("no listed pool was available for on-chain price history")
-    start = max(head - int(DROP_WINDOW_DAYS * 86400 / block_time * 1.2) - 1000, 0)
+    samples = _hourly_blocks(budget, head, head_ts, block_time)
     if len(pool) == 42:
-        logs, complete = budget.logs(
-            {"address": pool, "topics": [[cc.POOL_TRADE[0], cc.POOL_TRADE[2], cc.POOL_TRADE[3]]]},
-            start, head, cap=DUMP_LOG_CAP,
-        )
-        if not complete:
-            raise RuntimeError("price-event log cap reached")
-        token0_value = budget.call("eth_call", [{"to": pool, "data": "0x0dfe1681"}, "latest"])
+        reserves, slot0, token0_value = budget.batch([
+            ("eth_call", [{"to": pool, "data": "0x0902f1ac"}, "latest"]),
+            ("eth_call", [{"to": pool, "data": "0x3850c7bd"}, "latest"]),
+            ("eth_call", [{"to": pool, "data": "0x0dfe1681"}, "latest"]),
+        ])
+        kind = "v2" if reserves else "v3" if slot0 else None
+        if not kind or not token0_value:
+            raise RuntimeError("the main pool was not a supported v2 or v3 pool")
         token0 = "0x" + token0_value[-40:].lower()
-        points = _logs_to_price_points(cc, logs, token, token0, head, head_ts, block_time)
+        selector = "0x0902f1ac" if kind == "v2" else "0x3850c7bd"
+        values = budget.batch([
+            ("eth_call", [{"to": pool, "data": selector}, hex(block)]) for block, _ in samples
+        ])
+        coin_is_token0 = token0 == token
     elif len(pool) == 66:
         manager = cc.V4_POOL_MANAGERS.get(report.get("chain"))
         quote = ((market.get("pair_quote_tokens") or {}).get(pool) or "").lower()
         if not manager or not quote.startswith("0x"):
             raise RuntimeError("the v4 pool currencies were unavailable for on-chain price history")
-        token0 = token if int(token, 16) < int(quote, 16) else quote
-        logs, complete = budget.logs(
-            {"address": manager, "topics": [cc.SWAP_V4, pool]},
-            start, head, cap=DUMP_LOG_CAP,
-        )
-        if not complete:
-            raise RuntimeError("price-event log cap reached")
-        points = _logs_to_price_points(cc, logs, token, token0, head, head_ts, block_time)
+        kind = "v4"
+        data = "0x1e2eaeaf" + _v4_state_slot(pool)
+        values = budget.batch([
+            ("eth_call", [{"to": manager, "data": data}, hex(block)]) for block, _ in samples
+        ])
+        coin_is_token0 = int(token, 16) < int(quote, 16)
+        current = _decode_pool_sample(kind, values[-1], True, unit)["price"]
+        listed = (market.get("pair_price_native") or {}).get(pool)
+        if listed and current > 0:
+            coin_is_token0 = abs(current - listed) <= abs(1 / current - listed)
     else:
         raise RuntimeError("the main pool identifier was not an EVM pool")
+    points = []
+    for (block, timestamp), value in zip(samples, values):
+        if not value:
+            continue
+        decoded = _decode_pool_sample(kind, value, coin_is_token0, unit)
+        points.append({"timestamp": timestamp, "block": block, **decoded})
     if not points:
-        raise RuntimeError("on-chain price events were unavailable for the last 7 days")
-    return [point for point in points if point["timestamp"] >= head_ts - DROP_WINDOW_DAYS * 86400]
+        raise RuntimeError("on-chain hourly prices were unavailable for the last 7 days")
+    return points
 
 
 def _swap_transactions(cc, budget, report, start, end):

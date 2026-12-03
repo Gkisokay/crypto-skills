@@ -470,8 +470,16 @@ class AgeGate(unittest.TestCase):
         dump_explainer.add_evm_dump_explainer = self._dump_saved
 
     def test_old_coin_skips_launch_checks_without_log_scans(self):
+        import dump_explainer
+        calls = []
+        dump_explainer.add_evm_dump_explainer = lambda *args, **kwargs: calls.append(args)
         r = cc.check("0x" + "ab" * 20, "base", any_age=False)
         self.assertEqual(self.made[0].logs_calls, 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            r["dump_explainer"]["cant_check"],
+            ["couldn't check dump sellers: skipped by --quick"],
+        )
         self.assertTrue(any("16 days old" in n and "first 7 days" in n for n in r["notes"]), r["notes"])
         self.assertIn("launch checks didn't run", cc.fmt(r))
 

@@ -1,4 +1,5 @@
 import sys
+import http.client
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -38,6 +39,147 @@ class DropDetection(unittest.TestCase):
         self.assertEqual((drop["peak_ts"], drop["trough_ts"]), (5, 6))
         self.assertAlmostEqual(drop["drop_share"], 0.65)
 
+    def test_same_candle_uses_close_instead_of_an_unordered_low(self):
+        drop = de.largest_drop([
+            {"timestamp": 1, "high": 100, "low": 40, "close": 95,
+             "peak_timestamp": 1, "trough_timestamp": 3599},
+            {"timestamp": 3600, "high": 96, "low": 60, "close": 65,
+             "peak_timestamp": 3600, "trough_timestamp": 7199},
+        ])
+        self.assertEqual((drop["peak_ts"], drop["trough_ts"]), (1, 7199))
+        self.assertEqual(drop["trough_price"], 60)
+
+
+class PriceHistory(unittest.TestCase):
+    def test_geckoterminal_requests_the_coin_and_charges_retries(self):
+        token = addr(99)
+        seen = {}
+
+        class Budget:
+            deadline = 10
+
+            def __init__(self):
+                self.calls = self.retries = 0
+
+            def _take(self, count, retry=False):
+                self.calls += count
+                self.retries += count if retry else 0
+
+            def _retry(self, count):
+                self._take(count, retry=True)
+
+        class Cc:
+            CHAINS = {"base": {"gt": "base"}}
+
+            @staticmethod
+            def http_json(url, deadline=None, retry_hook=None):
+                seen.update(url=url, deadline=deadline, retry_hook=retry_hook)
+                retry_hook(1)
+                return {"data": {"attributes": {"ohlcv_list": []}}}
+
+        budget = Budget()
+        de._load_price_history(
+            Cc, budget, {"chain": "base", "market": {"main_pool": addr(90)}}, token, 20_000,
+        )
+        self.assertIn("&token=" + token, seen["url"])
+        self.assertEqual((budget.calls, budget.retries), (2, 1))
+
+    def test_v2_v3_and_v4_state_decoding_respects_coin_order(self):
+        reserve_data = "0x" + f"{100:064x}{25:064x}{0:064x}"
+        v2_token0 = de._decode_pool_sample("v2", reserve_data, True, 1)
+        v2_token1 = de._decode_pool_sample("v2", reserve_data, False, 1)
+        self.assertEqual((v2_token0["price"], v2_token1["price"]), (0.25, 4.0))
+        self.assertEqual((v2_token0["coin_reserve"], v2_token1["coin_reserve"]), (100, 25))
+
+        sqrt = 2 * 2**96
+        slot0 = "0x" + f"{sqrt:064x}" + "0" * (64 * 6)
+        self.assertEqual(de._decode_pool_sample("v3", slot0, True, 1)["price"], 4.0)
+        self.assertEqual(de._decode_pool_sample("v3", slot0, False, 1)["price"], 0.25)
+
+        packed = (123 << 160) | sqrt
+        state = "0x" + f"{packed:064x}"
+        self.assertEqual(de._decode_pool_sample("v4", state, False, 1)["price"], 0.25)
+
+    def test_onchain_history_batches_hourly_state_reads_without_event_logs(self):
+        token, pool = addr(99), addr(90)
+
+        class Budget:
+            def __init__(self):
+                self.calls = 0
+                self.state = {"calls": 0}
+
+            def logs(self, *args, **kwargs):
+                raise AssertionError("event logs must not be used for price history")
+
+            def batch(self, calls):
+                self.calls += len(calls)
+                self.state["calls"] += len(calls)
+                out = []
+                for method, params in calls:
+                    if method == "eth_getBlockByNumber":
+                        block = int(params[0], 16)
+                        out.append({"timestamp": hex(1_000_000 - (1_000 - block) * 3600)})
+                    elif params[0]["data"] == "0x0902f1ac":
+                        block = int(params[1], 16)
+                        quote = 50 if block >= 950 else 100
+                        out.append("0x" + f"{100:064x}{quote:064x}{0:064x}")
+                    elif params[0]["data"] == "0x3850c7bd":
+                        out.append(None)
+                    elif params[0]["data"] == "0x0dfe1681":
+                        out.append("0x" + "0" * 24 + token[2:])
+                    else:
+                        raise AssertionError((method, params))
+                return out
+
+        budget = Budget()
+        points = de._load_onchain_price_history(
+            cc, budget,
+            {"chain": "elysium", "market": {"main_pool": pool, "pairs": [pool]}},
+            token, 1_000, 1_000_000, 3600, 1,
+        )
+        self.assertEqual(len(points), 168)
+        self.assertLessEqual(budget.calls, 510)
+        self.assertEqual(points[-1]["price"], 0.5)
+
+    def test_v4_uses_extsload_and_native_currency_order_from_current_price(self):
+        token, pool, manager = addr(1), "0x" + "ab" * 32, addr(90)
+        sqrt = 2 * 2**96
+
+        class Budget:
+            state = {"calls": 0}
+
+            def __init__(self):
+                self.calldata = []
+
+            def batch(self, calls):
+                self.state["calls"] += len(calls)
+                out = []
+                for method, params in calls:
+                    if method == "eth_getBlockByNumber":
+                        block = int(params[0], 16)
+                        out.append({"timestamp": hex(1_000_000 - (1_000 - block) * 3600)})
+                    else:
+                        self.calldata.append(params[0]["data"])
+                        out.append("0x" + f"{sqrt:064x}")
+                return out
+
+        budget = Budget()
+        old = cc.V4_POOL_MANAGERS.get("elysium")
+        cc.V4_POOL_MANAGERS["elysium"] = manager
+        try:
+            points = de._load_onchain_price_history(
+                cc, budget,
+                {"chain": "elysium", "market": {
+                    "main_pool": pool, "pairs_any": [pool],
+                    "pair_quote_tokens": {pool: addr(2)}, "pair_price_native": {pool: 0.25},
+                }},
+                token, 1_000, 1_000_000, 3600, 1,
+            )
+        finally:
+            cc.V4_POOL_MANAGERS["elysium"] = old
+        self.assertTrue(all(data.startswith("0x1e2eaeaf") for data in budget.calldata))
+        self.assertEqual(points[-1]["price"], 0.25)
+
 
 class SellerReading(unittest.TestCase):
     def test_sellers_are_aggregated_from_direct_and_router_swaps(self):
@@ -54,6 +196,15 @@ class SellerReading(unittest.TestCase):
             logs, {pool}, {router}, swap_transactions={"0xa", "0xb", "0xc"}, unit=1,
         )
         self.assertEqual(sellers, {direct: 50.0, routed: 40.0})
+
+    def test_transactions_that_add_liquidity_are_not_sellers(self):
+        pool = addr(90)
+        seller = addr(1)
+        sellers = de.aggregate_sellers(
+            [transfer(seller, pool, 30, "0xa"), transfer(seller, pool, 20, "0xb")],
+            {pool}, set(), {"0xa", "0xb"}, 1, excluded_transactions={"0xb"},
+        )
+        self.assertEqual(sellers, {seller: 30.0})
 
     def test_volume_classes_use_specific_wallet_sets_before_generic_early_buyers(self):
         creator, network, funded, early, other = [addr(i) for i in range(1, 6)]
@@ -75,6 +226,22 @@ class SellerReading(unittest.TestCase):
         self.assertEqual(classes["early_buyers"]["sold"], 15)
         self.assertEqual(classes["other"]["sold"], 25)
         self.assertEqual(classes["funded_clusters"]["seller_count"], 1)
+
+    def test_token_tax_and_busy_clusters_are_separate_and_upstream_exclusions_apply(self):
+        creator, funder, busy_wallet, token = addr(1), addr(2), addr(3), addr(99)
+        report = {
+            "address": token, "creator": creator,
+            "creator_funding": {"funder": funder}, "creator_network": {},
+            "launch": {"early_buyers": 1, "early_buyer_wallets": [busy_wallet], "funding_details": {}},
+            "clusters": [{"funder": funder, "wallets": [busy_wallet], "busy": True}],
+        }
+        classes = de.classify_sellers(
+            {funder: 10, busy_wallet: 20, token: 30}, report, excluded_upstream={funder},
+        )
+        self.assertEqual(classes["creator_network"]["sold"], 0)
+        self.assertEqual(classes["busy_clusters"]["sold"], 20)
+        self.assertEqual(classes["token_contract_tax"]["sold"], 30)
+        self.assertEqual(classes["other"]["sold"], 10)
 
 
 class Concentration(unittest.TestCase):
@@ -99,15 +266,15 @@ class LiquidityAndFlagging(unittest.TestCase):
         self.assertTrue(events[0]["creator_network"])
         self.assertFalse(events[1]["creator_network"])
 
-    def test_insider_flag_is_added_only_at_half_of_gross_sold_volume(self):
+    def test_insider_flag_needs_three_insider_sellers_half_the_volume_and_meaningful_sales(self):
         result = de.explain_from_data(
             {"drop_share": 0.60, "peak_ts": 1000, "trough_ts": 2000},
-            {addr(1): 50, addr(2): 50},
+            {addr(1): 20, addr(2): 20, addr(3): 20, addr(4): 40},
             {
                 "creator": addr(1), "creator_funding": {}, "creator_network": {},
-                "launch": {"early_buyer_wallets": []}, "clusters": [],
+                "launch": {"early_buyers": 2, "early_buyer_wallets": [addr(2), addr(3)]}, "clusters": [],
             },
-            [],
+            [], coin_reserve_at_peak=300,
         )
         self.assertEqual(result["flag"].split(":", 1)[0], "Dump by insiders")
         self.assertEqual(verdict.flag_codes([result["flag"]])[0]["code"], "DUMP_BY_INSIDERS")
@@ -118,11 +285,36 @@ class LiquidityAndFlagging(unittest.TestCase):
             {addr(1): 49, addr(2): 51},
             {
                 "creator": addr(1), "creator_funding": {}, "creator_network": {},
-                "launch": {"early_buyer_wallets": []}, "clusters": [],
+                "launch": {"early_buyers": 0, "early_buyer_wallets": []}, "clusters": [],
             },
-            [],
+            [], coin_reserve_at_peak=100,
         )
         self.assertIsNone(result["flag"])
+        self.assertIn("too few sells seen to attribute the drop", result["notes"])
+
+    def test_zero_sellers_on_a_drop_is_not_a_clean_explanation(self):
+        result = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000}, {},
+            {"creator_network": {}, "launch": {"early_buyers": 0, "early_buyer_wallets": []}, "clusters": []},
+            [], coin_reserve_at_peak=100,
+        )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["cant_check"], ["couldn't check dump sellers: no sells seen in the listed pools"])
+
+    def test_unrun_or_capped_attribution_classes_are_not_zero_percent(self):
+        report = {"creator_network": {"capped": True}, "launch": {"early_buyers": None}}
+        result = de.explain_from_data(
+            {"drop_share": 0.40, "peak_ts": 1000, "trough_ts": 2000}, {addr(8): 10}, report, [],
+            coin_reserve_at_peak=20,
+        )
+        for name in ("creator_network", "early_buyers", "funded_clusters"):
+            self.assertFalse(result["classes"][name]["checked"])
+        self.assertTrue(any("couldn't check dump seller classes" in note for note in result["cant_check"]))
+        report["dump_explainer"] = result
+        line = de.card_lines(report)[0]
+        self.assertIn("early buyers not checked", line)
+        self.assertIn("creator network not checked", line)
+        self.assertNotIn("early buyers 0%", line)
 
 
 class BoundsAndCards(unittest.TestCase):
@@ -156,16 +348,32 @@ class BoundsAndCards(unittest.TestCase):
         de.add_solana_dump_explainer(report)
         self.assertEqual(
             report["dump_explainer"]["cant_check"],
-            ["couldn't check on Solana: dump sellers"],
+            ["couldn't check dump sellers: Solana not supported yet"],
         )
         self.assertEqual(de.card_lines(report), [])
 
     def test_no_drop_is_exactly_one_line(self):
-        report = {"dump_explainer": {"status": "no_drop", "cant_check": []}}
+        report = {"dump_explainer": {
+            "status": "no_drop", "cant_check": [], "price_source": "GeckoTerminal hourly",
+        }}
         self.assertEqual(
             de.card_lines(report),
-            ["Dump explained: no drop of 30%+ in the last 7 days"],
+            ["Dump explained: no drop of 30%+ in the last 7 days (price source: GeckoTerminal hourly)"],
         )
+
+    def test_scan_preflight_counts_all_seller_and_lp_log_ranges(self):
+        report = {"chain": "hyperevm", "market": {"pairs": [addr(90)], "pairs_any": [addr(90)]}}
+        self.assertEqual(de._estimated_scan_calls(cc, report, 1, 2_500), 12)
+
+    def test_outer_boundary_catches_non_network_runtime_failures(self):
+        class Rpc:
+            batch_size = 20
+
+        for error in (http.client.HTTPException("bad reply"), ArithmeticError("bad math"), IndexError("bad row")):
+            with self.subTest(error=type(error).__name__), mock.patch.object(de, "_run_evm", side_effect=error):
+                report = self.report()
+                de.add_evm_dump_explainer(cc, Rpc(), report, addr(99), 200, 1, clock=lambda: 0)
+                self.assertEqual(len(report["dump_explainer"]["cant_check"]), 1)
 
     def test_no_drop_stage_stops_before_log_reads(self):
         class Rpc:
@@ -200,9 +408,9 @@ class BoundsAndCards(unittest.TestCase):
                 {**{addr(1): 4}, **{addr(i): 8 for i in range(2, 14)}},
                 {
                     "creator": addr(99), "creator_funding": {}, "creator_network": {},
-                    "launch": {"early_buyer_wallets": [addr(1)]}, "clusters": [],
+                    "launch": {"early_buyers": 1, "early_buyer_wallets": [addr(1)]}, "clusters": [],
                 },
-                [],
+                [], coin_reserve_at_peak=100,
             )
         }
         lines = de.card_lines(report)

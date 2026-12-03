@@ -136,7 +136,7 @@ def _rpc_settings(chain):
     batch = cfg.get("keyed_batch", cfg.get("batch", 20)) if keyed else cfg.get("batch", 20)
     chunk = max(int(os.environ.get("LAUNCH_CHECK_CHUNK", chunk)), 1)
     workers = max(int(os.environ.get("LAUNCH_CHECK_WORKERS", workers)), 1)
-    default_inflight = 8 if keyed else workers
+    default_inflight = 5 if keyed else workers
     max_inflight = max(int(os.environ.get("LAUNCH_CHECK_MAX_INFLIGHT", default_inflight)), 2)
     return {"url": url, "chunk": chunk, "workers": workers, "batch": batch,
             "rps": None if custom_url else cfg.get("rps"), "max_inflight": max_inflight}
@@ -1322,6 +1322,42 @@ def _creator_history_stage(rpc, report, addr, t0, launch_ts, head):
     )
 
 
+def _serial_stage(rpc, report, addr, t0, head, run_serial, deep):
+    import serial_launcher as serial_checks
+
+    local = copy.deepcopy(report)
+    if not run_serial:
+        local["serial"] = {
+            "sources": [], "siblings_7d": 0, "siblings_30d": 0, "examples": [],
+            "traced": 0, "total": 0, "partial": True, "provider": "skipped", "cached": 0,
+            "malformed": 0, "error": "serial-launcher skipped (--no-serial)",
+        }
+        return _isolated_stage_result(
+            list(report.get("extra_flags") or []), list(report.get("notes") or []), local,
+            ["couldn't check: serial-launcher skipped (--no-serial)"],
+        )
+    cant = serial_checks.check(
+        sys.modules[__name__], rpc, local, addr, t0, head, deep=deep,
+    )
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local, cant,
+    )
+
+
+def _creator_network_stage(rpc, report, addr, head, unit, total):
+    import creator_network as creator_network_checks
+
+    local = copy.deepcopy(report)
+    if "creator_network" not in local:
+        creator_network_checks.add_evm_creator_network(
+            sys.modules[__name__], rpc, local, addr, head, unit, total, native_unit=10**18,
+        )
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local,
+        (local.get("creator_network") or {}).get("cant_check") or [],
+    )
+
+
 def _contract_stage(rpc, report, addr, total_raw):
     import contract_traps
 
@@ -1380,14 +1416,14 @@ def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history):
 
 class _PrestartedEvmStages:
     def __init__(self, report, rpc, addr, unit, total, t0, launch_ts, head, lp_history,
-                 wall_started, early_callback):
+                 wall_started, early_callback, run_creator_history, run_serial, deep):
         self.report = report
         self.rpc = rpc
         self.addr = addr
         self.wall_started = wall_started
         self.early_callback = early_callback
         self.base = copy.deepcopy(report)
-        self.executor = ThreadPoolExecutor(max_workers=4)
+        self.executor = ThreadPoolExecutor(max_workers=6)
         self.v4_pool_manager = None
         self.futures = {
             "contract_traps": self.executor.submit(
@@ -1396,7 +1432,22 @@ class _PrestartedEvmStages:
             ),
             "creator_history": self.executor.submit(
                 _timed_stage, rpc, "creator_history",
-                lambda: _creator_history_stage(rpc, self.base, addr, t0, launch_ts, head),
+                lambda: (
+                    _creator_history_stage(rpc, self.base, addr, t0, launch_ts, head)
+                    if run_creator_history else
+                    _isolated_stage_result(
+                        list(self.base.get("extra_flags") or []),
+                        list(self.base.get("notes") or []), copy.deepcopy(self.base),
+                    )
+                ),
+            ),
+            "serial_launcher": self.executor.submit(
+                _timed_stage, rpc, "serial_launcher",
+                lambda: _serial_stage(rpc, self.base, addr, t0, head, run_serial, deep),
+            ),
+            "creator_network": self.executor.submit(
+                _timed_stage, rpc, "creator_network",
+                lambda: _creator_network_stage(rpc, self.base, addr, head, unit, total),
             ),
         }
 
@@ -1443,6 +1494,12 @@ class _PrestartedEvmStages:
 
     def creator_history_outcome(self):
         return self.futures["creator_history"].result()
+
+    def serial_launcher_outcome(self):
+        return self.futures["serial_launcher"].result()
+
+    def creator_network_outcome(self):
+        return self.futures["creator_network"].result()
 
     def shutdown(self):
         self.executor.shutdown(wait=True)
@@ -1585,7 +1642,7 @@ def check(addr, chain=None, any_age=False, serial=True, deep=False, early_callba
 
     prestarted = _PrestartedEvmStages(
         r, rpc, addr, unit, total, t0, t0_ts, head, not old,
-        timer.wall_started, early_callback,
+        timer.wall_started, early_callback, True, serial, deep,
     )
     win = int(LAUNCH_WINDOW_S / bt)
     timer.stage("transfer_log_fetch")
@@ -1941,8 +1998,6 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,
            timer=None, launch_ts=None, run_creator_history=False, run_serial=True, deep=False,
            early_callback=None, post_early_stage=None, prestarted=None):
-    import creator as creator_checks
-    import creator_network as creator_network_checks
     import dump_explainer as dump_checks
     import serial_launcher as serial_checks
 
@@ -2040,27 +2095,12 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         return _timed_stage(rpc, name, stage)
 
     def creator_history_stage():
-        local = copy.deepcopy(r)
-        cant = []
         if run_creator_history:
-            cant = creator_checks.add_evm_creator_history(
-                sys.modules[__name__], rpc, local, addr, t0, launch_ts, head,
-            )
-        return stage_result(local, cant)
+            return _creator_history_stage(rpc, r, addr, t0, launch_ts, head)
+        return stage_result(copy.deepcopy(r))
 
     def serial_stage():
-        local = copy.deepcopy(r)
-        if not run_serial:
-            local["serial"] = {
-                "sources": [], "siblings_7d": 0, "siblings_30d": 0, "examples": [],
-                "traced": 0, "total": 0, "partial": True, "provider": "skipped", "cached": 0,
-                "malformed": 0, "error": "serial-launcher skipped (--no-serial)",
-            }
-            return stage_result(local, ["couldn't check: serial-launcher skipped (--no-serial)"])
-        cant = serial_checks.check(
-            sys.modules[__name__], rpc, local, addr, t0, head, deep=deep,
-        )
-        return stage_result(local, cant)
+        return _serial_stage(rpc, r, addr, t0, head, run_serial, deep)
 
     network_ready = threading.Event()
     network_value = {}
@@ -2081,12 +2121,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
 
     def creator_network_stage():
         try:
-            local = copy.deepcopy(r)
-            if "creator_network" not in local:
-                creator_network_checks.add_evm_creator_network(
-                    sys.modules[__name__], rpc, local, addr, head, unit, total, native_unit=10**18,
-                )
-            value = stage_result(local, (local.get("creator_network") or {}).get("cant_check") or [])
+            value = _creator_network_stage(rpc, r, addr, head, unit, total)
             network_value["result"] = value
             return value
         finally:
@@ -2096,9 +2131,12 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         local = copy.deepcopy(r)
 
         def add_deep_context(report):
-            network_ready.wait()
+            if prestarted is not None:
+                network = prestarted.creator_network_outcome().get("value")
+            else:
+                network_ready.wait()
+                network = network_value.get("result")
             post_early_ready.wait()
-            network = network_value.get("result")
             if network:
                 report["creator_network"] = copy.deepcopy(
                     network["report"].get("creator_network")
@@ -2188,14 +2226,14 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         deep_stages.append(("funder_tracing", lambda: timed_stage("funder_tracing", funder_stage)))
     if prestarted is None:
         deep_stages.append(("creator_history", lambda: timed_stage("creator_history", creator_history_stage)))
-    deep_stages += [
-        ("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)),
-        ("creator_network", lambda: timed_stage("creator_network", creator_network_stage)),
-        ("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)),
-    ]
+        deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
+        deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
+    deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
     deep_outcomes = run_parallel_stages(deep_stages, max_workers=len(deep_stages))
     if prestarted is not None:
         deep_outcomes["creator_history"] = prestarted.creator_history_outcome()
+        deep_outcomes["serial_launcher"] = prestarted.serial_launcher_outcome()
+        deep_outcomes["creator_network"] = prestarted.creator_network_outcome()
         prestarted.shutdown()
     stage_outcomes = {
         "creator_history": deep_outcomes["creator_history"],

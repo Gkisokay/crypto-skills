@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -92,12 +93,61 @@ def _save_cache(path, cache):
             pass
 
 
+def _is_rate_limited(error):
+    if isinstance(error, urllib.error.HTTPError) and error.code == 429:
+        return True
+    message = str(error).lower()
+    return any(term in message for term in (
+        "rate limit", "rate-limit", "too many requests", "throttl", "429", "-32005",
+    ))
+
+
+def _retry_rate_limited(operation, stop):
+    attempt = 0
+    while True:
+        _remaining(stop)
+        try:
+            return operation()
+        except (OSError, RuntimeError) as error:
+            if not _is_rate_limited(error):
+                raise
+            left = _remaining(stop)
+            wait = min(0.25 * (2 ** min(attempt, 3)), 2.0, left)
+            attempt += 1
+            if wait > 0:
+                time.sleep(wait)
+
+
 def _fetch(fetch_json, url, stop):
-    _remaining(stop)
-    try:
-        return fetch_json(url, deadline=stop)
-    except TypeError:
-        return fetch_json(url)
+    def fetch():
+        try:
+            return fetch_json(url, deadline=stop)
+        except TypeError:
+            return fetch_json(url)
+
+    return _retry_rate_limited(fetch, stop)
+
+
+def _rpc_batch(rpc, calls, stop):
+    return _retry_rate_limited(lambda: rpc.batch(calls, deadline=stop), stop)
+
+
+def _rpc_call(rpc, method, params, stop):
+    return _retry_rate_limited(lambda: rpc.call(method, params, deadline=stop), stop)
+
+
+def _rpc_call_once(rpc, method, params, stop):
+    return _retry_rate_limited(lambda: rpc.call_once(method, params, deadline=stop), stop)
+
+
+def _first_funder(cc, rpc, wallet, block, block_time_s, stop):
+    return _retry_rate_limited(
+        lambda: cc.first_funder(
+            rpc, wallet, block, block, block_time_s,
+            budget_s=_remaining(stop), lookback_days=30,
+        ),
+        stop,
+    )
 
 
 def _created(value):
@@ -170,9 +220,10 @@ def _eligible_sources(cc, rpc, r, stop):
     }
     need = [source for source in candidates if source not in known and source not in nonce_by]
     if need:
-        values = rpc.batch(
+        values = _rpc_batch(
+            rpc,
             [("eth_getTransactionCount", [source, "latest"]) for source in need],
-            deadline=stop,
+            stop,
         )
         nonce_by.update((source, int(value, 16)) for source, value in zip(need, values))
     for source in candidates:
@@ -246,9 +297,10 @@ def _block_times(rpc, blocks, stop):
     unique = sorted(set(blocks))
     if not unique:
         return {}
-    rows = rpc.batch(
+    rows = _rpc_batch(
+        rpc,
         [("eth_getBlockByNumber", [hex(block), False]) for block in unique],
-        deadline=stop,
+        stop,
     )
     return {
         block: int((row or {}).get("timestamp", "0x0"), 16)
@@ -385,18 +437,12 @@ def _agora_candidates(fetch_json, now, stop):
 
 
 def _creator_funding(cc, rpc, creator, block, block_time_s, stop):
-    first = cc.first_funder(
-        rpc, creator, block, block, block_time_s,
-        budget_s=_remaining(stop), lookback_days=30,
-    )
+    first = _first_funder(cc, rpc, creator, block, block_time_s, stop)
     hop1 = ((first or {}).get("funder") or "").lower() or None
     hop2 = None
     if hop1 and hop1.startswith("0x"):
         second_block = max(((first or {}).get("block") or block) - 1, 1)
-        second = cc.first_funder(
-            rpc, hop1, second_block, second_block, block_time_s,
-            budget_s=_remaining(stop), lookback_days=30,
-        )
+        second = _first_funder(cc, rpc, hop1, second_block, block_time_s, stop)
         hop2 = ((second or {}).get("funder") or "").lower() or None
     return {"hop1": hop1, "hop2": hop2, "how": (first or {}).get("how")}
 
@@ -416,9 +462,8 @@ def _ensure_source_hops(cc, rpc, r, launch_block, stop):
         lookups = int(r.pop("_creator_funding_lookups", 0) or 0)
         try:
             if not funding.get("funder") and lookups < 2:
-                first = cc.first_funder(
-                    rpc, creator, block, block, block_time_s,
-                    budget_s=_remaining(source_stop), lookback_days=30,
+                first = _first_funder(
+                    cc, rpc, creator, block, block_time_s, source_stop,
                 )
                 lookups += 1
                 if first:
@@ -430,9 +475,8 @@ def _ensure_source_hops(cc, rpc, r, launch_block, stop):
             hop1 = funding.get("funder")
             if hop1 and hop1.startswith("0x") and not funding.get("funder_of_funder") and lookups < 2:
                 second_block = max((funding.get("block") or block) - 1, 1)
-                second = cc.first_funder(
-                    rpc, hop1, second_block, second_block, block_time_s,
-                    budget_s=_remaining(source_stop), lookback_days=30,
+                second = _first_funder(
+                    cc, rpc, hop1, second_block, block_time_s, source_stop,
                 )
                 if second:
                     funding["funder_of_funder"] = second.get("funder")
@@ -615,10 +659,9 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
         outgoing_count = 0
         first_source = serial["sources"][0]
         remaining = SERIAL_OUTGOING_CAP
-        traces = rpc.call_once(
-            "trace_filter",
-            [dict(window, fromAddress=[first_source], count=remaining)],
-            deadline=stop,
+        traces = _rpc_call_once(
+            rpc, "trace_filter",
+            [dict(window, fromAddress=[first_source], count=remaining)], stop,
         )
         traces = list(traces or [])[:SERIAL_OUTGOING_CAP]
         source_pages = [(first_source, traces)]
@@ -628,10 +671,9 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
             if remaining <= 0:
                 serial["partial"] = True
                 break
-            rows = rpc.call(
-                "trace_filter",
-                [dict(window, fromAddress=[source], count=remaining)],
-                deadline=stop,
+            rows = _rpc_call(
+                rpc, "trace_filter",
+                [dict(window, fromAddress=[source], count=remaining)], stop,
             )
             rows = list(rows or [])[:remaining]
             outgoing_count += len(rows)
@@ -659,10 +701,9 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
             if time.monotonic() >= stop:
                 serial["partial"] = True
                 break
-            rows = rpc.call(
-                "trace_filter",
-                [dict(window, fromAddress=[recipient], count=SERIAL_OUTGOING_CAP)],
-                deadline=stop,
+            rows = _rpc_call(
+                rpc, "trace_filter",
+                [dict(window, fromAddress=[recipient], count=SERIAL_OUTGOING_CAP)], stop,
             )
             serial["traced"] += 1
             for trace in rows or []:
@@ -697,7 +738,7 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
                 ("eth_call", [{"to": address, "data": SYMBOL}, "latest"]),
                 ("eth_call", [{"to": address, "data": TOKEN0}, "latest"]),
             ])
-        answers = rpc.batch(calls, deadline=stop) if calls else []
+        answers = _rpc_batch(rpc, calls, stop) if calls else []
         block_times = _block_times(rpc, [row["block"] for row in created.values() if row["block"]], stop)
         for i, address in enumerate(addresses):
             total_supply, symbol_data, token0 = answers[i * 3:i * 3 + 3]

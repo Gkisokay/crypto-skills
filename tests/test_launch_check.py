@@ -1,4 +1,5 @@
 import collections
+import contextlib
 import atexit
 import sys
 import unittest
@@ -209,6 +210,74 @@ class ParallelStages(unittest.TestCase):
         ])
         self.assertIsInstance(results["bad"], RuntimeError)
         self.assertEqual(results["good"], {"value": 2})
+
+    def test_prestarted_creator_stage_results_match_later_direct_order(self):
+        import contract_traps
+        import creator
+        import creator_network
+        import serial_launcher
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def stage_counts(self, name):
+                return 0, 0
+
+            def account_stage(self, name):
+                return contextlib.nullcontext()
+
+        report = {
+            "address": CREATOR,
+            "chain": "base",
+            "creator": CREATOR,
+            "launch": {"block": 10, "ts": 100, "block_time_s": 1.0},
+            "market": {"pairs": [], "pairs_any": [], "pair_liquidity": {}},
+            "notes": ["base note"],
+            "extra_flags": ["base flag"],
+        }
+        rpc = FakeRpc()
+
+        def history(cc_module, rpc, local, *args):
+            local["extra_flags"].append("history flag")
+            local["notes"].append("history note")
+            return ["history unavailable"]
+
+        def serial(cc_module, rpc, local, *args, **kwargs):
+            local["serial"] = {"provider": "fake", "partial": False}
+            local["extra_flags"].append("serial flag")
+            local["notes"].append("serial note")
+            return ["serial unavailable"]
+
+        def network(cc_module, rpc, local, *args, **kwargs):
+            local["creator_network"] = {"cant_check": ["network unavailable"]}
+            local["extra_flags"].append("network flag")
+            local["notes"].append("network note")
+
+        with mock.patch.object(creator, "add_evm_creator_history", side_effect=history), \
+                mock.patch.object(serial_launcher, "check", side_effect=serial), \
+                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=network), \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
+                mock.patch.object(cc, "lp_control", return_value=([], [])), \
+                mock.patch.object(cc, "lp_control_v4", return_value=([], [])), \
+                mock.patch.object(cc, "liquidity_pulls", return_value=[]):
+            prestarted = cc._PrestartedEvmStages(
+                report, rpc, CREATOR, 1, 1, 10, 100, 20, True,
+                time.monotonic(), None, True, True, False,
+            )
+            prestarted_values = {
+                "creator_history": prestarted.creator_history_outcome()["value"],
+                "serial_launcher": prestarted.serial_launcher_outcome()["value"],
+                "creator_network": prestarted.creator_network_outcome()["value"],
+            }
+            prestarted.shutdown()
+            direct_values = {
+                "creator_history": cc._creator_history_stage(rpc, report, CREATOR, 10, 100, 20),
+                "serial_launcher": cc._serial_stage(rpc, report, CREATOR, 10, 20, True, False),
+                "creator_network": cc._creator_network_stage(rpc, report, CREATOR, 20, 1, 1),
+            }
+
+        self.assertEqual(prestarted_values, direct_values)
 
 
 class EarlyVerdict(unittest.TestCase):
@@ -973,11 +1042,15 @@ class AnyAge(unittest.TestCase):
                             for n in r["notes"]), r["notes"])
         self.assertEqual(len(self.serial_calls), 1)
 
-    def test_creator_history_lp_and_traps_start_by_the_full_transfer_fetch(self):
+    def test_creator_only_and_cheap_stages_start_before_full_transfer_fetch_finishes(self):
         import contract_traps
         import creator
+        import creator_network
+        import serial_launcher
 
         history_started = threading.Event()
+        serial_started = threading.Event()
+        network_started = threading.Event()
         lp_started = threading.Event()
         pulls_started = threading.Event()
         traps_started = threading.Event()
@@ -990,6 +1063,8 @@ class AnyAge(unittest.TestCase):
                 if flt.get("topics") == [cc.TRANSFER] and cap == cc.MAX_LOGS:
                     fetch_started.set()
                     self_test.assertTrue(history_started.wait(0.5))
+                    self_test.assertTrue(serial_started.wait(0.5))
+                    self_test.assertTrue(network_started.wait(0.5))
                     self_test.assertTrue(lp_started.wait(0.5))
                     self_test.assertTrue(pulls_started.wait(0.5))
                     self_test.assertTrue(traps_started.wait(0.5))
@@ -1008,6 +1083,8 @@ class AnyAge(unittest.TestCase):
             return [], []
 
         creator.add_evm_creator_history = history
+        serial_launcher.check = lambda *args, **kwargs: serial_started.set() or []
+        creator_network.add_evm_creator_network = lambda *args, **kwargs: network_started.set() or {}
         cc.lp_control = lp
         cc.liquidity_pulls = lambda *args, **kwargs: pulls_started.set() or []
         contract_traps.check_contract_traps = lambda *args, **kwargs: traps_started.set() or {}
@@ -1785,12 +1862,12 @@ class ChainChunks(unittest.TestCase):
             settings = cc._rpc_settings("elysium")
         self.assertEqual((settings["chunk"], settings["workers"], settings["batch"]), (321, 3, 20))
 
-    def test_keyed_rpc_defaults_to_eight_inflight_and_env_overrides_it(self):
+    def test_keyed_rpc_defaults_to_five_inflight_and_env_overrides_it(self):
         with mock.patch.dict(os.environ, {"RPC_ELYSIUM": "https://keyed.example"}, clear=True):
-            self.assertEqual(cc._rpc_settings("elysium")["max_inflight"], 8)
-        env = {"RPC_ELYSIUM": "https://keyed.example", "LAUNCH_CHECK_MAX_INFLIGHT": "5"}
-        with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(cc._rpc_settings("elysium")["max_inflight"], 5)
+        env = {"RPC_ELYSIUM": "https://keyed.example", "LAUNCH_CHECK_MAX_INFLIGHT": "3"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(cc._rpc_settings("elysium")["max_inflight"], 3)
 
 
 class Solana(unittest.TestCase):

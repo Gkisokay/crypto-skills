@@ -376,6 +376,40 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(cant)
         self.assertIn("couldn't check", sl.card_lines(r)[0])
 
+    def test_rate_limited_http_and_rpc_replies_are_retried_within_budget(self):
+        http_attempts = 0
+
+        def fetch(url, deadline=None):
+            nonlocal http_attempts
+            http_attempts += 1
+            if http_attempts <= 2:
+                raise cc.urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            return {"tokens": []}
+
+        class RateLimitedRpc(AgoraRpc):
+            def __init__(self, now):
+                super().__init__(now)
+                self.rate_limits = 0
+
+            def batch(self, calls, deadline=None):
+                if self.rate_limits < 2:
+                    self.rate_limits += 1
+                    raise RuntimeError("batch kept failing: rate limited (429)")
+                return super().batch(calls, deadline)
+
+        rpc = RateLimitedRpc(self.NOW)
+        r = self.report()
+        with mock.patch.object(sl.time, "sleep", return_value=None):
+            cant = sl.check(
+                cc, rpc, r, self.TOKEN, 1000, 1100, now=self.NOW,
+                fetch_json=fetch, max_seconds=2,
+            )
+
+        self.assertEqual(cant, [])
+        self.assertEqual(rpc.rate_limits, 2)
+        self.assertGreater(http_attempts, 2)
+        self.assertNotIn("error", r["serial"])
+
     def test_sibling_records_and_flag_name_the_exact_matching_source(self):
         funders = {
             addr(150 + i): {"funder": self.CLUSTER, "how": "direct native transfer", "block": 800}

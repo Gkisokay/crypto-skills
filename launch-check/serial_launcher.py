@@ -580,8 +580,11 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
             token_cached = cache["tokens"].get(row["address"]) or {}
             creator = (token_cached.get("creator") or "").lower()
             if not creator:
-                detail = _fetch(fetch_json, AGORA_TOKEN.format(address=row["address"]), stop)
-                creator = _detail_creator(detail)
+                try:
+                    detail = _fetch(fetch_json, AGORA_TOKEN.format(address=row["address"]), stop)
+                    creator = _detail_creator(detail)
+                except (TimeoutError, OSError):
+                    creator = ""
             return row, token_cached, creator
 
         with ThreadPoolExecutor(max_workers=workers) as executor:

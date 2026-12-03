@@ -11,8 +11,8 @@ class Rule:
 
 
 # Ordered rows: add one row for each new flag family.
-# Severity groups (1 highest): liquidity pulled/can pull; honeypot/sell blocked; launch clusters,
-# insider dumps and wallet farms; taxes/mint/freeze; rest. Same-severity launch priority is in primary_flag.
+# Severity order (1 highest): liquidity pulled/can pull; honeypot/sell blocked; snipers, BUNDLE,
+# SERIAL_NET, CREATOR_FEES_TO_FUNDERS, SELF_SEED, BUSY_CLUSTER, insider dumps and wallet farms; taxes/mint/freeze; rest.
 RULES = [
     Rule("LP_PULLED", r"^liquidity pulled\b", 1, "liquidity was pulled from a pool"),
     Rule("LP_CAN_PULL", r"^liquidity can be pulled\b", 1, "one wallet can remove most pool liquidity"),
@@ -78,7 +78,7 @@ def primary_flag(flags):
         return {"code": "NONE", "severity": None, "text": "", "verdict": ""}
 
     best = None
-    launch_priority = {"SELF_SEED": 0, "BUNDLE": 1, "SERIAL_NET": 2, "CREATOR_FEES_TO_FUNDERS": 3}
+    launch_priority = {"BUNDLE": 0, "SERIAL_NET": 1, "CREATOR_FEES_TO_FUNDERS": 2}
     for i, text in enumerate(flags):
         rule = _classify(text)
         if rule is None:

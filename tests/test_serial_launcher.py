@@ -586,6 +586,36 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_one_creator_detail_timeout_keeps_other_resolved_creators(self):
+        launches = self.launches(3)
+        creators = {row["address"]: addr(150 + i) for i, row in enumerate(launches)}
+        funders = {
+            creators[launches[0]["address"]]: {"funder": self.HOP1, "how": "native transfer", "block": 800},
+            creators[launches[2]["address"]]: {"funder": self.HOP1, "how": "native transfer", "block": 800},
+        }
+
+        def first_funder(rpc, wallet, t0, end, bt, **kwargs):
+            return funders.get(wallet)
+
+        def fetch(url, deadline=None):
+            if "/api/tokens?" in url:
+                return {"tokens": launches}
+            token = url.split("/api/tokens/", 1)[1].split("?", 1)[0].lower()
+            if token == launches[1]["address"]:
+                raise TimeoutError("fixture timeout")
+            return {"creator": creators[token]}
+
+        cc.first_funder = first_funder
+        report = self.report()
+        sl.check(
+            cc, AgoraRpc(self.NOW), report, self.TOKEN, 1000, 1100,
+            now=self.NOW, fetch_json=fetch,
+        )
+
+        self.assertTrue(report["serial"]["partial"])
+        self.assertEqual(report["serial"]["traced"], 2)
+        self.assertEqual(report["serial"]["malformed"], 1)
+
     def test_chain_specific_cache_paths_under_override(self):
         self.assertEqual(sl.cache_path("base"), Path(self.temp.name) / "serial-base.json")
         self.assertEqual(sl.cache_path("elysium"), Path(self.temp.name) / "serial-elysium.json")

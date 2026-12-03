@@ -62,6 +62,14 @@ history, so it takes minutes; the liquidity checks stay skipped. When DexScreene
 contract-trap checks still run. The old `--any-age` flag is still accepted but is no longer needed. Solana always
 scans its capped launch window, including liquidity-pull checks, so `--quick` does not change the Solana path.
 
+Independent EVM stages run in parallel once their inputs are ready. Creator history and serial-launcher each have a
+45-second default limit; `--deep` raises serial-launcher to 120 seconds and `--no-serial` skips it with an explicit
+couldn't-check line. While deeper checks run, the CLI prints an `Early look (LP + contract only)` line that never
+claims the whole coin has no red flags; the final report recomputes the full verdict after bundles, early buyers,
+holder patterns and the funder-dependent stages finish. `--timings` prints per-stage wall time, RPC calls and rate
+limits. Holder replay streams balances as log chunks arrive, retaining full entries only for the launch window plus
+300 seconds and the latest 24 hours. Its cap is 150,000 transfers on public RPCs and 500,000 with a keyed endpoint.
+
 It will never tell you a coin is "safe". The best it can say is that these checks found no red flags.
 
 ### What it doesn't check (yet)
@@ -154,11 +162,14 @@ mkdir -p ~/.claude/skills && cp -R launch-check cluster-map ~/.claude/skills/
 python3 launch-check/launch_check.py <address>
 python3 launch-check/launch_check.py <address> --chain base
 python3 launch-check/launch_check.py <address> --quick       # older EVM coin with a known age: skip slow history checks
+python3 launch-check/launch_check.py <address> --timings     # print stage timing and RPC-call counts
+python3 launch-check/launch_check.py <address> --deep        # serial-launcher: up to 120 s instead of 45 s
+python3 launch-check/launch_check.py <address> --no-serial   # skip serial-launcher and report the omission
 python3 -m unittest discover -s tests -q
 ```
 
 A check takes from seconds to about two minutes on Base and one to three minutes on Robinhood Chain; Elysium's
-serial-launcher step can add up to ~2 minutes. On an
+serial-launcher step uses the same 45-second default limit (120 seconds with `--deep`). On an
 older EVM coin, the launch, creator, funder and holder checks run automatically and take minutes; the liquidity
 checks stay skipped. Use `--quick` to skip the slow launch-history checks when DexScreener provides the coin's age.
 On Solana, `--quick` has no effect.

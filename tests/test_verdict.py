@@ -59,14 +59,6 @@ class VerdictRules(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(verdict.primary_flag([flag])["code"], code)
 
-    def test_self_seed_stays_the_main_risk_when_bundle_was_found_first(self):
-        bundle = "Likely bundle: 6 wallets bought 43.0% of supply within 4 s of trading opening."
-        self_seed = (
-            "The creator's funder also funded 8 of 12 first-window buyers "
-            "(self-seeding: the launch crowd was paid by the creator's side)."
-        )
-        self.assertEqual(verdict.primary_flag([bundle, self_seed])["code"], "SELF_SEED")
-
     def test_creator_pull_stays_ahead_of_serial_launcher(self):
         serial_flag = ("Serial launcher: the creator's funding source also funded the creators of 4 other tokens "
                        "in 30 d (3 in 7 d), e.g. ONE, TWO, THREE")

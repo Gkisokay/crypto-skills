@@ -26,13 +26,20 @@ python3 <this skill's folder>/launch_check.py <address>            # chain auto-
 python3 <this skill's folder>/launch_check.py <address> --chain base
 python3 <this skill's folder>/launch_check.py <address> --json      # full data, for follow-up questions
 python3 <this skill's folder>/launch_check.py <address> --quick     # older EVM coin with a known age: skip slow history
+python3 <this skill's folder>/launch_check.py <address> --timings   # stage wall times, RPC calls and rate limits
+python3 <this skill's folder>/launch_check.py <address> --deep      # give serial-launcher up to 120 s instead of 45 s
+python3 <this skill's folder>/launch_check.py <address> --no-serial # skip serial-launcher and report that omission
 python3 -m unittest discover -s tests -q                            # from repo root, runs all tests
 ```
 
 It takes from a few seconds to about two minutes on Base and from one to several minutes on other chains or busy
-tokens; Elysium's serial-launcher step can add up to ~2 minutes. Tell the user it's
-running. It sends the token address and the wallet addresses it looks up to DexScreener, GeckoTerminal and the
-chain's RPC endpoint; say so if the user asks what is shared.
+tokens. Creator history and serial-launcher each stop after 45 seconds by default; `--deep` gives serial-launcher
+up to 120 seconds, and `--no-serial` skips it. Independent EVM work (transfer replay, creator history, LP/contract
+checks, then the funder-dependent serial/creator-network/dump stages) overlaps where its inputs allow. The CLI can
+therefore print `Early look (LP + contract only): ...` while deeper checks continue; this is not the full verdict,
+which is recomputed for the final report. `--timings` prints stage wall time, RPC-call and rate-limit counts. Tell the
+user it's running. It sends the token address and the wallet addresses it looks up to DexScreener, GeckoTerminal and
+the chain's RPC endpoint; say so if the user asks what is shared.
 
 launch-check is built for coins in their first 7 days. On older EVM coins the CLI automatically reads the whole
 history and runs the launch, creator, funder and holder checks, so it takes minutes; say so before running it. The
@@ -41,8 +48,10 @@ provides the coin's age, add `--quick` to skip those slow history checks; supply
 holder-summary/pattern, copycat and contract-trap checks still run. In code, `check(address, chain)` keeps the quick
 behavior, `any_age=None` is automatic and `any_age=True` explicitly runs the full checks. The old `--any-age` flag
 is still accepted but is no longer needed. Solana always scans its capped launch window, including liquidity-pull
-checks, so `--quick` does not change the Solana path. On a coin with more than 150,000 transfers the holder list
-still falls back to the summary.
+checks, so `--quick` does not change the Solana path. Holder balances are replayed as transfer chunks arrive; only
+the launch window (plus 300 seconds) and the latest 24 hours of full transfer entries are retained. The replay cap
+is 150,000 transfers on public RPCs and 500,000 when a keyed `RPC_<CHAIN>` endpoint or applicable PublicNode token is
+configured; above the cap the holder list falls back to the summary.
 
 If the script exits with an error line instead of a report, show the user that line and what it suggests. An error
 is not a result: do not say or imply anything about the coin from a failed run. If the address isn't listed on

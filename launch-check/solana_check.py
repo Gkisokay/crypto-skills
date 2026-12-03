@@ -253,7 +253,7 @@ def handoff_flags(sender, bought, handoffs, hand_times, total, holds):
     return [text + f"; the receivers hold {hold_now:.1%} now."]
 
 
-def check_solana(cc, mint, m):
+def check_solana(cc, mint, m, timings=None, wall_started=None):
     rpc = cc.Rpc(rpc_url(), 0, WORKERS, 1, rps=None if os.environ.get("RPC_SOLANA") else 9)  # Helius free: 10 req/s
     wallet_pages = {}
 
@@ -265,7 +265,10 @@ def check_solana(cc, mint, m):
             return wallet_pages[params[0]]
         return rpc.call(method, params)
 
-    r = {"address": mint, "chain": "solana", "market": m, "notes": [], "extra_flags": []}
+    r = {"address": mint, "chain": "solana", "market": m, "notes": [], "extra_flags": [],
+         "timings": timings if timings is not None else {}}
+    timer = cc.StageTimer(r, rpc, start_time=wall_started)
+    timer.stage("token_info")
     if "helius" not in rpc.url and "RPC_SOLANA" not in os.environ:
         r["notes"].append("Using Solana's public RPC, which rate-limits fast; set HELIUS_API_KEY (free at helius.dev) for reliable checks.")
 
@@ -280,6 +283,7 @@ def check_solana(cc, mint, m):
         raise SystemExit(f"{mint} reports a total supply of 0; there is nothing to check.")
     r["symbol"] = m["symbol"] if m else mint[:6]
     r["supply"] = {"total": total, "burned": 0.0, "real_fdv": cc.real_fdv(m["price"], total, 0) if m and m["price"] else None}
+    timer.stage("contract_traps")
     trap_flags, trap_notes, trap_cant_check = solana_traps.mint_trap_findings(acct)
     r["extra_flags"].extend(trap_flags)
     r["notes"].extend(trap_notes)
@@ -288,6 +292,7 @@ def check_solana(cc, mint, m):
     pools = set((m or {}).get("pairs_any") or [])
 
     # creation: oldest signatures via Helius fast path, else walk backwards to oldest
+    timer.stage("launch_history")
     sigs, capped = launch_sigs(call, rpc.url, mint, cc.LAUNCH_WINDOW_S)
     if capped:
         r["notes"].append(f"More than {MAX_SIG_PAGES * 1000:,} transactions, so the launch wasn't reached; launch checks skipped.")
@@ -302,6 +307,7 @@ def check_solana(cc, mint, m):
         t0, slot0 = first["blockTime"], first["slot"]
         r["creator"] = creator
         r["launch"] = {"block": slot0, "ts": t0, "creator": creator, "block_time_s": 0.4}
+        timer.stage("launch_window_early_buyers")
         in_window = [s for s in sigs if (s.get("blockTime") or t0) <= t0 + cc.LAUNCH_WINDOW_S]
         if len(in_window) > MAX_EARLY_TXS:  # a busy launch: say how much of the window was actually read
             r["launch"]["window_s"] = max((in_window[MAX_EARLY_TXS - 1].get("blockTime") or t0) - t0, 1)
@@ -321,6 +327,7 @@ def check_solana(cc, mint, m):
         # the most early buyers held at once; per-wallet peaks can sum higher when tokens are resold in the window
         r["launch"]["early_bought_share"] = peak_held / launch_total if launch_total else 0
         buys = {w: (bought[w], first_ts.get(w, t0)) for w in people if bought.get(w, 0) > 0}
+        timer.stage("bundles")
         profiled, capped = snipers.profile_wallets_by_take({w: bought[w] for w in people}, max_wallets=snipers.MAX_PROFILED_WALLETS)
         profiles = snipers.solana_wallet_profiles(call, profiled, t0)
         if capped:
@@ -347,10 +354,12 @@ def check_solana(cc, mint, m):
         for s in fan:
             r["extra_flags"] += handoff_flags(s, bought, handoffs, hand_times, launch_total, holds)
         people_by_size = sorted(people, key=lambda w: bought[w], reverse=True)
+        timer.stage("funder_tracing")
         sends, unresolved = first_funders(call, people_by_size[:MAX_WALLETS])
         r["launch"]["funding_method"] = "each early buyer's first transaction (who paid for it)"
         if unresolved:
             r["notes"].append(f"{unresolved} early buyers aren't fresh wallets (1,000+ past transactions), so their funding wasn't traced.")
+        timer.stage("clusters")
         cl = cc.funder_clusters(sends, creator)
         busy = {f: len(call("getSignaturesForAddress", [f, {"limit": 1000}])) >= 1000 for f in cl if f != creator}
         r["clusters"] = []
@@ -367,6 +376,7 @@ def check_solana(cc, mint, m):
                                   "held_share": held / launch_total if launch_total else 0})
         r["creator_share"] = holding(call, creator, mint) / total
         bundle_wallets = sorted({w for g in groups for w in g.get("wallets", [])})
+        timer.stage("lp_control_liquidity_pulls")
         sol_checks = solana_liquidity.apply_solana_checks(
             call, mint, pools, creator, t0, total, bought, bundle_wallets, r.get("clusters", []), txs,
             (m or {}).get("pair_liquidity") or {}
@@ -374,16 +384,19 @@ def check_solana(cc, mint, m):
         r["extra_flags"].extend(sol_checks["flags"])
         r["notes"].extend(sol_checks["notes"])
         import creator as creator_checks
+        timer.stage("creator_history")
         creator_cant = creator_checks.add_solana_creator_checks(
             cc, call, rpc.url, r, mint, creator, t0, launch_total, txs, set([curve]) | set(pools)
         )
 
     import creator_network as creator_network_checks
+    timer.stage("creator_network")
     creator_network_checks.add_solana_creator_network(cc, call, r)
     import dump_explainer as dump_checks
     dump_checks.add_solana_dump_explainer(r)
 
     # top holders: the 20 largest token accounts, labeled by who owns them
+    timer.stage("holder_replay")
     largest = call("getTokenLargestAccounts", [mint])["value"]
     accts = call("getMultipleAccounts", [[a["address"] for a in largest], {"encoding": "jsonParsed"}])["value"]
     owners = [((x or {}).get("data") or {}).get("parsed", {}).get("info", {}).get("owner") for x in accts]
@@ -400,6 +413,7 @@ def check_solana(cc, mint, m):
         h["count"] = gt.get("count")
         h["distribution"] = gt.get("distribution_percentage")
     r["holders"] = h
+    timer.stage("holder_patterns")
     hp_flags, hp_cant = holder_patterns.solana_holder_pattern_flags(
         call, mint, total, m, pools | {curve} | ({creator} if creator else set()),
         lambda wallets: account_kinds(call, wallets)
@@ -410,6 +424,7 @@ def check_solana(cc, mint, m):
     if m and m.get("copycat_note"):
         r.setdefault("notes", []).append(m["copycat_note"])
     r.setdefault("clusters", [])
+    timer.stage("verdict")
     r["flags"] = cc.flags(r)
     r["flag_codes"] = cc.verdict.flag_codes(r["flags"])
     r["verdict"] = cc.verdict.main_verdict(r["flags"], launch_checks_ran=bool(r.get("launch")))
@@ -428,6 +443,7 @@ def check_solana(cc, mint, m):
     r["cant_check"] += [x for x in creator_network_cant if x not in r["cant_check"]]
     dump_cant = (r.get("dump_explainer") or {}).get("cant_check") or []
     r["cant_check"] += [x for x in dump_cant if x not in r["cant_check"]]
+    timer.finish()
     return r
 
 

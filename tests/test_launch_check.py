@@ -116,6 +116,56 @@ class Supply(unittest.TestCase):
         self.assertAlmostEqual(cc.real_fdv(0.004386, 4e9, 3e9), 4.386e6)
 
 
+class Timings(unittest.TestCase):
+    def test_stages_use_fake_clock_and_rpc_deltas(self):
+        class FakeRpc:
+            request_count = 0
+
+        rpc = FakeRpc()
+        ticks = iter(((0.0, 0), (1.25, 3), (4.0, 8)))
+
+        def clock():
+            now, rpc.request_count = next(ticks)
+            return now
+
+        report = {}
+        timer = cc.StageTimer(report, rpc, clock=clock)
+        timer.stage("first")
+        timer.stage("second")
+        timer.finish()
+
+        self.assertEqual(report["timings"]["first"], {"seconds": 1.25, "rpc_calls": 3})
+        self.assertEqual(report["timings"]["second"], {"seconds": 2.75, "rpc_calls": 5})
+        self.assertEqual(report["timings"]["total"], {"seconds": 4.0, "rpc_calls": 8})
+
+    def test_timings_cli_prints_sorted_table_and_default_is_unchanged(self):
+        report = {"timings": {
+            "fast": {"seconds": 0.25, "rpc_calls": 1},
+            "slow": {"seconds": 2.0, "rpc_calls": 4},
+            "total": {"seconds": 2.5, "rpc_calls": 5},
+        }}
+        import contextlib
+        import io
+        with mock.patch.object(cc, "check", return_value=report), mock.patch.object(cc, "fmt", return_value="REPORT"):
+            default = io.StringIO()
+            with contextlib.redirect_stdout(default):
+                cc.run([CREATOR])
+            timed = io.StringIO()
+            with contextlib.redirect_stdout(timed):
+                cc.run([CREATOR, "--timings"])
+            json_output = io.StringIO()
+            with contextlib.redirect_stdout(json_output):
+                cc.run([CREATOR, "--json"])
+        self.assertEqual(default.getvalue(), "REPORT\n")
+        self.assertEqual(json.loads(json_output.getvalue())["timings"], report["timings"])
+        output = timed.getvalue()
+        self.assertLess(output.index("slow"), output.index("fast"))
+        self.assertIn("Stage", output)
+        self.assertIn("Seconds", output)
+        self.assertIn("Calls", output)
+        self.assertIn("Total wall time", output)
+
+
 class Replay(unittest.TestCase):
     def test_balances_from_transfers(self):
         def log(frm, to, amt):
@@ -252,6 +302,13 @@ class RpcCall(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "query spans"):
             cc.Rpc("u", 1000, 1).call("eth_getLogs", [{}])
         self.assertEqual(len(calls), 1)
+
+    def test_request_count_is_thread_safe(self):
+        rpc = cc.Rpc("u", 1000, 8)
+        rpc._request = lambda url, body, deadline=None, retry_hook=None: {"result": True}
+        with cc.ThreadPoolExecutor(8) as ex:
+            list(ex.map(lambda _: rpc.call_once("method", []), range(1000)))
+        self.assertEqual(rpc.request_count, 1000)
 
     def test_oversize_logs_refused_with_http_400_are_split(self):
         import io

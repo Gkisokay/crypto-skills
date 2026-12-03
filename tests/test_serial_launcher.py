@@ -4,8 +4,10 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import launch_check as cc  # noqa: E402
@@ -159,6 +161,38 @@ class SerialLauncherTests(unittest.TestCase):
         _, _, _, traces, _ = self.run_agora(funders, count=1)
         self.assertTrue(traces)
         self.assertTrue(all(0 < budget <= sl.SERIAL_MAX_SECONDS for wallet, budget in traces), traces)
+
+    def test_default_budget_is_45_seconds_and_env_or_deep_can_extend_it(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LAUNCH_CHECK_SERIAL_SECONDS", None)
+            self.assertEqual(sl.serial_seconds(), 45)
+            self.assertEqual(sl.serial_seconds(deep=True), 120)
+        with mock.patch.dict(os.environ, {"LAUNCH_CHECK_SERIAL_SECONDS": "17"}):
+            self.assertEqual(sl.serial_seconds(), 17)
+            self.assertEqual(sl.serial_seconds(deep=True), 120)
+
+    def test_keyed_agora_candidate_funding_lookups_use_four_workers(self):
+        rows = self.launches(4)
+        creators = {row["address"]: addr(150 + i) for i, row in enumerate(rows)}
+
+        def fetch(url, deadline=None):
+            if "/api/tokens/" in url:
+                token = url.split("/api/tokens/", 1)[1].split("?", 1)[0]
+                return {"creator": creators[token]}
+            return {"tokens": rows if "sort=volume" in url and "offset=0" in url else []}
+
+        def first_funder(rpc, wallet, t0, end, bt, **kwargs):
+            if wallet in creators.values():
+                time.sleep(0.05)
+                return {"funder": self.HOP1, "how": "direct native transfer", "block": 800}
+            return None
+
+        cc.first_funder = first_funder
+        r = self.report()
+        started = time.monotonic()
+        sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
+        self.assertLess(time.monotonic() - started, 0.4)
+        self.assertEqual(r["serial"]["traced"], 4)
 
     def test_budget_cut_reports_checked_counts(self):
         creators = [addr(150 + i) for i in range(3)]

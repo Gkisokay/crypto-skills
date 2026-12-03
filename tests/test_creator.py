@@ -158,6 +158,52 @@ class CreatorChecks(unittest.TestCase):
         got = creator._extract_created_mints(tx)
         self.assertIn("MintInner1111111111111111111111111111111111", got)
 
+    def test_evm_history_batches_created_contract_block_times(self):
+        current = "0x" + "ff" * 20
+        made = ["0x" + f"{i:040x}" for i in range(1, 61)]
+
+        class FakeRpc:
+            def __init__(self):
+                self.block_ts_calls = 0
+                self.batches = []
+
+            def call(self, method, params, deadline=None):
+                self.assert_deadline = deadline
+                if method != "trace_filter":
+                    raise AssertionError((method, params))
+                return [
+                    {"type": "create", "blockNumber": hex(100 + i), "result": {"address": address}}
+                    for i, address in enumerate(made)
+                ]
+
+            def block_ts(self, block):
+                self.block_ts_calls += 1
+                return block
+
+            def batch(self, calls, deadline=None):
+                self.batches.append(calls)
+                out = []
+                for method, params in calls:
+                    if method == "eth_getBlockByNumber":
+                        out.append({"timestamp": params[0]})
+                    elif method == "eth_call":
+                        out.append("0x1")
+                    else:
+                        raise AssertionError((method, params))
+                return out
+
+        rpc = FakeRpc()
+        launches, partial = creator._evm_history_launches(
+            cc, rpc, "0x" + "aa" * 20, current, 100, 1_000, 1_000, 1.0, 10**12,
+        )
+        self.assertIsNone(partial)
+        self.assertEqual(len(launches), len(made))
+        self.assertEqual(rpc.block_ts_calls, 0)
+        self.assertEqual(
+            [calls[0][0] for calls in rpc.batches],
+            ["eth_getBlockByNumber", "eth_call"],
+        )
+
     def test_evm_round_trip_back_to_creator_is_netted_not_summed(self):
         creator_addr = "0x" + "11" * 20
         helper = "0x" + "33" * 20

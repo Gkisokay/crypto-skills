@@ -4,12 +4,14 @@ import json
 import os
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
 SERIAL_MIN = 3
 SERIAL_MAX_NEW_CREATORS = 150
 SERIAL_MAX_SECONDS = 120
+SERIAL_DEFAULT_SECONDS = 45
 SERIAL_OUTGOING_CAP = 300
 SERIAL_RECIPIENT_CAP = 50
 SOURCE_FUNDING_SECONDS = 30
@@ -25,6 +27,12 @@ NO_SOURCES = "Serial-launcher check: couldn't trace an eligible funding source f
 TOTAL_SUPPLY = "0x18160ddd"
 SYMBOL = "0x95d89b41"
 TOKEN0 = "0x0dfe1681"
+
+
+def serial_seconds(deep=False):
+    if deep:
+        return SERIAL_MAX_SECONDS
+    return max(float(os.environ.get("LAUNCH_CHECK_SERIAL_SECONDS", SERIAL_DEFAULT_SECONDS)), 1.0)
 
 
 def _blank(provider):
@@ -215,7 +223,7 @@ def card_lines(r):
             f"checked {serial.get('traced', 0)} of {serial.get('total', 0)} nearest active coins "
             f"(selected from the top 400 by volume and by trades, plus new coins with trades in 24 h); "
             f"{serial.get('cached', 0)} from cache; budget {SERIAL_MAX_NEW_CREATORS} new traces / "
-            f"{SERIAL_MAX_SECONDS:g} s{suffix}"
+            f"{serial.get('budget_seconds', SERIAL_DEFAULT_SECONDS):g} s{suffix}"
         )
     lines = []
     if serial.get("siblings_30d", 0) >= SERIAL_MIN:
@@ -495,67 +503,82 @@ def _agora_check(cc, rpc, r, token, head, now, stop, fetch_json, path):
         serial["total"] = len(launches)
         head_ts = _block_times(rpc, [head], stop)[head]
         block_time_s = (r.get("launch") or {}).get("block_time_s") or 1.0
+        workers = 4 if getattr(rpc, "rps", None) is None else 1
+
+        def find_creator(row):
+            token_cached = cache["tokens"].get(row["address"]) or {}
+            creator = (token_cached.get("creator") or "").lower()
+            if not creator:
+                detail = _fetch(fetch_json, AGORA_TOKEN.format(address=row["address"]), stop)
+                creator = _detail_creator(detail)
+            return row, token_cached, creator
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            creator_rows = list(executor.map(find_creator, launches))
+
         new_creators = 0
         prepared = []
-        for row in launches:
-            if time.monotonic() >= stop:
+        for row, token_cached, creator in creator_rows:
+            if not creator:
+                serial["malformed"] += 1
                 serial["partial"] = True
-                break
-            try:
-                token_cached = cache["tokens"].get(row["address"]) or {}
-                creator = (token_cached.get("creator") or "").lower()
-                if not creator:
-                    detail = _fetch(fetch_json, AGORA_TOKEN.format(address=row["address"]), stop)
-                    creator = _detail_creator(detail)
-                    if not creator:
-                        serial["malformed"] += 1
-                        serial["partial"] = True
-                        continue
-                creator_cached = cache["creators"].get(creator)
-                fully_cached = bool(token_cached.get("creator")) and creator_cached is not None
-                if creator_cached is None:
-                    if new_creators >= SERIAL_MAX_NEW_CREATORS:
-                        serial["partial"] = True
-                        break
-                    new_creators += 1
-                cache["tokens"][row["address"]] = {
-                    "creator": creator,
-                    "created": row["created"],
-                    "symbol": row["symbol"],
-                }
-                prepared.append((row, creator, creator_cached, fully_cached))
-            except TimeoutError:
-                serial["partial"] = True
-                break
+                continue
+            creator_cached = cache["creators"].get(creator)
+            fully_cached = bool(token_cached.get("creator")) and creator_cached is not None
+            if creator_cached is None:
+                if new_creators >= SERIAL_MAX_NEW_CREATORS:
+                    serial["partial"] = True
+                    break
+                new_creators += 1
+            cache["tokens"][row["address"]] = {
+                "creator": creator,
+                "created": row["created"],
+                "symbol": row["symbol"],
+            }
+            prepared.append((row, creator, creator_cached, fully_cached))
         uncached = [row["created"] for row, creator, funding, fully_cached in prepared if funding is None]
         blocks = _blocks_at(rpc, uncached, head, head_ts, block_time_s, stop) if uncached else {}
         labels = source_labels(r)
         sources = set(serial["sources"])
+        uncached_rows = [item for item in prepared if item[2] is None]
+
+        def trace_creator(item):
+            row, creator, _creator_cached, _fully_cached = item
+            return creator, _creator_funding(
+                cc, rpc, creator, blocks[row["created"]], block_time_s, stop,
+            )
+
+        traced = {}
+        if uncached_rows:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(trace_creator, item) for item in uncached_rows]
+                for future in futures:
+                    try:
+                        creator, funding = future.result()
+                    except TimeoutError:
+                        serial["partial"] = True
+                        break
+                    traced[creator] = funding
+
         for row, creator, creator_cached, fully_cached in prepared:
-            if time.monotonic() >= stop:
-                serial["partial"] = True
-                break
-            try:
+            if creator_cached is None:
+                creator_cached = traced.get(creator)
                 if creator_cached is None:
-                    creator_cached = _creator_funding(
-                        cc, rpc, creator, blocks[row["created"]], block_time_s, stop
-                    )
-                    cache["creators"][creator] = creator_cached
-                elif fully_cached:
-                    serial["cached"] += 1
-                serial["traced"] += 1
-                matched = next(
-                    (source for source in (creator_cached.get("hop1"), creator_cached.get("hop2"))
-                     if source in sources),
-                    None,
+                    serial["partial"] = True
+                    continue
+                cache["creators"][creator] = creator_cached
+            elif fully_cached:
+                serial["cached"] += 1
+            serial["traced"] += 1
+            matched = next(
+                (source for source in (creator_cached.get("hop1"), creator_cached.get("hop2"))
+                 if source in sources),
+                None,
+            )
+            if matched:
+                siblings[row["address"]] = dict(
+                    row, now=now, source=matched, source_label=labels.get(matched, "a funding source")
                 )
-                if matched:
-                    siblings[row["address"]] = dict(
-                        row, now=now, source=matched, source_label=labels.get(matched, "a funding source")
-                    )
-            except TimeoutError:
-                serial["partial"] = True
-                break
         if serial["traced"] < serial["total"] or serial["malformed"]:
             serial["partial"] = True
     except TimeoutError:
@@ -711,10 +734,12 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
     return []
 
 
-def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cache_dir=None):
+def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cache_dir=None,
+          deep=False, max_seconds=None):
     started = time.monotonic()
     now = float(now if now is not None else time.time())
-    stop = started + SERIAL_MAX_SECONDS
+    budget_seconds = serial_seconds(deep=deep) if max_seconds is None else max(float(max_seconds), 1.0)
+    stop = started + budget_seconds
     token = token.lower()
     path = cache_path(r.get("chain"), cache_dir)
     provider = "agora" if r.get("chain") == "elysium" else "trace_filter"
@@ -739,3 +764,4 @@ def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cach
     finally:
         if r.get("serial") is not None:
             r["serial"]["seconds"] = round(max(time.monotonic() - started, 0.0), 3)
+            r["serial"]["budget_seconds"] = budget_seconds

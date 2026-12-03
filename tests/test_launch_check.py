@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -166,6 +167,94 @@ class Timings(unittest.TestCase):
         self.assertIn("Calls", output)
         self.assertIn("Rate limited", output)
         self.assertIn("Total wall time", output)
+
+
+class ParallelStages(unittest.TestCase):
+    def test_stages_overlap_and_merge_in_declared_order(self):
+        def stage(value):
+            time.sleep(0.08)
+            return {"value": value}
+
+        started = time.monotonic()
+        results = cc.run_parallel_stages([
+            ("one", lambda: stage(1)),
+            ("two", lambda: stage(2)),
+            ("three", lambda: stage(3)),
+            ("four", lambda: stage(4)),
+        ])
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.25)
+        self.assertEqual(list(results), ["one", "two", "three", "four"])
+        self.assertEqual([row["value"] for row in results.values()], [1, 2, 3, 4])
+
+    def test_failing_stage_does_not_cancel_other_stages(self):
+        results = cc.run_parallel_stages([
+            ("bad", lambda: (_ for _ in ()).throw(RuntimeError("boom"))),
+            ("good", lambda: {"value": 2}),
+        ])
+        self.assertIsInstance(results["bad"], RuntimeError)
+        self.assertEqual(results["good"], {"value": 2})
+
+
+class EarlyVerdict(unittest.TestCase):
+    def report(self, early, final):
+        return {
+            "address": CREATOR,
+            "chain": "base",
+            "symbol": "TEST",
+            "market": None,
+            "supply": {"total": 1, "burned": 0, "real_fdv": None},
+            "holders": {},
+            "flags": [],
+            "verdict": final,
+            "early_verdict": {"verdict": early, "seconds": 0.1},
+            "notes": [],
+            "cant_check": [],
+        }
+
+    def test_cli_prints_early_verdict_before_full_report(self):
+        import contextlib
+        import io
+
+        report = self.report("Main risk: early", "Main risk: final")
+
+        def check(addr, chain=None, any_age=False, early_callback=None, **kwargs):
+            early_callback(report["early_verdict"])
+            return report
+
+        output = io.StringIO()
+        with mock.patch.object(cc, "check", side_effect=check), contextlib.redirect_stdout(output):
+            cc.run([CREATOR])
+        text = output.getvalue()
+        self.assertLess(text.index("Early verdict"), text.index("Launch check:"))
+        self.assertIn("Early verdict changed: Main risk: early → Main risk: final.", text)
+
+    def test_json_keeps_early_verdict_without_progress_line(self):
+        import contextlib
+        import io
+
+        report = self.report("Main risk: same", "Main risk: same")
+        output = io.StringIO()
+        with mock.patch.object(cc, "check", return_value=report), contextlib.redirect_stdout(output):
+            cc.run([CREATOR, "--json"])
+        self.assertEqual(json.loads(output.getvalue())["early_verdict"], report["early_verdict"])
+        self.assertNotIn("Early verdict (", output.getvalue())
+
+    def test_no_serial_and_deep_reach_the_checker(self):
+        import contextlib
+        import io
+
+        seen = []
+
+        def check(addr, chain=None, any_age=False, **kwargs):
+            seen.append(kwargs)
+            return self.report("Main risk: same", "Main risk: same")
+
+        with mock.patch.object(cc, "check", side_effect=check), contextlib.redirect_stdout(io.StringIO()):
+            cc.run([CREATOR, "--json", "--no-serial"])
+            cc.run([CREATOR, "--json", "--deep"])
+        self.assertFalse(seen[0]["serial"])
+        self.assertTrue(seen[1]["deep"])
 
 
 class Replay(unittest.TestCase):
@@ -552,6 +641,11 @@ class AgeGate(unittest.TestCase):
         self.assertTrue(any("16 days old" in n and "first 7 days" in n for n in r["notes"]), r["notes"])
         self.assertIn("launch checks didn't run", cc.fmt(r))
 
+    def test_no_serial_records_the_skip_reason(self):
+        r = cc.check("0x" + "ab" * 20, "base", any_age=False, serial=False)
+        self.assertIn("couldn't check: serial-launcher skipped (--no-serial)", r["cant_check"])
+        self.assertEqual(r["serial"]["error"], "serial-launcher skipped (--no-serial)")
+
     def test_market_keeps_each_pool_native_price_for_v4_currency_order(self):
         token = "0x" + "ab" * 20
         pool = "0x" + "cd" * 32
@@ -586,7 +680,8 @@ class AnyAge(unittest.TestCase):
         t = self
         self._saved = [(cc, n, getattr(cc, n)) for n in ("Rpc", "market", "gt_holders", "first_funders", "lp_control",
                                                           "lp_control_v4", "liquidity_pulls", "check")]
-        self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
+        self._saved += [(creator, "add_evm_creator_context", creator.add_evm_creator_context),
+                        (creator, "add_evm_creator_history", creator.add_evm_creator_history),
                         (dump_explainer, "add_evm_dump_explainer", dump_explainer.add_evm_dump_explainer),
                         (serial_launcher, "check", serial_launcher.check),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
@@ -664,10 +759,11 @@ class AnyAge(unittest.TestCase):
         cc.lp_control = lambda *a, **k: self.lp_scans.append("control") or ([], [])
         cc.lp_control_v4 = lambda *a, **k: self.lp_scans.append("control v4") or ([], [])
         cc.liquidity_pulls = lambda *a, **k: self.lp_scans.append("pulls") or []
-        creator.add_evm_creator_checks = lambda *a, **k: []
+        creator.add_evm_creator_context = lambda *a, **k: []
+        creator.add_evm_creator_history = lambda *a, **k: []
         dump_explainer.add_evm_dump_explainer = lambda *a, **k: None
         self.serial_calls = []
-        serial_launcher.check = lambda cc, rpc, r, token, launch_block, head: self.serial_calls.append(
+        serial_launcher.check = lambda cc, rpc, r, token, launch_block, head, **kwargs: self.serial_calls.append(
             (token, launch_block, head)
         ) or r.update(
             serial={"sources": [], "siblings_7d": 0, "siblings_30d": 0, "examples": [],
@@ -761,17 +857,23 @@ class AnyAge(unittest.TestCase):
         fresh = cc.market(self.TOKEN, "base")[1]
         fresh["first_pair_ts"] = self.HEAD - 86400
         cc.market = lambda addr, chain: ("base", fresh)
-        default = cc.check(self.TOKEN, "base")
-        self.assertEqual(cc.check(self.TOKEN, "base", any_age=None), default)
-        self.assertEqual(cc.check(self.TOKEN, "base", any_age=True), default)
-        self.assertEqual(cc.check(self.TOKEN, "base", any_age=False), default)
+        def stable(report):
+            report = dict(report)
+            report.pop("timings", None)
+            report.pop("early_verdict", None)
+            return report
+
+        default = stable(cc.check(self.TOKEN, "base"))
+        self.assertEqual(stable(cc.check(self.TOKEN, "base", any_age=None)), default)
+        self.assertEqual(stable(cc.check(self.TOKEN, "base", any_age=True)), default)
+        self.assertEqual(stable(cc.check(self.TOKEN, "base", any_age=False)), default)
         self.assertEqual(self.lp_scans, ["control", "control v4", "pulls"] * 4)
 
     def test_cli_age_flags_reach_check(self):
         import contextlib
         import io
         seen = []
-        cc.check = lambda addr, chain=None, any_age=False: seen.append((addr, chain, any_age)) or {"x": 1}
+        cc.check = lambda addr, chain=None, any_age=False, **kwargs: seen.append((addr, chain, any_age)) or {"x": 1}
         with contextlib.redirect_stdout(io.StringIO()):
             cc.run([self.TOKEN, "--chain", "base", "--json", "--quick"])
             cc.run([self.TOKEN, "--chain", "base", "--json", "--any-age"])
@@ -781,7 +883,7 @@ class AnyAge(unittest.TestCase):
         import contextlib
         import io
         seen = []
-        cc.check = lambda addr, chain=None, any_age=False: seen.append((addr, chain, any_age)) or {"x": 1}
+        cc.check = lambda addr, chain=None, any_age=False, **kwargs: seen.append((addr, chain, any_age)) or {"x": 1}
         with contextlib.redirect_stdout(io.StringIO()):
             cc.run([self.TOKEN, "--json"])
         self.assertEqual(seen, [(self.TOKEN, None, None)])
@@ -811,7 +913,8 @@ class SwapSourcedBuyers(unittest.TestCase):
         import snipers
         self._saved = [(cc, n, getattr(cc, n)) for n in ("Rpc", "market", "gt_holders", "first_funders", "lp_control",
                                                           "lp_control_v4", "liquidity_pulls")]
-        self._saved += [(creator, "add_evm_creator_checks", creator.add_evm_creator_checks),
+        self._saved += [(creator, "add_evm_creator_context", creator.add_evm_creator_context),
+                        (creator, "add_evm_creator_history", creator.add_evm_creator_history),
                         (dump_explainer, "add_evm_dump_explainer", dump_explainer.add_evm_dump_explainer),
                         (snipers, "evm_wallet_profiles", snipers.evm_wallet_profiles),
                         (cc.copycat, "find_copycat_flag", cc.copycat.find_copycat_flag),
@@ -822,7 +925,8 @@ class SwapSourcedBuyers(unittest.TestCase):
         cc.lp_control = lambda *a, **k: ([], [])
         cc.lp_control_v4 = lambda *a, **k: ([], [])
         cc.liquidity_pulls = lambda *a, **k: []
-        creator.add_evm_creator_checks = lambda *a, **k: []
+        creator.add_evm_creator_context = lambda *a, **k: []
+        creator.add_evm_creator_history = lambda *a, **k: []
         dump_explainer.add_evm_dump_explainer = lambda *a, **k: None
         snipers.evm_wallet_profiles = lambda rpc, wallets: {}
         cc.copycat.find_copycat_flag = lambda *a, **k: (None, None, None)

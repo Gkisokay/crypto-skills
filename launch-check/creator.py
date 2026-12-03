@@ -445,7 +445,7 @@ def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, l
     }
     traces = rpc.call("trace_filter", [params])  # some public RPCs don't support this method
     addrs = []
-    by_addr = {}
+    block_by_addr = {}
     for tr in traces or []:
         if (tr.get("type") or "").lower() != "create":
             continue
@@ -453,20 +453,30 @@ def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, l
         addr = (res.get("address") or "").lower()
         if not addr or addr == current_token:
             continue
-        if addr in by_addr:
+        if addr in block_by_addr:
             continue
         blk = _hex_int(tr.get("blockNumber", 0))
-        by_addr[addr] = {"address": addr, "ts": rpc.block_ts(blk) if blk else launch_ts}
+        block_by_addr[addr] = blk
         addrs.append(addr)
     if not addrs:
         return [], None
+    blocks = sorted({block for block in block_by_addr.values() if block})
+    block_rows = rpc.batch(
+        [("eth_getBlockByNumber", [hex(block), False]) for block in blocks],
+        deadline=stop,
+    )
+    times = {
+        block: int((row or {}).get("timestamp", hex(int(launch_ts))), 16)
+        for block, row in zip(blocks, block_rows)
+    }
     calls = [("eth_call", [{"to": a, "data": "0x18160ddd"}, "latest"]) for a in addrs]
-    total = rpc.batch(calls)
+    total = rpc.batch(calls, deadline=stop)
     out = []
     for a, x in zip(addrs, total):
         if x in (None, "0x", "0x0"):
             continue
-        out.append(by_addr[a])
+        block = block_by_addr[a]
+        out.append({"address": a, "ts": times.get(block, launch_ts)})
     return out, None
 
 
@@ -563,8 +573,8 @@ def add_self_seed_check(cc, rpc, r, early_funders, early_buys, total):
         )
 
 
-def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
-                           early_funders=None, early_buys=None):
+def add_evm_creator_context(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
+                            early_funders=None, early_buys=None):
     cant = []
     creator = (r.get("creator") or "").lower()
     if not creator or t0 is None:
@@ -631,6 +641,16 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
         except (RuntimeError, OSError, ValueError, KeyError, TimeoutError):
             pass
 
+    return cant
+
+
+def add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head):
+    cant = []
+    creator = (r.get("creator") or "").lower()
+    if not creator or t0 is None:
+        return cant
+    block_time_s = (r.get("launch") or {}).get("block_time_s") or 1.0
+
     deadline = time.monotonic() + MAX_HISTORY_SECONDS
     launches, partial = [], None
     try:
@@ -671,3 +691,12 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
     if partial:
         r.setdefault("notes", []).append(partial)
     return cant
+
+
+def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
+                           early_funders=None, early_buys=None):
+    cant = add_evm_creator_context(
+        cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
+        early_funders=early_funders, early_buys=early_buys,
+    )
+    return cant + add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head)

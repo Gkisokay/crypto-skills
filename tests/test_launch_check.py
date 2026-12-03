@@ -470,6 +470,18 @@ class RpcBatch(unittest.TestCase):
         cc.http_json = lambda url, body=None, **kw: replies.pop(0)
         self.assertEqual(cc.Rpc("u", 1000, 1).batch([("m", []), ("m", [])]), ["0x1", "0x2"])
 
+    def test_each_rate_limited_batch_item_lowers_the_inflight_cap(self):
+        replies = [
+            [{"id": i, "error": {"code": 429, "message": "rate limited"}} for i in range(3)],
+            [{"id": i, "result": hex(i)} for i in range(3)],
+        ]
+        cc.http_json = lambda url, body=None, **kw: replies.pop(0)
+        rpc = cc.Rpc("u", 1000, 1, max_inflight=8)
+
+        self.assertEqual(rpc.batch([("m", [])] * 3), ["0x0", "0x1", "0x2"])
+        self.assertEqual(rpc.rate_limited, 3)
+        self.assertEqual(rpc.max_inflight, 5)
+
     def test_reverted_item_returns_none_without_retry(self):
         calls = []
 
@@ -967,6 +979,7 @@ class AnyAge(unittest.TestCase):
 
         history_started = threading.Event()
         lp_started = threading.Event()
+        pulls_started = threading.Event()
         traps_started = threading.Event()
         fetch_started = threading.Event()
         base_rpc = cc.Rpc
@@ -978,6 +991,7 @@ class AnyAge(unittest.TestCase):
                     fetch_started.set()
                     self_test.assertTrue(history_started.wait(0.5))
                     self_test.assertTrue(lp_started.wait(0.5))
+                    self_test.assertTrue(pulls_started.wait(0.5))
                     self_test.assertTrue(traps_started.wait(0.5))
                 return super().logs(flt, frm, to, cap=cap)
 
@@ -995,6 +1009,7 @@ class AnyAge(unittest.TestCase):
 
         creator.add_evm_creator_history = history
         cc.lp_control = lp
+        cc.liquidity_pulls = lambda *args, **kwargs: pulls_started.set() or []
         contract_traps.check_contract_traps = lambda *args, **kwargs: traps_started.set() or {}
         market_data = cc.market(self.TOKEN, "base")[1]
         market_data["first_pair_ts"] = self.MINT

@@ -879,12 +879,12 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
             failed = len(trace_unavailable) - missing
             if missing:
                 result["cant_check"].append(
-                    f"couldn't check whether {missing} contract destinations are busy contracts "
+                    f"couldn't check whether {missing} contract destination{'' if missing == 1 else 's'} {'is a busy contract' if missing == 1 else 'are busy contracts'} "
                     "(no trace_filter)"
                 )
             if failed:
                 result["cant_check"].append(
-                    f"couldn't check whether {failed} contract destinations are busy contracts "
+                    f"couldn't check whether {failed} contract destination{'' if failed == 1 else 's'} {'is a busy contract' if failed == 1 else 'are busy contracts'} "
                     "(trace reads failed)"
                 )
         result["capped"] = result["capped"] or bool(history_state["capped"])

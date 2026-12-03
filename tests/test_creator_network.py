@@ -797,7 +797,7 @@ class CreatorNetworkTests(unittest.TestCase):
         self.assertFalse(any("funding wallets" in flag for flag in r["extra_flags"]))
         self.assertEqual(
             [note for note in r["creator_network"]["cant_check"] if "no trace_filter" in note],
-            ["couldn't check whether 1 contract destinations are busy contracts (no trace_filter)"],
+            ["couldn't check whether 1 contract destination is a busy contract (no trace_filter)"],
         )
 
     def test_trace_read_failure_is_not_reported_as_missing_method(self):
@@ -824,7 +824,7 @@ class CreatorNetworkTests(unittest.TestCase):
                 r, addr(40), 100, 10**18, 1_000,
             )
         self.assertIn(
-            "couldn't check whether 1 contract destinations are busy contracts (trace reads failed)",
+            "couldn't check whether 1 contract destination is a busy contract (trace reads failed)",
             r["creator_network"]["cant_check"],
         )
         self.assertFalse(any("no trace_filter" in note for note in r["creator_network"]["cant_check"]))

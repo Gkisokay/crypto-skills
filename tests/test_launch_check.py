@@ -755,6 +755,45 @@ class Replay(unittest.TestCase):
         self.assertEqual(streamed.balances, cc.replay(logs))
         self.assertLess(len(streamed.logs), len(logs))
 
+    def test_streaming_replay_replaces_provisional_window_when_pool_sale_is_found(self):
+        def log(frm, to, block):
+            return {
+                "blockNumber": hex(block),
+                "transactionHash": "0x" + f"{block:064x}",
+                "topics": [cc.TRANSFER, "0x" + "0" * 24 + frm[2:], "0x" + "0" * 24 + to[2:]],
+                "data": "0x1",
+            }
+
+        pool = "0x" + "c" * 40
+        a, b = "0x" + "a" * 40, "0x" + "b" * 40
+        streamed = cc.TransferReplay(
+            cap=500_000, creator=CREATOR, token="0x" + "9" * 40, swap_sources={pool},
+            launch_block=1, launch_window_blocks=10, recent_from_block=1_000,
+        )
+        streamed.consume([
+            log(a, b, 2),
+            log(a, b, 3),
+            log(pool, b, 100),
+            log(pool, a, 101),
+        ])
+
+        self.assertEqual([int(row["blockNumber"], 16) for row in streamed.logs], [100, 101])
+
+    def test_streaming_replay_normalizes_creator_prelaunch_receipts(self):
+        recipient = "0x" + "a" * 40
+        streamed = cc.TransferReplay(
+            cap=500_000, creator=CREATOR, token="0x" + "9" * 40, swap_sources=set(),
+            launch_block=1, launch_window_blocks=10, recent_from_block=1_000, unit=100,
+        )
+        streamed.consume([{
+            "blockNumber": "0x2",
+            "transactionHash": "0x" + "1" * 64,
+            "topics": [cc.TRANSFER, "0x" + "0" * 24 + CREATOR[2:], "0x" + "0" * 24 + recipient[2:]],
+            "data": hex(25),
+        }])
+
+        self.assertEqual(streamed.creator_pre_receipts[recipient], 0.25)
+
     def test_replay_cap_is_500k_only_for_keyed_rpc(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(cc._rpc_settings("elysium")["replay_cap"], 150_000)
@@ -1072,6 +1111,25 @@ class HttpJson(unittest.TestCase):
             "0x1",
         )
         self.assertEqual(charges, [1, 1])
+
+    def test_rpc_releases_its_inflight_slot_during_retry_backoff(self):
+        import io
+
+        replies = [cc.urllib.error.URLError("reset"), io.BytesIO(b'{"result":"0x1"}')]
+
+        def open_reply(req, timeout=None):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        rpc = cc.Rpc("https://rpc.example", 100, 1, max_inflight=2)
+        active_during_sleep = []
+        cc.urllib.request.urlopen = open_reply
+        cc.time.sleep = lambda seconds: active_during_sleep.append(rpc._inflight)
+
+        self.assertEqual(rpc.call("eth_blockNumber", []), "0x1")
+        self.assertEqual(active_during_sleep, [0])
 
     def test_retry_backoff_runs_outside_request_context(self):
         import io
@@ -1499,6 +1557,54 @@ class AnyAge(unittest.TestCase):
         finally:
             cc.MAX_AGE_DAYS = old_max_age
         self.assertEqual(shutdown_calls, [True])
+
+    def test_cancelled_prestarted_stages_do_not_publish_an_early_look(self):
+        import contract_traps
+
+        release_lp = threading.Event()
+        callback_values = []
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def stage_counts(self, name):
+                return 0, 0
+
+            def account_stage(self, name):
+                return contextlib.nullcontext()
+
+        report = {
+            "address": CREATOR,
+            "chain": "base",
+            "creator": CREATOR,
+            "market": {"pairs": [], "pairs_any": [], "pair_liquidity": {}},
+            "notes": [],
+            "extra_flags": [],
+            "supply": {},
+        }
+
+        def delayed_lp(*args, **kwargs):
+            release_lp.wait(1.0)
+            return ({"flags": [], "notes": [], "cant": [], "report": report}, None)
+
+        with mock.patch.object(cc, "_lp_stage", side_effect=delayed_lp), \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}):
+            stages = cc._PrestartedEvmStages(
+                report, FakeRpc(), CREATOR, 1, 1, 10, 100, 20, True,
+                time.monotonic(), callback_values.append, False, True, False,
+            )
+            deadline = time.monotonic() + 1.0
+            while not stages.futures["early_verdict"].running() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            self.assertTrue(stages.futures["early_verdict"].running())
+            stages.shutdown(cancel_futures=True)
+            release_lp.set()
+            for future in stages.futures.values():
+                future.result(timeout=1.0)
+
+        self.assertEqual(callback_values, [])
+        self.assertNotIn("early_verdict", report)
 
     def test_default_still_skips_an_old_coin(self):
         r = cc.check(self.TOKEN, "base")

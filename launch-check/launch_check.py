@@ -823,7 +823,7 @@ def replay(logs):
 
 class TransferReplay:
     def __init__(self, cap, creator, token, swap_sources, launch_block, launch_window_blocks,
-                 recent_from_block):
+                 recent_from_block, unit=1):
         self.cap = cap
         self.creator = creator
         self.token = token
@@ -831,6 +831,7 @@ class TransferReplay:
         self.launch_block = launch_block
         self.launch_window_blocks = launch_window_blocks
         self.recent_from_block = recent_from_block
+        self.unit = unit
         self.balances = collections.Counter()
         self.first_receive_block = {}
         self.pre_pairs = []
@@ -864,8 +865,14 @@ class TransferReplay:
             if sale and self.any_sale is None:
                 self.any_sale = (block, frm)
             source_sale = sale and (not self.swap_sources or frm in self.swap_sources)
-            if source_sale and self.source_sale is None:
+            found_source_sale = source_sale and self.source_sale is None
+            if found_source_sale:
                 self.source_sale = (block, frm)
+                self.logs = [
+                    kept for kept in self.logs
+                    if int(kept["blockNumber"], 16) >= self.recent_from_block
+                    or int(kept["blockNumber"], 16) >= block
+                ]
             if frm in self.swap_sources:
                 self.swap_seen = True
 
@@ -873,7 +880,7 @@ class TransferReplay:
                 self.pre_pairs.append((frm, to))
                 self.pre_recipients.add(to)
                 if frm == self.creator:
-                    self.creator_pre_receipts[to] += amount
+                    self.creator_pre_receipts[to] += amount / self.unit
 
             start = (self.source_sale or self.any_sale or (None, None))[0]
             keep_launch = start is not None and start <= block <= start + self.launch_window_blocks
@@ -1544,6 +1551,8 @@ class _PrestartedEvmStages:
         self.base = copy.deepcopy(report)
         self.executor = ThreadPoolExecutor(max_workers=4)
         self.closed = False
+        self.cancelled = threading.Event()
+        self._publish_lock = threading.Lock()
         self.v4_pool_manager = None
         self.futures = {
             "contract_traps": self.executor.submit(
@@ -1590,9 +1599,12 @@ class _PrestartedEvmStages:
             ),
             "seconds": round(max(MONO() - self.wall_started, 0.0), 3),
         }
-        self.report["early_verdict"] = early_value
-        if self.early_callback is not None:
-            self.early_callback(early_value)
+        with self._publish_lock:
+            if self.cancelled.is_set():
+                return None
+            self.report["early_verdict"] = early_value
+            if self.early_callback is not None:
+                self.early_callback(early_value)
         return early_value
 
     def cheap_outcomes(self):
@@ -1610,6 +1622,9 @@ class _PrestartedEvmStages:
     def shutdown(self, cancel_futures=False):
         if self.closed:
             return
+        if cancel_futures:
+            with self._publish_lock:
+                self.cancelled.set()
         kwargs = {"wait": not cancel_futures}
         if sys.version_info >= (3, 9):
             kwargs["cancel_futures"] = cancel_futures
@@ -1781,7 +1796,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         transfer_replay = TransferReplay(
             settings["replay_cap"], creator, addr, swap_from, t0,
             max(int((LAUNCH_WINDOW_S + 300) / bt), 1),
-            max(head - int(24 * 3600 / bt), t0),
+            max(head - int(24 * 3600 / bt), t0), unit=unit,
         )
         _unused, complete = rpc.logs(
             {"address": addr, "topics": [TRANSFER]}, t0, head,

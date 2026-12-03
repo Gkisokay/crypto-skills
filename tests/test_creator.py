@@ -288,7 +288,7 @@ class CreatorChecks(unittest.TestCase):
             def block_ts(self, n):
                 return {100: 1700000000, 101: 1700000060}[n]
 
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
                 if method == "eth_getTransactionReceipt":
                     return {
                         "logs": [
@@ -343,7 +343,7 @@ class CreatorChecks(unittest.TestCase):
             def block_ts(self, n):
                 return {100: 1700000000, 101: 1700000060, 102: 1700001200}[n]
 
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
                 if method == "eth_getTransactionReceipt":
                     txh = params[0]
                     if txh == lp_tx:
@@ -400,7 +400,7 @@ class CreatorChecks(unittest.TestCase):
             def block_ts(self, n):
                 return {100: 1700000000, 101: 1700000100}[n]
 
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
                 if method == "trace_filter":
                     return []
                 if method == "eth_getTransactionReceipt":
@@ -439,7 +439,7 @@ class CreatorChecks(unittest.TestCase):
             def block_ts(self, n):
                 return {100: 1700000000, 101: 1700000005}[n]
 
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
                 if method == "trace_filter":  # the creator-history step that follows
                     return []
                 assert method == "eth_getTransactionReceipt" and params == [add_tx]
@@ -479,7 +479,7 @@ class CreatorChecks(unittest.TestCase):
             def block_ts(self, n):
                 return {100: 1700000000, 101: 1700006300}[n]
 
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
                 if method == "trace_filter":
                     return []
                 raise AssertionError((method, params))
@@ -538,7 +538,7 @@ class CreatorChecks(unittest.TestCase):
         creator.creator_exit_evm = lambda *a, **k: (_ for _ in ()).throw(ValueError("bad"))
 
         class FakeRpc:
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
                 if method == "trace_filter":
                     return []
                 raise AssertionError((method, params))
@@ -560,7 +560,7 @@ class CreatorChecks(unittest.TestCase):
 
     def history_cant(self, trace_error):
         class FakeRpc:
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
                 if method == "trace_filter":
                     raise RuntimeError(trace_error)
                 raise AssertionError((method, params))
@@ -583,6 +583,38 @@ class CreatorChecks(unittest.TestCase):
         cant = self.history_cant("trace_filter: {'code': -32000, 'message': "
                                  "'Block range too large; currently limited to 100 blocks'}")
         self.assertEqual(cant, ["Creator history wasn't read: the provider limits this lookup to 100 blocks at a time."])
+
+    def test_evm_history_trace_range_is_bounded_and_has_a_deadline(self):
+        seen = {}
+
+        class FakeRpc:
+            def call(self, method, params, deadline=None):
+                seen.update(method=method, params=params, deadline=deadline)
+                return []
+
+        stop = 10**12
+        launches, partial = creator._evm_history_launches(
+            cc, FakeRpc(), "0x" + "11" * 20, "0x" + "99" * 20,
+            3_000_000, 5_000_000, 1700000000, 2.0, stop,
+        )
+        trace_filter = seen["params"][0]
+        span = int(creator.HISTORY_WINDOW_DAYS * 86400 / 2.0)
+        self.assertEqual((trace_filter["fromBlock"], trace_filter["toBlock"]),
+                         (hex(3_000_000 - span), hex(3_000_000 + span)))
+        self.assertEqual(seen["deadline"], stop)
+        self.assertEqual((launches, partial), ([], None))
+
+    def test_evm_history_timeout_is_a_couldnt_check_note(self):
+        class FakeRpc:
+            def call(self, method, params, deadline=None):
+                raise TimeoutError("RPC deadline reached")
+
+        r = {"creator": "0x" + "11" * 20, "chain": "base", "launch": {"block_time_s": 1.0},
+             "market": {"pairs": []}, "notes": [], "extra_flags": []}
+        cant = creator.add_evm_creator_history(
+            cc, FakeRpc(), r, "0x" + "99" * 20, 100, 1700000000, 200,
+        )
+        self.assertEqual(cant, ["Creator history check couldn't finish: timed out after 15 seconds."])
 
     def test_evm_creator_funding_self_seed_and_throwaway(self):
         creator_addr = "0x" + "11" * 20

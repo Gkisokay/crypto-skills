@@ -102,6 +102,7 @@ MAX_AIRDROP_WALLETS = 60  # launch.airdropped keeps the creator's biggest recipi
 FUNDING_BUDGET_S = 60
 MONO = time.monotonic
 MAX_HUMAN_SPAN_S = 30 * 86400
+INFLIGHT_RECOVERY_REPLIES = 20
 
 
 def run_parallel_stages(stages, max_workers=4, on_complete=None):
@@ -135,8 +136,10 @@ def _rpc_settings(chain):
     batch = cfg.get("keyed_batch", cfg.get("batch", 20)) if keyed else cfg.get("batch", 20)
     chunk = max(int(os.environ.get("LAUNCH_CHECK_CHUNK", chunk)), 1)
     workers = max(int(os.environ.get("LAUNCH_CHECK_WORKERS", workers)), 1)
+    default_inflight = 8 if keyed else workers
+    max_inflight = max(int(os.environ.get("LAUNCH_CHECK_MAX_INFLIGHT", default_inflight)), 2)
     return {"url": url, "chunk": chunk, "workers": workers, "batch": batch,
-            "rps": None if custom_url else cfg.get("rps")}
+            "rps": None if custom_url else cfg.get("rps"), "max_inflight": max_inflight}
 
 
 def http_json(url, body=None, tries=7, deadline=None, retry_hook=None, rate_limit_hook=None):
@@ -247,19 +250,27 @@ class StageTimer:
     def finish(self):
         now = self.clock()
         self._record(now)
-        self.report.setdefault("timings", {})["total"] = {
+        total = {
             "seconds": round(max(now - self.wall_started, 0.0), 3),
             "rpc_calls": max(self._rpc_count() - self.total_rpc_started, 0),
             "rate_limited": max(self._rate_limited_count() - self.total_rate_limited_started, 0),
         }
+        if self.rpc is not None and hasattr(self.rpc, "max_inflight"):
+            total["max_inflight"] = self.rpc.max_inflight
+        self.report.setdefault("timings", {})["total"] = total
 
 
 class Rpc:
-    def __init__(self, url, chunk, workers, batch_size=20, rps=None):
+    def __init__(self, url, chunk, workers, batch_size=20, rps=None, max_inflight=None):
         self.url, self.workers, self.batch_size = url, workers, batch_size
         self._chunk, self._chunk_lock = chunk, threading.Lock()
         self.rps, self._next, self._lock = rps, 0.0, threading.Lock()
         self._request_count, self._rate_limited, self._count_lock = 0, 0, threading.Lock()
+        self._inflight_condition = threading.Condition()
+        self._inflight = 0
+        self._inflight_ceiling = max(int(max_inflight or workers), 2)
+        self._max_inflight = self._inflight_ceiling
+        self._clean_replies = 0
         self._stage_local = threading.local()
         self._stage_counts = collections.defaultdict(lambda: [0, 0])
 
@@ -283,6 +294,11 @@ class Rpc:
         with self._count_lock:
             return self._rate_limited
 
+    @property
+    def max_inflight(self):
+        with self._inflight_condition:
+            return self._max_inflight
+
     def _count_requests(self, count):
         with self._count_lock:
             self._request_count += count
@@ -296,6 +312,38 @@ class Rpc:
             stage = getattr(self._stage_local, "name", None)
             if stage is not None:
                 self._stage_counts[stage][1] += count
+
+    def _rate_limited_reply(self, count):
+        self._count_rate_limits(count)
+        with self._inflight_condition:
+            self._max_inflight = max(self._max_inflight - 1, 2)
+            self._clean_replies = 0
+
+    def _clean_reply(self):
+        with self._inflight_condition:
+            if self._max_inflight >= self._inflight_ceiling:
+                return
+            self._clean_replies += 1
+            if self._clean_replies >= INFLIGHT_RECOVERY_REPLIES:
+                self._max_inflight += 1
+                self._clean_replies = 0
+                self._inflight_condition.notify_all()
+
+    @contextlib.contextmanager
+    def _inflight_slot(self, deadline=None):
+        with self._inflight_condition:
+            while self._inflight >= self._max_inflight:
+                timeout = None if deadline is None else deadline - MONO()
+                if timeout is not None and timeout <= 0:
+                    raise TimeoutError("RPC deadline reached")
+                self._inflight_condition.wait(timeout=timeout)
+            self._inflight += 1
+        try:
+            yield
+        finally:
+            with self._inflight_condition:
+                self._inflight -= 1
+                self._inflight_condition.notify_all()
 
     @contextlib.contextmanager
     def account_stage(self, name):
@@ -352,15 +400,20 @@ class Rpc:
         return any(k in msg for k in ("historical state", "missing trie node", "header not found", "state not available"))
 
     def _request(self, url, body, deadline=None, retry_hook=None):
-        kwargs = {"deadline": deadline, "rate_limit_hook": self._count_rate_limits}
+        kwargs = {"deadline": deadline, "rate_limit_hook": self._rate_limited_reply}
         if retry_hook is not None:
             kwargs["retry_hook"] = retry_hook
-        response = http_json(url, body, **kwargs)
+        with self._inflight_slot(deadline):
+            response = http_json(url, body, **kwargs)
         rows = response if isinstance(response, list) else [response]
-        self._count_rate_limits(sum(
+        rate_limited = sum(
             1 for row in rows
             if isinstance(row, dict) and "error" in row and self._is_rate_limit(row["error"])
-        ))
+        )
+        if rate_limited:
+            self._rate_limited_reply(rate_limited)
+        else:
+            self._clean_reply()
         return response
 
     @staticmethod
@@ -1240,7 +1293,10 @@ def check(addr, chain=None, any_age=False, serial=True, deep=False, early_callba
         if cnote:
             m["copycat_note"] = cnote
     settings = _rpc_settings(chain)
-    rpc = Rpc(settings["url"], settings["chunk"], settings["workers"], settings["batch"], settings["rps"])
+    rpc = Rpc(
+        settings["url"], settings["chunk"], settings["workers"], settings["batch"],
+        settings["rps"], settings["max_inflight"],
+    )
     r.update({"address": addr, "chain": chain, "market": m, "notes": []})
     timer.rpc = rpc
     timer.stage("token_info")
@@ -1448,35 +1504,41 @@ def check(addr, chain=None, any_age=False, serial=True, deep=False, early_callba
         profiles = snipers.evm_wallet_profiles(rpc, list(buys))
         r["bundles"] = snipers.relabel_bundle_groups(r["bundles"], open_ts, buys, total, profiles, held=peak_held)
 
-    timer.stage("funder_tracing")
-    sends, unresolved = first_funders(rpc, sorted(people), start, min(start + win, head), bt, r)
-    r["launch"]["funding_unresolved_count"] = unresolved
-    r["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
-    timer.stage("clusters")
-    cl = funder_clusters(sends, creator)
-    nonces = {}
-    if cl:
-        real = [f for f in cl if f.startswith("0x") and f not in KNOWN_INFRA.get(chain, {})]
-        values = rpc.batch([("eth_getTransactionCount", [f, "latest"]) for f in real])
-        nonces = {f: int(value, 16) for f, value in zip(real, values)}
-    held_all = {}
-    ws_all = sorted({w for ws in cl.values() for w in ws})
-    if ws_all:
-        res = rpc.batch([("eth_call", [{"to": addr, "data": "0x70a08231" + word(w)}, "latest"]) for w in ws_all])
-        held_all = {w: int(x or "0x0", 16) / unit for w, x in zip(ws_all, res)}
-    r["clusters"] = build_funder_clusters(
-        chain, sends, creator, recv, total, held_all, nonces, len(people)
-    )
     import creator as creator_checks
-    timer.stage("creator_context")
-    creator_cant = creator_checks.add_evm_creator_context(
-        sys.modules[__name__], rpc, r, addr, mint["transactionHash"], t0, t0_ts, head, unit, total, holder_logs,
-        early_funders=sends, early_buys=recv,
-    )
+
+    def funder_and_creator_context(local):
+        sends, unresolved = first_funders(
+            rpc, sorted(people), start, min(start + win, head), bt, local,
+        )
+        local["launch"]["funding_unresolved_count"] = unresolved
+        local["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
+        clusters = funder_clusters(sends, creator)
+        nonces = {}
+        if clusters:
+            real = [f for f in clusters if f.startswith("0x") and f not in KNOWN_INFRA.get(chain, {})]
+            values = rpc.batch([("eth_getTransactionCount", [f, "latest"]) for f in real])
+            nonces = {f: int(value, 16) for f, value in zip(real, values)}
+        held_all = {}
+        wallets = sorted({wallet for cluster in clusters.values() for wallet in cluster})
+        if wallets:
+            values = rpc.batch([
+                ("eth_call", [{"to": addr, "data": "0x70a08231" + word(wallet)}, "latest"])
+                for wallet in wallets
+            ])
+            held_all = {wallet: int(value or "0x0", 16) / unit for wallet, value in zip(wallets, values)}
+        local["clusters"] = build_funder_clusters(
+            chain, sends, creator, recv, total, held_all, nonces, len(people),
+        )
+        return creator_checks.add_evm_creator_context(
+            sys.modules[__name__], rpc, local, addr, mint["transactionHash"], t0, t0_ts, head, unit, total,
+            holder_logs, early_funders=sends, early_buys=recv,
+        )
+
     out = finish(r, rpc, addr, unit, total, burned, t0, head, holder_logs, too_many=holder_logs is None,
                  lp_history=not old, timer=timer, launch_ts=t0_ts, run_creator_history=True,
-                 run_serial=serial, deep=deep, early_callback=early_callback)
-    out["cant_check"] += [x for x in creator_cant + buyers_cant if x not in out["cant_check"]]
+                 run_serial=serial, deep=deep, early_callback=early_callback,
+                 post_early_stage=funder_and_creator_context)
+    out["cant_check"] += [x for x in buyers_cant if x not in out["cant_check"]]
     return out
 
 
@@ -1689,7 +1751,7 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,
            timer=None, launch_ts=None, run_creator_history=False, run_serial=True, deep=False,
-           early_callback=None):
+           early_callback=None, post_early_stage=None):
     import creator as creator_checks
     import creator_network as creator_network_checks
     import dump_explainer as dump_checks
@@ -1845,6 +1907,20 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
 
     network_ready = threading.Event()
     network_value = {}
+    post_early_ready = threading.Event()
+    post_early_value = {}
+    if post_early_stage is None:
+        post_early_ready.set()
+
+    def funder_stage():
+        try:
+            local = copy.deepcopy(r)
+            cant = post_early_stage(local) if post_early_stage is not None else []
+            value = stage_result(local, cant)
+            post_early_value["result"] = value
+            return value
+        finally:
+            post_early_ready.set()
 
     def creator_network_stage():
         try:
@@ -1862,18 +1938,27 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     def dump_stage():
         local = copy.deepcopy(r)
 
-        def add_creator_network(report):
+        def add_deep_context(report):
             network_ready.wait()
+            post_early_ready.wait()
             network = network_value.get("result")
             if network:
                 report["creator_network"] = copy.deepcopy(
                     network["report"].get("creator_network")
                 )
+            funding = post_early_value.get("result")
+            if funding:
+                funding_report = funding["report"]
+                for key in ("clusters", "creator_funding"):
+                    if key in funding_report:
+                        report[key] = copy.deepcopy(funding_report[key])
+                if "launch" in funding_report:
+                    report["launch"] = copy.deepcopy(funding_report["launch"])
 
         if "dump_explainer" not in local:
             dump_checks.add_evm_dump_explainer(
                 sys.modules[__name__], rpc, local, addr, head, unit,
-                before_classify=add_creator_network,
+                before_classify=add_deep_context,
             )
         return stage_result(local, (local.get("dump_explainer") or {}).get("cant_check") or [])
 
@@ -1913,50 +1998,51 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             ]
         return stage_result(local, cant)
 
-    early_parts = {}
-    early_recorded = False
-    early_value = None
-
-    def stage_completed(name, outcome):
-        nonlocal early_recorded, early_value
-        if name not in ("lp_control_liquidity_pulls", "contract_traps"):
-            return
-        early_parts[name] = outcome
-        if early_recorded or len(early_parts) != 2:
-            return
-        early_report = copy.deepcopy(r)
-        for stage_name in ("lp_control_liquidity_pulls", "contract_traps"):
-            wrapped = early_parts[stage_name]
-            value = wrapped.get("value") if isinstance(wrapped, dict) else None
-            if value:
-                early_report.setdefault("extra_flags", []).extend(value["flags"])
-                early_report.setdefault("notes", []).extend(value["notes"])
-        early_flags = flags(early_report)
-        early_text = verdict.main_verdict(
-            early_flags,
+    cheap_stages = [
+        ("contract_traps", lambda: timed_stage("contract_traps", contract_stage)),
+        ("lp_control_liquidity_pulls", lambda: timed_stage("lp_control_liquidity_pulls", lp_stage)),
+    ]
+    cheap_outcomes = run_parallel_stages(cheap_stages, max_workers=2)
+    early_report = copy.deepcopy(r)
+    for stage_name in ("lp_control_liquidity_pulls", "contract_traps"):
+        wrapped = cheap_outcomes[stage_name]
+        value = wrapped.get("value") if isinstance(wrapped, dict) else None
+        if value:
+            early_report.setdefault("extra_flags", []).extend(value["flags"])
+            early_report.setdefault("notes", []).extend(value["notes"])
+    early_value = {
+        "verdict": verdict.main_verdict(
+            flags(early_report),
             launch_checks_ran=bool(early_report.get("launch")),
             notes=early_report.get("notes"),
             unresolved_funder_share=(early_report.get("launch") or {}).get("funding_unresolved_share", 0.0),
-        )
-        early_value = {
-            "verdict": early_text,
-            "seconds": round(max(MONO() - timer.wall_started, 0.0), 3),
-        }
-        early_recorded = True
-        if early_callback is not None:
-            early_callback(early_value)
+        ),
+        "seconds": round(max(MONO() - timer.wall_started, 0.0), 3),
+    }
+    r["early_verdict"] = early_value
+    if early_callback is not None:
+        early_callback(early_value)
 
-    stages = [
+    deep_stages = []
+    if post_early_stage is not None:
+        deep_stages.append(("funder_tracing", lambda: timed_stage("funder_tracing", funder_stage)))
+    deep_stages += [
         ("creator_history", lambda: timed_stage("creator_history", creator_history_stage)),
-        ("contract_traps", lambda: timed_stage("contract_traps", contract_stage)),
-        ("lp_control_liquidity_pulls", lambda: timed_stage("lp_control_liquidity_pulls", lp_stage)),
         ("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)),
         ("creator_network", lambda: timed_stage("creator_network", creator_network_stage)),
         ("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)),
     ]
-    stage_outcomes = run_parallel_stages(stages, max_workers=4, on_complete=stage_completed)
-    if early_value is not None:
-        r["early_verdict"] = early_value
+    deep_outcomes = run_parallel_stages(deep_stages, max_workers=len(deep_stages))
+    stage_outcomes = {
+        "creator_history": deep_outcomes["creator_history"],
+        "contract_traps": cheap_outcomes["contract_traps"],
+        "lp_control_liquidity_pulls": cheap_outcomes["lp_control_liquidity_pulls"],
+        "serial_launcher": deep_outcomes["serial_launcher"],
+        "creator_network": deep_outcomes["creator_network"],
+        "dump_explainer": deep_outcomes["dump_explainer"],
+    }
+    if "funder_tracing" in deep_outcomes:
+        stage_outcomes["funder_tracing"] = deep_outcomes["funder_tracing"]
     stage_values = {}
     for name, outcome in stage_outcomes.items():
         if isinstance(outcome, dict):
@@ -1967,6 +2053,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
                 stage_values[name] = {"error": outcome["error"], "flags": [], "notes": [], "cant": []}
 
     failures = {
+        "funder_tracing": "Funder tracing and creator-context checks couldn't finish",
         "creator_history": "Creator history check couldn't finish",
         "serial_launcher": "Serial-launcher check couldn't finish",
         "creator_network": "Creator-network check couldn't finish",
@@ -1979,6 +2066,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             error = value["error"]
             value["cant"] = [f"{failures[name]} ({type(error).__name__})."]
 
+    funder_value = stage_values.get("funder_tracing") or {}
     creator_value = stage_values.get("creator_history") or {}
     serial_value = stage_values.get("serial_launcher") or {}
     network_result = stage_values.get("creator_network") or {}
@@ -1986,6 +2074,17 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     lp_value = stage_values.get("lp_control_liquidity_pulls") or {}
     contract_value = stage_values.get("contract_traps") or {}
 
+    funding_report = funder_value.get("report") or {}
+    for key in ("launch", "clusters", "creator_funding", "_creator_funding_lookups"):
+        if key in funding_report:
+            r[key] = funding_report[key]
+    for c in r.get("clusters", []):
+        c["flow_note"] = wallet_flow_note(
+            rpc, addr, c["wallets"], total, unit, complete, logs, replay_bal, pool_targets,
+        )
+        if complete and replay_bal:
+            c["held_share"] = sum(max(replay_bal.get(w, 0), 0) for w in c["wallets"]) / unit / total
+    r.setdefault("extra_flags", []).extend(funder_value.get("flags") or [])
     r.setdefault("extra_flags", []).extend(creator_value.get("flags") or [])
     serial_flags = serial_value.get("flags") or []
     for item in reversed(serial_flags):
@@ -1994,7 +2093,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     r.setdefault("extra_flags", []).extend(dump_value.get("flags") or [])
     r.setdefault("extra_flags", []).extend(lp_value.get("flags") or [])
     r.setdefault("extra_flags", []).extend(contract_value.get("flags") or [])
-    for value in (creator_value, serial_value, network_result, dump_value, lp_value, contract_value):
+    for value in (funder_value, creator_value, serial_value, network_result, dump_value, lp_value, contract_value):
         r.setdefault("notes", []).extend(value.get("notes") or [])
     for name, key in (
         ("serial_launcher", "serial"),
@@ -2010,7 +2109,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     creator_network_cant = network_result.get("cant") or []
     dump_cant = dump_value.get("cant") or []
     stage_cant = []
-    for value in (creator_value, serial_value, lp_value):
+    for value in (funder_value, creator_value, serial_value, lp_value):
         stage_cant.extend(value.get("cant") or [])
     timer.stage("verdict")
     r["flags"] = flags(r)
@@ -2145,7 +2244,8 @@ def fmt_timings(r):
                                       "rpc_calls": sum(values["rpc_calls"] for _, values in rows),
                                       "rate_limited": sum(values.get("rate_limited", 0) for _, values in rows)}
     lines.append(f"Total wall time: {total['seconds']:.3f}s · {total['rpc_calls']} calls · "
-                 f"{total.get('rate_limited', 0)} rate limited")
+                 f"{total.get('rate_limited', 0)} rate limited"
+                 + (f" · final in-flight cap {total['max_inflight']}" if "max_inflight" in total else ""))
     return "\n".join(lines)
 
 

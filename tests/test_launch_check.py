@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -140,6 +141,20 @@ class Timings(unittest.TestCase):
         self.assertEqual(report["timings"]["second"], {"seconds": 2.75, "rpc_calls": 5, "rate_limited": 1})
         self.assertEqual(report["timings"]["total"], {"seconds": 4.0, "rpc_calls": 8, "rate_limited": 3})
 
+    def test_total_timing_records_the_final_inflight_cap(self):
+        class FakeRpc:
+            request_count = 4
+            rate_limited = 2
+            max_inflight = 5
+
+        ticks = iter((0.0, 1.0))
+        report = {}
+        timer = cc.StageTimer(report, FakeRpc(), clock=lambda: next(ticks))
+        timer.finish()
+        self.assertEqual(report["timings"]["total"], {
+            "seconds": 1.0, "rpc_calls": 0, "rate_limited": 0, "max_inflight": 5,
+        })
+
     def test_timings_cli_prints_sorted_table_and_default_is_unchanged(self):
         report = {"timings": {
             "fast": {"seconds": 0.25, "rpc_calls": 1},
@@ -255,6 +270,74 @@ class EarlyVerdict(unittest.TestCase):
             cc.run([CREATOR, "--json", "--deep"])
         self.assertFalse(seen[0]["serial"])
         self.assertTrue(seen[1]["deep"])
+
+    def test_early_verdict_precedes_deep_stages_and_matches_when_they_add_no_flags(self):
+        import contract_traps
+        import creator
+        import creator_network
+        import dump_explainer
+        import serial_launcher
+
+        early_ready = threading.Event()
+        deep_saw_early = []
+
+        def deep_started(*args, **kwargs):
+            deep_saw_early.append(early_ready.is_set())
+            time.sleep(0.02)
+            return []
+
+        def network_started(cc_module, rpc, report, *args, **kwargs):
+            deep_started()
+            report["creator_network"] = {"cant_check": []}
+
+        def dump_started(cc_module, rpc, report, *args, **kwargs):
+            deep_started()
+            report["dump_explainer"] = {"cant_check": []}
+
+        def funder_started(report):
+            deep_started()
+            report["clusters"] = []
+            return []
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def batch(self, calls, deadline=None):
+                return []
+
+        report = {
+            "address": CREATOR,
+            "chain": "base",
+            "market": {"pairs": [], "pairs_any": [], "pair_liquidity": {}},
+            "notes": [],
+            "extra_flags": [],
+            "supply": {},
+        }
+        patches = (
+            mock.patch.object(cc, "gt_holders", return_value=None),
+            mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])),
+            mock.patch.object(cc, "lp_control", return_value=([], [])),
+            mock.patch.object(cc, "lp_control_v4", return_value=([], [])),
+            mock.patch.object(cc, "liquidity_pulls", return_value=[]),
+            mock.patch.object(cc, "v4_manager", return_value=None),
+            mock.patch.object(contract_traps, "check_contract_traps", return_value={}),
+            mock.patch.object(creator, "add_evm_creator_history", side_effect=deep_started),
+            mock.patch.object(serial_launcher, "check", side_effect=deep_started),
+            mock.patch.object(creator_network, "add_evm_creator_network", side_effect=network_started),
+            mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=dump_started),
+        )
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], \
+                patches[7], patches[8], patches[9], patches[10]:
+            result = cc.finish(
+                report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[],
+                run_creator_history=True,
+                early_callback=lambda value: early_ready.set(),
+                post_early_stage=funder_started,
+            )
+
+        self.assertEqual(deep_saw_early, [True] * 5)
+        self.assertEqual(result["early_verdict"]["verdict"], result["verdict"])
 
 
 class Replay(unittest.TestCase):
@@ -410,6 +493,41 @@ class RpcCall(unittest.TestCase):
         with cc.ThreadPoolExecutor(8) as ex:
             list(ex.map(lambda _: rpc.call_once("method", []), range(1000)))
         self.assertEqual(rpc.request_count, 1000)
+
+    def test_global_inflight_cap_is_shared_across_threads(self):
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def reply(url, body=None, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            self._sleep(0.01)
+            with lock:
+                active -= 1
+            return {"result": True}
+
+        cc.http_json = reply
+        rpc = cc.Rpc("u", 1000, 12, max_inflight=3)
+        with cc.ThreadPoolExecutor(12) as executor:
+            list(executor.map(lambda _: rpc.call_once("method", []), range(24)))
+        self.assertEqual(peak, 3)
+
+    def test_inflight_cap_lowers_on_rate_limit_and_recovers_after_clean_replies(self):
+        replies = [
+            {"error": {"code": 429, "message": "rate limited"}},
+            {"result": True},
+        ]
+        cc.http_json = lambda url, body=None, **kwargs: replies.pop(0) if replies else {"result": True}
+        rpc = cc.Rpc("u", 1000, 1, max_inflight=4)
+
+        self.assertTrue(rpc.call("method", []))
+        self.assertEqual(rpc.max_inflight, 3)
+        for _ in range(cc.INFLIGHT_RECOVERY_REPLIES - 1):
+            self.assertTrue(rpc.call_once("method", []))
+        self.assertEqual(rpc.max_inflight, 4)
 
     def test_oversize_logs_refused_with_http_400_are_split(self):
         import io
@@ -1509,6 +1627,13 @@ class ChainChunks(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             settings = cc._rpc_settings("elysium")
         self.assertEqual((settings["chunk"], settings["workers"], settings["batch"]), (321, 3, 20))
+
+    def test_keyed_rpc_defaults_to_eight_inflight_and_env_overrides_it(self):
+        with mock.patch.dict(os.environ, {"RPC_ELYSIUM": "https://keyed.example"}, clear=True):
+            self.assertEqual(cc._rpc_settings("elysium")["max_inflight"], 8)
+        env = {"RPC_ELYSIUM": "https://keyed.example", "LAUNCH_CHECK_MAX_INFLIGHT": "5"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(cc._rpc_settings("elysium")["max_inflight"], 5)
 
 
 class Solana(unittest.TestCase):

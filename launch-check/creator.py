@@ -443,7 +443,7 @@ def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, l
         "after": 0,
         "count": 300,
     }
-    traces = rpc.call("trace_filter", [params])  # some public RPCs don't support this method
+    traces = rpc.call("trace_filter", [params], deadline=stop)  # some public RPCs don't support this method
     addrs = []
     block_by_addr = {}
     for tr in traces or []:
@@ -665,6 +665,8 @@ def add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head):
             block_time_s,
             deadline,
         )
+    except TimeoutError:
+        cant.append(f"Creator history check couldn't finish: timed out after {MAX_HISTORY_SECONDS} seconds.")
     except RuntimeError as e:
         if "trace_filter" in str(e) and ("-32601" in str(e) or "not available" in str(e) or "does not exist" in str(e)):
             cant.append("Creator history on this EVM chain wasn't checked because this RPC has no trace API; "

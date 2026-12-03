@@ -4,6 +4,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -286,7 +287,7 @@ class SerialLauncherTests(unittest.TestCase):
         sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
         self.assertEqual(order[:3], [creators[addr(102)], creators[addr(101)], creators[addr(100)]])
 
-    def test_missing_source_hop2_gets_30_day_budget_before_candidate_calls(self):
+    def test_candidate_fetch_precedes_missing_source_hop2_trace(self):
         events = []
         r = self.report()
         r["creator_funding"]["funder_of_funder"] = None
@@ -304,10 +305,11 @@ class SerialLauncherTests(unittest.TestCase):
         cc.first_funder = first_funder
         sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
         self.assertEqual(r["creator_funding"]["funder_of_funder"], self.HOP2)
-        self.assertEqual(events[0][0], "funder")
-        self.assertLessEqual(events[0][2], 30)
-        self.assertEqual(events[0][3], 30)
-        self.assertEqual(events[0][4:], (899, 899))
+        self.assertEqual(events[0][0], "agora")
+        funder = next(event for event in events if event[0] == "funder")
+        self.assertLessEqual(funder[2], 30)
+        self.assertEqual(funder[3], 30)
+        self.assertEqual(funder[4:], (899, 899))
 
     def test_timeout_keeps_completed_candidate_results_and_counts(self):
         rows = self.launches(2)
@@ -409,6 +411,71 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertEqual(rpc.rate_limits, 2)
         self.assertGreater(http_attempts, 2)
         self.assertNotIn("error", r["serial"])
+
+    def test_agora_candidate_fetch_does_not_wait_for_rpc_capacity(self):
+        release_rpc = threading.Event()
+        fetch_started = threading.Event()
+        occupied = threading.Barrier(3)
+        rpc = cc.Rpc("unused", 1_000, 2, max_inflight=2)
+
+        def hold_slot():
+            with rpc._inflight_slot():
+                occupied.wait()
+                release_rpc.wait(1)
+
+        holders = [threading.Thread(target=hold_slot) for _ in range(2)]
+        for holder in holders:
+            holder.start()
+        occupied.wait()
+
+        def fetch(url, deadline=None):
+            fetch_started.set()
+            return {"tokens": []}
+
+        def rpc_json(url, body=None, **kwargs):
+            replies = []
+            for item in body:
+                result = (
+                    {"timestamp": hex(self.NOW)}
+                    if item["method"] == "eth_getBlockByNumber" else "0xa"
+                )
+                replies.append({"id": item["id"], "result": result})
+            return replies
+
+        r = self.report()
+        worker = threading.Thread(target=sl.check, args=(
+            cc, rpc, r, self.TOKEN, 1000, 1100,
+        ), kwargs={"now": self.NOW, "fetch_json": fetch})
+        saved_http = cc.http_json
+        cc.http_json = rpc_json
+        try:
+            worker.start()
+            self.assertTrue(fetch_started.wait(0.2))
+        finally:
+            release_rpc.set()
+            worker.join(2)
+            for holder in holders:
+                holder.join(2)
+            cc.http_json = saved_http
+        self.assertFalse(worker.is_alive())
+
+    def test_agora_rpc_timeout_after_candidate_fetch_reports_partial_counts(self):
+        launches = self.launches(2)
+
+        class TimedOutRpc(AgoraRpc):
+            def batch(self, calls, deadline=None):
+                raise TimeoutError("RPC deadline reached")
+
+        r = self.report()
+        cant = sl.check(
+            cc, TimedOutRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": launches},
+        )
+
+        self.assertTrue(r["serial"]["partial"])
+        self.assertEqual(r["serial"]["total"], 2)
+        self.assertNotIn("error", r["serial"])
+        self.assertFalse(any("not checked" in line for line in cant), cant)
 
     def test_sibling_records_and_flag_name_the_exact_matching_source(self):
         funders = {

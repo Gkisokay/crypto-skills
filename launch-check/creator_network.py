@@ -890,6 +890,16 @@ def add_evm_creator_network(cc, rpc, r, token, head, token_unit, total, clock=ti
                     "(trace reads failed)"
                 )
         result["capped"] = result["capped"] or bool(history_state["capped"])
+        contract_note = "couldn't check related/controlled contracts"
+        if result["capped"] and not any(
+                note.startswith(contract_note) for note in result["cant_check"]):
+            if result["calls"] >= CREATOR_NETWORK_CALL_CAP:
+                reason = "call cap reached"
+            elif clock() >= deadline:
+                reason = "deadline reached"
+            else:
+                reason = "wallet history scan was capped"
+            stage_error("related/controlled contracts", RuntimeError(reason))
         result["cant_check"] += [x for x in history_state["cant_check"] if x not in result["cant_check"]]
         result["cant_check"] = list(dict.fromkeys(result["cant_check"]))
         result["seconds"] = round(max(clock() - started, 0.0), 3)

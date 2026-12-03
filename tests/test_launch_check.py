@@ -211,10 +211,9 @@ class ParallelStages(unittest.TestCase):
         self.assertIsInstance(results["bad"], RuntimeError)
         self.assertEqual(results["good"], {"value": 2})
 
-    def test_prestarted_creator_stage_results_match_later_direct_order(self):
+    def test_prestarted_creator_history_and_serial_match_later_direct_order(self):
         import contract_traps
         import creator
-        import creator_network
         import serial_launcher
 
         class FakeRpc:
@@ -249,14 +248,8 @@ class ParallelStages(unittest.TestCase):
             local["notes"].append("serial note")
             return ["serial unavailable"]
 
-        def network(cc_module, rpc, local, *args, **kwargs):
-            local["creator_network"] = {"cant_check": ["network unavailable"]}
-            local["extra_flags"].append("network flag")
-            local["notes"].append("network note")
-
         with mock.patch.object(creator, "add_evm_creator_history", side_effect=history), \
                 mock.patch.object(serial_launcher, "check", side_effect=serial), \
-                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=network), \
                 mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
                 mock.patch.object(cc, "lp_control", return_value=([], [])), \
                 mock.patch.object(cc, "lp_control_v4", return_value=([], [])), \
@@ -268,13 +261,11 @@ class ParallelStages(unittest.TestCase):
             prestarted_values = {
                 "creator_history": prestarted.creator_history_outcome()["value"],
                 "serial_launcher": prestarted.serial_launcher_outcome()["value"],
-                "creator_network": prestarted.creator_network_outcome()["value"],
             }
             prestarted.shutdown()
             direct_values = {
                 "creator_history": cc._creator_history_stage(rpc, report, CREATOR, 10, 100, 20),
                 "serial_launcher": cc._serial_stage(rpc, report, CREATOR, 10, 20, True, False),
-                "creator_network": cc._creator_network_stage(rpc, report, CREATOR, 20, 1, 1),
             }
 
         self.assertEqual(prestarted_values, direct_values)
@@ -349,6 +340,10 @@ class EarlyVerdict(unittest.TestCase):
 
         early_ready = threading.Event()
         deep_saw_early = []
+        funder_done = threading.Event()
+        network_invoked = threading.Event()
+        funder_saw_network = []
+        network_funding = []
 
         def deep_started(*args, **kwargs):
             deep_saw_early.append(early_ready.is_set())
@@ -357,6 +352,9 @@ class EarlyVerdict(unittest.TestCase):
 
         def network_started(cc_module, rpc, report, *args, **kwargs):
             deep_started()
+            network_invoked.set()
+            funder_done.wait(0.2)
+            network_funding.append(report.get("creator_funding"))
             report["creator_network"] = {"cant_check": []}
 
         def dump_started(cc_module, rpc, report, *args, **kwargs):
@@ -365,7 +363,10 @@ class EarlyVerdict(unittest.TestCase):
 
         def funder_started(report):
             deep_started()
+            funder_saw_network.append(network_invoked.wait(0.05))
             report["clusters"] = []
+            report["creator_funding"] = {"funder": CREATOR}
+            funder_done.set()
             return []
 
         class FakeRpc:
@@ -406,6 +407,8 @@ class EarlyVerdict(unittest.TestCase):
             )
 
         self.assertEqual(deep_saw_early, [True] * 5)
+        self.assertEqual(funder_saw_network, [False])
+        self.assertEqual(network_funding, [{"funder": CREATOR}])
         self.assertEqual(result["early_verdict"]["verdict"], result["verdict"])
 
     def test_deep_higher_severity_flag_recomputes_final_verdict_and_prints_mismatch(self):
@@ -1042,7 +1045,7 @@ class AnyAge(unittest.TestCase):
                             for n in r["notes"]), r["notes"])
         self.assertEqual(len(self.serial_calls), 1)
 
-    def test_creator_only_and_cheap_stages_start_before_full_transfer_fetch_finishes(self):
+    def test_independent_stages_start_before_transfer_fetch_and_network_waits(self):
         import contract_traps
         import creator
         import creator_network
@@ -1064,7 +1067,7 @@ class AnyAge(unittest.TestCase):
                     fetch_started.set()
                     self_test.assertTrue(history_started.wait(0.5))
                     self_test.assertTrue(serial_started.wait(0.5))
-                    self_test.assertTrue(network_started.wait(0.5))
+                    self_test.assertFalse(network_started.is_set())
                     self_test.assertTrue(lp_started.wait(0.5))
                     self_test.assertTrue(pulls_started.wait(0.5))
                     self_test.assertTrue(traps_started.wait(0.5))
@@ -1097,6 +1100,7 @@ class AnyAge(unittest.TestCase):
             cc.check(self.TOKEN, "base", any_age=True)
         finally:
             cc.MAX_AGE_DAYS = old_max_age
+        self.assertTrue(network_started.is_set())
 
     def test_early_verdict_does_not_wait_for_full_transfer_history(self):
         import contract_traps

@@ -1322,6 +1322,25 @@ class CreatorNetworkTests(unittest.TestCase):
             r["creator_network"]["cant_check"],
         )
 
+    def test_capped_contract_stage_with_no_contracts_read_is_disclosed(self):
+        def capped_read(budget, candidates, network_labels, head):
+            budget.state["capped"] = True
+            return {}, None
+
+        r = self.report()
+        with mock.patch.object(creator_network.wallet_history, "evm_sent_transactions", return_value=[]), \
+                mock.patch.object(creator_network, "_called_contracts", return_value={}), \
+                mock.patch.object(creator_network, "_read_contracts", side_effect=capped_read):
+            creator_network.add_evm_creator_network(
+                cc, FakeRpc(self.CREATOR, self.CONTRACT, self.HOP1, self.HOP2),
+                r, addr(40), 100, 10**18, 1_000,
+            )
+
+        self.assertTrue(any(
+            note.startswith("couldn't check related/controlled contracts fully:")
+            for note in r["creator_network"]["cant_check"]
+        ), r["creator_network"]["cant_check"])
+
     def test_solana_exception_and_call_cap_are_stated(self):
         r = {"chain": "solana", "creator": "Creator11111111111111111111111111111111111", "extra_flags": []}
 

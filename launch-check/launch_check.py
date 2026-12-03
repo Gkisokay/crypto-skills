@@ -1423,7 +1423,7 @@ class _PrestartedEvmStages:
         self.wall_started = wall_started
         self.early_callback = early_callback
         self.base = copy.deepcopy(report)
-        self.executor = ThreadPoolExecutor(max_workers=6)
+        self.executor = ThreadPoolExecutor(max_workers=5)
         self.v4_pool_manager = None
         self.futures = {
             "contract_traps": self.executor.submit(
@@ -1444,10 +1444,6 @@ class _PrestartedEvmStages:
             "serial_launcher": self.executor.submit(
                 _timed_stage, rpc, "serial_launcher",
                 lambda: _serial_stage(rpc, self.base, addr, t0, head, run_serial, deep),
-            ),
-            "creator_network": self.executor.submit(
-                _timed_stage, rpc, "creator_network",
-                lambda: _creator_network_stage(rpc, self.base, addr, head, unit, total),
             ),
         }
 
@@ -1497,9 +1493,6 @@ class _PrestartedEvmStages:
 
     def serial_launcher_outcome(self):
         return self.futures["serial_launcher"].result()
-
-    def creator_network_outcome(self):
-        return self.futures["creator_network"].result()
 
     def shutdown(self):
         self.executor.shutdown(wait=True)
@@ -2121,7 +2114,15 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
 
     def creator_network_stage():
         try:
-            value = _creator_network_stage(rpc, r, addr, head, unit, total)
+            post_early_ready.wait()
+            network_report = copy.deepcopy(r)
+            funding = post_early_value.get("result")
+            if funding:
+                funding_report = funding["report"]
+                for key in ("launch", "clusters", "creator_funding", "_creator_funding_lookups"):
+                    if key in funding_report:
+                        network_report[key] = copy.deepcopy(funding_report[key])
+            value = _creator_network_stage(rpc, network_report, addr, head, unit, total)
             network_value["result"] = value
             return value
         finally:
@@ -2131,11 +2132,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         local = copy.deepcopy(r)
 
         def add_deep_context(report):
-            if prestarted is not None:
-                network = prestarted.creator_network_outcome().get("value")
-            else:
-                network_ready.wait()
-                network = network_value.get("result")
+            network_ready.wait()
+            network = network_value.get("result")
             post_early_ready.wait()
             if network:
                 report["creator_network"] = copy.deepcopy(
@@ -2227,13 +2225,12 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     if prestarted is None:
         deep_stages.append(("creator_history", lambda: timed_stage("creator_history", creator_history_stage)))
         deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
-        deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
+    deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
     deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
     deep_outcomes = run_parallel_stages(deep_stages, max_workers=len(deep_stages))
     if prestarted is not None:
         deep_outcomes["creator_history"] = prestarted.creator_history_outcome()
         deep_outcomes["serial_launcher"] = prestarted.serial_launcher_outcome()
-        deep_outcomes["creator_network"] = prestarted.creator_network_outcome()
         prestarted.shutdown()
     stage_outcomes = {
         "creator_history": deep_outcomes["creator_history"],

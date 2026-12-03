@@ -18,6 +18,8 @@ SERIAL_RECIPIENT_CAP = 50
 SOURCE_FUNDING_SECONDS = 30
 AGORA_CANDIDATE_CAP = 60
 AGORA_NEW_PAGE_CAP = 30
+AGORA_FETCH_SECONDS = 15
+AGORA_FETCH_ATTEMPTS = 3
 WINDOW_7D = 7 * 86400
 WINDOW_30D = 30 * 86400
 AGORA_LIST = "https://www.agoradex.app/api/tokens?sort={sort}&launchpad=all&limit=200&offset={offset}"
@@ -119,13 +121,21 @@ def _retry_rate_limited(operation, stop):
 
 
 def _fetch(fetch_json, url, stop):
-    def fetch():
+    attempt = 0
+    while True:
+        _remaining(stop)
         try:
             return fetch_json(url, deadline=stop)
         except TypeError:
             return fetch_json(url)
-
-    return _retry_rate_limited(fetch, stop)
+        except OSError as error:
+            attempt += 1
+            if attempt >= AGORA_FETCH_ATTEMPTS:
+                raise
+            left = _remaining(stop)
+            wait = min(0.25 * (2 ** (attempt - 1)), left)
+            if wait > 0:
+                time.sleep(wait)
 
 
 def _rpc_batch(rpc, calls, stop):
@@ -393,9 +403,15 @@ def _candidate(row, now):
 def _agora_candidates(fetch_json, now, stop):
     candidates = {}
     malformed = 0
+    partial = False
     for sort in ("volume", "trades"):
         for offset in (0, 200):
-            rows = _rows(_fetch(fetch_json, AGORA_LIST.format(sort=sort, offset=offset), stop))
+            try:
+                page = _fetch(fetch_json, AGORA_LIST.format(sort=sort, offset=offset), stop)
+            except TimeoutError:
+                partial = True
+                break
+            rows = _rows(page)
             for row in rows:
                 candidate = _candidate(row, now)
                 if candidate is None:
@@ -406,12 +422,19 @@ def _agora_candidates(fetch_json, now, stop):
                 old = candidates.get(candidate["address"])
                 if old is None or candidate["volume"] > old["volume"]:
                     candidates[candidate["address"]] = candidate
+        if partial:
+            break
 
     offset = 0
     cutoff_24h = now - 86400
     pages = 0
-    while pages < AGORA_NEW_PAGE_CAP:
-        rows = _rows(_fetch(fetch_json, AGORA_LIST.format(sort="new", offset=offset), stop))
+    while not partial and pages < AGORA_NEW_PAGE_CAP:
+        try:
+            page = _fetch(fetch_json, AGORA_LIST.format(sort="new", offset=offset), stop)
+        except TimeoutError:
+            partial = True
+            break
+        rows = _rows(page)
         pages += 1
         if not rows:
             break
@@ -433,7 +456,7 @@ def _agora_candidates(fetch_json, now, stop):
         if oldest <= cutoff_24h:
             break
         offset += 200
-    return list(candidates.values()), malformed
+    return list(candidates.values()), malformed, partial
 
 
 def _creator_funding(cc, rpc, creator, block, block_time_s, stop):
@@ -512,7 +535,7 @@ def _finish(r, serial, siblings):
         r.setdefault("extra_flags", []).insert(0, _flag(serial))
 
 
-def _agora_check(cc, rpc, r, token, head, now, stop, fetch_json, path):
+def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, path):
     serial = _blank("agora")
     cache = _load_cache(path)
     siblings = {}
@@ -532,19 +555,23 @@ def _agora_check(cc, rpc, r, token, head, now, stop, fetch_json, path):
                     "hop2": current_funding.get("funder_of_funder"),
                     "how": current_funding.get("how"),
                 }
+        candidate_stop = min(stop, time.monotonic() + AGORA_FETCH_SECONDS)
+        launches, malformed, candidate_partial = _agora_candidates(fetch_json, now, candidate_stop)
+        serial["malformed"] += malformed
+        serial["partial"] = candidate_partial
+        launches = [row for row in launches if row["address"] != token]
+        launch_ts = (r.get("launch") or {}).get("ts") or now
+        launches.sort(key=lambda row: (abs(row["created"] - launch_ts), -row["volume"], -row["created"]))
+        launches = launches[:AGORA_CANDIDATE_CAP]
+        serial["total"] = len(launches)
+
+        cant.extend(_ensure_source_hops(cc, rpc, r, launch_block, stop))
         serial["sources"] = _eligible_sources(cc, rpc, r, stop)
         if not serial["sources"]:
             serial["partial"] = True
             serial["error"] = "no eligible creator or early-buyer funding source was traced"
             r["serial"] = serial
             return [NO_SOURCES]
-        launches, malformed = _agora_candidates(fetch_json, now, stop)
-        serial["malformed"] += malformed
-        launches = [row for row in launches if row["address"] != token]
-        launch_ts = (r.get("launch") or {}).get("ts") or now
-        launches.sort(key=lambda row: (abs(row["created"] - launch_ts), -row["volume"], -row["created"]))
-        launches = launches[:AGORA_CANDIDATE_CAP]
-        serial["total"] = len(launches)
         head_ts = _block_times(rpc, [head], stop)[head]
         block_time_s = (r.get("launch") or {}).get("block_time_s") or 1.0
         workers = 4 if getattr(rpc, "rps", None) is None else 1
@@ -786,13 +813,13 @@ def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cach
     provider = "agora" if r.get("chain") == "elysium" else "trace_filter"
     source_cant = []
     try:
-        source_cant = _ensure_source_hops(cc, rpc, r, launch_block, stop)
         if r.get("chain") == "elysium":
             fetch = fetch_json or (
                 lambda url, deadline=None: cc.http_json(url, tries=1, deadline=deadline)
             )
-            cant = _agora_check(cc, rpc, r, token, head, now, stop, fetch, path)
+            cant = _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch, path)
         else:
+            source_cant = _ensure_source_hops(cc, rpc, r, launch_block, stop)
             cant = _trace_check(cc, rpc, r, token, head, now, stop, path)
         return source_cant + [line for line in cant if line not in source_cant]
     except Exception as error:

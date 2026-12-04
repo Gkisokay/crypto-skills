@@ -106,7 +106,7 @@ MAX_HUMAN_SPAN_S = 30 * 86400
 INFLIGHT_RECOVERY_REPLIES = 20
 
 
-def run_parallel_stages(stages, max_workers=4, on_complete=None, rpc=None):
+def run_parallel_stages(stages, max_workers=4, on_complete=None, rpc=None, cancel_events=()):
     """Run isolated stage callables together and return outcomes in declared order."""
     completed = {}
     executor = ThreadPoolExecutor(max_workers=max_workers)
@@ -124,6 +124,8 @@ def run_parallel_stages(stages, max_workers=4, on_complete=None, rpc=None):
     except BaseException:
         if rpc is not None and hasattr(rpc, "cancel_work"):
             rpc.cancel_work()
+        for event in cancel_events:
+            event.set()
         for future in futures:
             future.cancel()
         kwargs = {"wait": False}
@@ -1697,6 +1699,7 @@ class _PrestartedEvmStages:
         self.executor = ThreadPoolExecutor(max_workers=4)
         self.closed = False
         self.cancelled = threading.Event()
+        self.cancel_events = []
         self._transfer_logs_ready = threading.Event()
         self._transfer_logs = []
         self._transfer_logs_lock = threading.Lock()
@@ -1792,6 +1795,8 @@ class _PrestartedEvmStages:
             self._transfer_logs_ready.set()
             if hasattr(self.rpc, "cancel_work"):
                 self.rpc.cancel_work()
+            for event in self.cancel_events:
+                event.set()
         kwargs = {"wait": not cancel_futures}
         if sys.version_info >= (3, 9):
             kwargs["cancel_futures"] = cancel_futures
@@ -2457,7 +2462,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         advice = (
             "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode)."
             if r.get("chain") in ("ethereum", "base", "bsc", "hyperevm") else
-            holder_replay_advice(r.get("chain"))
+            f"set RPC_{(r.get('chain') or '<CHAIN>').upper()} to a keyed archive RPC."
         )
         extra_cant.append("Wallet-farm and fake-volume checks couldn't complete on this RPC "
                           f"({type(e).__name__}); {advice}")
@@ -2482,13 +2487,18 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     def timed_stage(name, stage):
         return _timed_stage(rpc, name, stage)
 
+    def wait_until_ready(event):
+        event.wait()
+        if hasattr(rpc, "_raise_if_cancelled"):
+            rpc._raise_if_cancelled()
+
     def creator_history_stage():
         if run_creator_history:
             return _creator_history_stage(rpc, r, addr, t0, launch_ts, head)
         return stage_result(copy.deepcopy(r))
 
     def serial_stage():
-        post_early_ready.wait()
+        wait_until_ready(post_early_ready)
         serial_report = copy.deepcopy(r)
         funding = post_early_value.get("result")
         if funding:
@@ -2506,6 +2516,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     network_value = {}
     post_early_ready = threading.Event()
     post_early_value = {}
+    if prestarted is not None:
+        prestarted.cancel_events.extend((post_early_ready, network_ready))
     if post_early_stage is None:
         post_early_ready.set()
 
@@ -2532,7 +2544,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
 
     def creator_network_stage():
         try:
-            post_early_ready.wait()
+            wait_until_ready(post_early_ready)
             network_report = copy.deepcopy(r)
             funding = post_early_value.get("result")
             if funding:
@@ -2550,9 +2562,9 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         local = copy.deepcopy(r)
 
         def add_deep_context(report):
-            network_ready.wait()
+            wait_until_ready(network_ready)
             network = network_value.get("result")
-            post_early_ready.wait()
+            wait_until_ready(post_early_ready)
             if network:
                 report["creator_network"] = copy.deepcopy(
                     network["report"].get("creator_network")
@@ -2647,7 +2659,10 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
     deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
     deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
-    deep_outcomes = run_parallel_stages(deep_stages, max_workers=len(deep_stages), rpc=rpc)
+    deep_outcomes = run_parallel_stages(
+        deep_stages, max_workers=len(deep_stages), rpc=rpc,
+        cancel_events=(post_early_ready, network_ready),
+    )
     if prestarted is not None:
         deep_outcomes["creator_history"] = prestarted.creator_history_outcome()
         prestarted.shutdown()

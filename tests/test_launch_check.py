@@ -234,6 +234,77 @@ class ParallelStages(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.2)
         self.assertTrue(rpc.cancelled)
 
+    def test_keyboard_interrupt_releases_ready_waiters(self):
+        post_early_ready = threading.Event()
+        network_ready = threading.Event()
+        waiters_started = threading.Barrier(3)
+        waiters_stopped = [threading.Event(), threading.Event()]
+
+        class FakeRpc:
+            def __init__(self):
+                self._cancelled = threading.Event()
+
+            def cancel_work(self):
+                self._cancelled.set()
+
+            def _raise_if_cancelled(self):
+                if self._cancelled.is_set():
+                    raise RuntimeError("RPC work cancelled")
+
+        rpc = FakeRpc()
+
+        def waiter(ready, stopped):
+            waiters_started.wait()
+            ready.wait()
+            try:
+                rpc._raise_if_cancelled()
+            finally:
+                stopped.set()
+
+        def interrupt():
+            waiters_started.wait()
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            cc.run_parallel_stages([
+                ("post", lambda: waiter(post_early_ready, waiters_stopped[0])),
+                ("network", lambda: waiter(network_ready, waiters_stopped[1])),
+                ("interrupt", interrupt),
+            ], max_workers=3, rpc=rpc,
+                cancel_events=(post_early_ready, network_ready))
+
+        self.assertTrue(post_early_ready.is_set())
+        self.assertTrue(network_ready.is_set())
+        self.assertTrue(all(stopped.wait(0.2) for stopped in waiters_stopped))
+
+    def test_check_finally_releases_registered_ready_waiters(self):
+        post_early_ready = threading.Event()
+        network_ready = threading.Event()
+
+        class FakeRpc:
+            def cancel_work(self):
+                pass
+
+        stages = object.__new__(cc._PrestartedEvmStages)
+        stages.closed = False
+        stages.cancelled = threading.Event()
+        stages.cancel_events = [post_early_ready, network_ready]
+        stages._publish_lock = threading.Lock()
+        stages._transfer_logs_ready = threading.Event()
+        stages.rpc = FakeRpc()
+        stages.executor = mock.Mock()
+
+        def interrupt(_addr, _chain, _any_age, _serial, _deep, _callback, prestarted):
+            prestarted.append(stages)
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(cc, "_check", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            cc.check("token")
+
+        self.assertTrue(post_early_ready.is_set())
+        self.assertTrue(network_ready.is_set())
+        stages.executor.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
     def test_lp_note_stays_before_copycat_note(self):
         import contract_traps
         import creator_network
@@ -1110,6 +1181,59 @@ class Replay(unittest.TestCase):
 
         self.assertTrue(streamed.trimmed)
         self.assertEqual(trimmed_note, full_note)
+
+    def test_trimmed_keyed_replay_runs_real_wallet_farm_check(self):
+        token = "0x" + "9" * 40
+        pool = "0x" + "8" * 40
+        farm = ["0x" + f"{i:040x}" for i in range(1, 26)]
+        funder = "0x" + "7" * 40
+
+        def transfer(frm, to, amount, block):
+            return {
+                "blockNumber": hex(block),
+                "transactionHash": "0x" + f"{block:064x}",
+                "topics": [cc.TRANSFER, "0x" + "0" * 24 + frm[2:], "0x" + "0" * 24 + to[2:]],
+                "data": hex(amount),
+            }
+
+        streamed = cc.TransferReplay(
+            cap=cc.KEYED_MAX_LOGS, creator=CREATOR, token=token, swap_sources={pool},
+            launch_block=1, launch_window_blocks=100, recent_from_block=400_000,
+        )
+        streamed.consume([transfer(pool, wallet, 1, 10 + i) for i, wallet in enumerate(farm)])
+        filler = transfer("0x" + "6" * 40, "0x" + "5" * 40, 0, 200_000)
+        streamed.consume([filler] * (cc.MAX_LOGS + 1))
+
+        class FakeRpc:
+            def batch(self, calls, deadline=None):
+                out = []
+                for method, params in calls:
+                    if method == "eth_getCode":
+                        out.append("0x")
+                    elif method == "eth_getTransactionCount":
+                        out.append("0x1")
+                    elif method == "eth_getBalance":
+                        out.append("0x1")
+                    elif method == "eth_getBlockByNumber":
+                        out.append({"transactions": [
+                            {"to": wallet, "from": funder, "value": "0x1"}
+                            for wallet in farm
+                        ]})
+                    else:
+                        raise AssertionError((method, params))
+                return out
+
+        flags, cant = cc.holder_patterns.evm_holder_pattern_flags(
+            FakeRpc(), token, len(farm), 1, {}, streamed.logs, streamed.balances, [pool], 2.0,
+            first_receive_block=streamed.first_receive_block,
+            replay_advice=cc.holder_replay_advice("base"),
+        )
+
+        self.assertTrue(streamed.complete)
+        self.assertTrue(streamed.trimmed)
+        self.assertGreater(streamed.transfer_count, cc.MAX_LOGS)
+        self.assertTrue(any("wallets hold 100.0% in near-equal slices" in flag for flag in flags), flags)
+        self.assertFalse(any("needs a full holder replay" in line for line in cant), cant)
 
     def test_streaming_replay_keeps_provisional_window_below_public_cap(self):
         def log(frm, to, block):
@@ -4435,6 +4559,26 @@ class HolderPatternHookErrors(unittest.TestCase):
             "Wallet-farm and fake-volume checks couldn't complete on this RPC (RuntimeError); "
             "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode).",
         )
+
+    def test_finish_reports_non_publicnode_holder_pattern_error_with_rpc_env(self):
+        class FakeRpc:
+            pass
+
+        for chain, rpc_env in (("robinhood", "RPC_ROBINHOOD"), ("elysium", "RPC_ELYSIUM")):
+            with self.subTest(chain=chain), mock.patch.object(
+                    cc.holder_patterns, "evm_holder_pattern_flags", side_effect=RuntimeError("rpc limit")), \
+                    mock.patch.object(cc, "gt_holders", return_value=None):
+                out = cc.finish(
+                    {"address": "0x" + "ab" * 20, "chain": chain, "notes": [], "supply": {}, "market": {}},
+                    FakeRpc(), "0x" + "ab" * 20, 1, 1, 0, None, 1,
+                )
+
+            line = next(c for c in out["cant_check"] if c.startswith("Wallet-farm and fake-volume"))
+            self.assertEqual(
+                line,
+                "Wallet-farm and fake-volume checks couldn't complete on this RPC (RuntimeError); "
+                f"set {rpc_env} to a keyed archive RPC.",
+            )
 
     def test_holder_replay_advice_matches_main_on_base(self):
         self.assertEqual(

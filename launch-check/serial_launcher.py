@@ -592,7 +592,6 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
         launches.sort(key=lambda row: (abs(row["created"] - launch_ts), -row["volume"], -row["created"]))
         launches = launches[:AGORA_CANDIDATE_CAP]
 
-        cant.extend(_ensure_source_hops(cc, rpc, r, launch_block, stop))
         serial["sources"] = _eligible_sources(cc, rpc, r, stop)
         if not serial["sources"]:
             serial["partial"] = True
@@ -850,13 +849,13 @@ def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cach
     provider = "agora" if r.get("chain") == "elysium" else "trace_filter"
     source_cant = []
     try:
+        source_cant = _ensure_source_hops(cc, rpc, r, launch_block, stop)
         if r.get("chain") == "elysium":
             fetch = fetch_json or (
                 lambda url, deadline=None: cc.http_json(url, tries=1, deadline=deadline)
             )
             cant = _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch, path)
         else:
-            source_cant = _ensure_source_hops(cc, rpc, r, launch_block, stop)
             cant = _trace_check(cc, rpc, r, token, head, now, stop, path)
         return source_cant + [line for line in cant if line not in source_cant]
     except Exception as error:

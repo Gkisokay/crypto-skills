@@ -65,7 +65,9 @@ scans its capped launch window, including liquidity-pull checks, so `--quick` do
 Independent EVM stages run in parallel once their inputs are ready. They share one RPC in-flight cap and, on
 Elysium, one request pacer. On slow or free RPCs, a stage can therefore use its time budget sooner than it would
 alone; it returns a partial result with a couldn't-check line, never a silent omission. The tool gives creator
-history up to 45 seconds, which can find more prior launches. It gives serial-launcher 45 seconds by default
+history up to 45 seconds, which can find more prior launches. Its follow-up DexScreener metrics fetch has a separate
+15-second budget, so slow or rate-limited metrics can be reported unavailable. It gives serial-launcher 45 seconds
+by default
 (`--deep` raises that to 120 seconds); Agora candidate fetching gets at most 15 seconds,
 so the serial result can be marked partial. `--no-serial` skips it with an explicit couldn't-check line. While deeper checks run, the CLI prints an `Early LP/contract look:` line that never
 claims the whole coin has no red flags; the final report recomputes the full verdict after bundles, early buyers,

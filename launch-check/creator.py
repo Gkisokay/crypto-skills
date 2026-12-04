@@ -431,6 +431,13 @@ def _solana_history_launches(call, creator, current_mint, launch_ts, stop):
     return [{"address": a, "ts": ts} for a, ts in launches.items()], partial
 
 
+def _no_trace_api(error):
+    message = str(error)
+    return "trace_filter" in message and any(
+        term in message for term in ("-32601", "not available", "does not exist")
+    )
+
+
 def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, launch_ts, block_time_s, stop):
     if time.monotonic() >= stop:
         return [], "Creator history hit the time budget before EVM trace lookup."
@@ -444,7 +451,12 @@ def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, l
         "after": 0,
         "count": 300,
     }
-    traces = rpc.call("trace_filter", [params], deadline=stop)  # some public RPCs don't support this method
+    try:
+        traces = rpc.call_once("trace_filter", [params], deadline=stop)
+    except (OSError, RuntimeError) as error:
+        if _no_trace_api(error):
+            raise
+        traces = rpc.call("trace_filter", [params], deadline=stop)
     addrs = []
     block_by_addr = {}
     for tr in traces or []:
@@ -672,7 +684,7 @@ def add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head):
     except TimeoutError:
         cant.append(f"Creator history check couldn't finish: timed out after {MAX_HISTORY_SECONDS} seconds.")
     except RuntimeError as e:
-        if "trace_filter" in str(e) and ("-32601" in str(e) or "not available" in str(e) or "does not exist" in str(e)):
+        if _no_trace_api(e):
             cant.append("Creator history on this EVM chain wasn't checked because this RPC has no trace API; "
                         "set RPC_<CHAIN> to a tracing endpoint.")
         elif "personal token" in str(e).lower():

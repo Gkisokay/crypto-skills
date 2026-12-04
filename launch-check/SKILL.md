@@ -33,8 +33,9 @@ python3 -m unittest discover -s tests -q                            # from repo 
 ```
 
 It takes from a few seconds to about two minutes on Base and from one to several minutes on other chains or busy
-tokens. Creator history gets up to 45 seconds, so it can find more prior launches. Serial-launcher gets 45 seconds
-by default; `--deep` raises that to 120 seconds.
+tokens. Creator history gets up to 45 seconds, so it can find more prior launches. Its follow-up DexScreener metrics
+fetch has a separate 15-second budget, so slow or rate-limited metrics can be reported unavailable. Serial-launcher
+gets 45 seconds by default; `--deep` raises that to 120 seconds.
 Agora candidate fetching gets at most 15 seconds and can make the serial result partial. `--no-serial` skips it.
 Independent EVM work (transfer replay, creator history, LP/contract
 checks, then the funder-dependent serial/creator-network/dump stages) overlaps where its inputs allow. Parallel

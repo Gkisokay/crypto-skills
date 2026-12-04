@@ -287,7 +287,7 @@ class SerialLauncherTests(unittest.TestCase):
         sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
         self.assertEqual(order[:3], [creators[addr(102)], creators[addr(101)], creators[addr(100)]])
 
-    def test_candidate_fetch_precedes_missing_source_hop2_trace(self):
+    def test_missing_source_hop2_trace_precedes_candidate_fetch(self):
         events = []
         r = self.report()
         r["creator_funding"]["funder_of_funder"] = None
@@ -305,7 +305,7 @@ class SerialLauncherTests(unittest.TestCase):
         cc.first_funder = first_funder
         sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
         self.assertEqual(r["creator_funding"]["funder_of_funder"], self.HOP2)
-        self.assertEqual(events[0][0], "agora")
+        self.assertEqual(events[0][0], "funder")
         funder = next(event for event in events if event[0] == "funder")
         self.assertLessEqual(funder[2], 30)
         self.assertEqual(funder[3], 30)
@@ -508,6 +508,61 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(any("creator funder hop 1" in line for line in cant), cant)
         self.assertTrue(any("creator funder hop 2" in line for line in cant), cant)
         self.assertTrue(any("creator funder hop 1" in note for note in r["notes"]), r["notes"])
+
+    def test_no_sources_keeps_unresolved_creator_hop_disclosures(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        r["clusters"] = []
+        cc.first_funder = lambda *args, **kwargs: None
+
+        cant = sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": []},
+        )
+
+        self.assertEqual(cant, [
+            "Serial-launcher check: creator funder hop 1 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: creator funder hop 2 couldn't be traced; that source wasn't checked.",
+            sl.NO_SOURCES,
+        ])
+
+    def test_agora_failure_keeps_unresolved_creator_hop_disclosures(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        cc.first_funder = lambda *args, **kwargs: None
+
+        def failed_fetch(url, deadline=None):
+            raise ValueError("bad Agora reply")
+
+        cant = sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=failed_fetch,
+        )
+
+        self.assertEqual(cant, [
+            "Serial-launcher check: creator funder hop 1 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: creator funder hop 2 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: Agora or RPC request failed; not checked.",
+        ])
+
+    def test_unexpected_agora_failure_keeps_unresolved_creator_hop_disclosures(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        cc.first_funder = lambda *args, **kwargs: None
+
+        def failed_fetch(url, deadline=None):
+            raise AssertionError("unexpected Agora failure")
+
+        cant = sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=failed_fetch,
+        )
+
+        self.assertEqual(cant, [
+            "Serial-launcher check: creator funder hop 1 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: creator funder hop 2 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: couldn't check (AssertionError); not checked.",
+        ])
 
     def test_no_sources_does_not_report_unchecked_agora_candidates_as_total(self):
         r = self.report()

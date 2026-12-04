@@ -10,6 +10,11 @@ import creator  # noqa: E402
 import launch_check as cc  # noqa: E402
 
 
+class CallOnceRpc:
+    def call_once(self, method, params, deadline=None):
+        return self.call(method, params, deadline=deadline)
+
+
 class CreatorChecks(unittest.TestCase):
     FIX = Path(__file__).parent / "fixtures"
 
@@ -235,7 +240,7 @@ class CreatorChecks(unittest.TestCase):
         current = "0x" + "ff" * 20
         made = ["0x" + f"{i:040x}" for i in range(1, 61)]
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def __init__(self):
                 self.block_ts_calls = 0
                 self.batches = []
@@ -297,7 +302,7 @@ class CreatorChecks(unittest.TestCase):
             log(103, creator_addr, helper, 700, "0x" + "b3" * 32),
         ]
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def block_ts(self, n):
                 return 1700000000 + n
 
@@ -322,7 +327,7 @@ class CreatorChecks(unittest.TestCase):
                  "topics": [cc.TRANSFER, topic(addrs[f]), topic(addrs[t])], "data": hex(a)}
                 for i, (f, t, a) in enumerate(steps)]
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def block_ts(self, n):
                 return 1700000000 + n
 
@@ -354,7 +359,7 @@ class CreatorChecks(unittest.TestCase):
              "topics": [cc.TRANSFER, topic(creator_addr), topic(pool)], "data": "0xbb80"},
         ]
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def logs(self, flt, frm, to, cap=None):
                 return logs, True
 
@@ -409,7 +414,7 @@ class CreatorChecks(unittest.TestCase):
              "topics": [cc.TRANSFER, topic(creator_addr), topic(pool)], "data": "0xbb80"},
         ]
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def logs(self, flt, frm, to, cap=None):
                 return logs, True
 
@@ -466,7 +471,7 @@ class CreatorChecks(unittest.TestCase):
              "topics": [cc.TRANSFER, topic(creator_addr), topic(other)], "data": "0xbb80"},
         ]
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def logs(self, flt, frm, to, cap=None):
                 return logs, True
 
@@ -508,7 +513,7 @@ class CreatorChecks(unittest.TestCase):
         ]
         receipt = {"logs": [logs[1], {"address": manager, "topics": [pool_event, "0x" + "e" * 64], "data": "0x"}]}
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def block_ts(self, n):
                 return {100: 1700000000, 101: 1700000005}[n]
 
@@ -548,7 +553,7 @@ class CreatorChecks(unittest.TestCase):
              "topics": [cc.TRANSFER, topic(creator_addr), topic(other)], "data": hex(moved)},
         ]
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def block_ts(self, n):
                 return {100: 1700000000, 101: 1700006300}[n]
 
@@ -610,7 +615,7 @@ class CreatorChecks(unittest.TestCase):
         saved = creator.creator_exit_evm
         creator.creator_exit_evm = lambda *a, **k: (_ for _ in ()).throw(ValueError("bad"))
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def call(self, method, params, deadline=None):
                 if method == "trace_filter":
                     return []
@@ -632,7 +637,7 @@ class CreatorChecks(unittest.TestCase):
         self.assertTrue(any("Creator exit check couldn't finish: ValueError" in x for x in cant), cant)
 
     def history_cant(self, trace_error):
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def call(self, method, params, deadline=None):
                 if method == "trace_filter":
                     raise RuntimeError(trace_error)
@@ -657,10 +662,29 @@ class CreatorChecks(unittest.TestCase):
                                  "'Block range too large; currently limited to 100 blocks'}")
         self.assertEqual(cant, ["Creator history wasn't read: the provider limits this lookup to 100 blocks at a time."])
 
+    def test_unsupported_trace_filter_is_classified_before_retry_deadline(self):
+        rpc = cc.Rpc("unused", 1_000, 1)
+        rpc._request = lambda url, body, **kwargs: {
+            "error": {"code": -32601, "message": "method not found"},
+        }
+        r = {"creator": "creator", "chain": "base", "launch": {"block_time_s": 1.0},
+             "market": {"pairs": []}, "notes": [], "extra_flags": []}
+
+        with mock.patch.object(creator, "MAX_HISTORY_SECONDS", 0.01):
+            cant = creator.add_evm_creator_history(
+                cc, rpc, r, "token", 100, 1700000000, 200,
+            )
+
+        self.assertEqual(cant, [
+            "Creator history on this EVM chain wasn't checked because this RPC has no trace API; "
+            "set RPC_<CHAIN> to a tracing endpoint.",
+        ])
+        self.assertEqual(rpc.request_count, 1)
+
     def test_evm_history_trace_range_is_bounded_and_has_a_deadline(self):
         seen = {}
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def call(self, method, params, deadline=None):
                 seen.update(method=method, params=params, deadline=deadline)
                 return []
@@ -678,7 +702,7 @@ class CreatorChecks(unittest.TestCase):
         self.assertEqual((launches, partial), ([], None))
 
     def test_evm_history_timeout_is_a_couldnt_check_note(self):
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def call(self, method, params, deadline=None):
                 raise TimeoutError("RPC deadline reached")
 
@@ -710,7 +734,7 @@ class CreatorChecks(unittest.TestCase):
                 return [(funder_funder, wallet)], 0
             raise AssertionError(wallet)
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def block_ts(self, block):
                 return 1700000000 - (100 - block) * 600
 
@@ -777,7 +801,7 @@ class SelfSeedThresholds(unittest.TestCase):
     def run_check(self, sends, buys=None, nonces=None):
         nonces = nonces or {}
 
-        class FakeRpc:
+        class FakeRpc(CallOnceRpc):
             def batch(inner, calls, deadline=None):
                 return [hex(nonces.get(params[0], 10)) for method, params in calls]
 

@@ -62,14 +62,16 @@ history, so it takes minutes; the liquidity checks stay skipped. When DexScreene
 contract-trap checks still run. The old `--any-age` flag is still accepted but is no longer needed. Solana always
 scans its capped launch window, including liquidity-pull checks, so `--quick` does not change the Solana path.
 
-Independent EVM stages run in parallel once their inputs are ready. This speed branch deliberately raises creator
-history's limit from 15 to 45 seconds, which can find more prior launches. It deliberately lowers serial-launcher
-from 120 to 45 seconds by default (`--deep` restores 120 seconds); Agora candidate fetching gets at most 15 seconds,
-so the serial result can be marked partial. `--no-serial` skips it with an explicit couldn't-check line. While deeper checks run, the CLI prints an `Early look (LP + contract only)` line that never
+Independent EVM stages run in parallel once their inputs are ready. They share one RPC in-flight cap and, on
+Elysium, one request pacer. On slow or free RPCs, a stage can therefore use its time budget sooner than it would
+alone; it returns a partial result with a couldn't-check line, never a silent omission. The tool gives creator
+history up to 45 seconds, which can find more prior launches. It gives serial-launcher 45 seconds by default
+(`--deep` raises that to 120 seconds); Agora candidate fetching gets at most 15 seconds,
+so the serial result can be marked partial. `--no-serial` skips it with an explicit couldn't-check line. While deeper checks run, the CLI prints an `Early LP/contract look:` line that never
 claims the whole coin has no red flags; the final report recomputes the full verdict after bundles, early buyers,
 holder patterns and the funder-dependent stages finish. `--timings` prints per-stage wall time, RPC calls and rate
-limits. Holder replay keeps every transfer through 150,000. On keyed RPCs, this branch deliberately raises the cap
-from 150,000 to 500,000, so coins in that range get the full holder checks instead of only the summary; beyond
+limits. Holder replay keeps every transfer through 150,000. On keyed RPCs, the replay cap is 500,000 instead of
+150,000, so coins in that range get the full holder checks instead of only the summary; beyond
 150,000 it retains creator/mint, launch-window and latest-24-hour entries plus the full balances and wallet-flow
 aggregates those checks need. The latest-24-hour cutoff uses the chain's current block time. Public RPCs keep the
 150,000 cap.

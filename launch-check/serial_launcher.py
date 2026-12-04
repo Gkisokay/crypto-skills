@@ -471,6 +471,8 @@ def _creator_funding(cc, rpc, creator, block, block_time_s, stop):
 
 
 def _ensure_source_hops(cc, rpc, r, launch_block, stop):
+    if r.pop("_creator_funding_hops_checked", False):
+        return []
     funding = r.setdefault(
         "creator_funding",
         {"funder": None, "funder_of_funder": None, "how": None, "block": None},

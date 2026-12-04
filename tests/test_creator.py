@@ -15,6 +15,25 @@ class CreatorChecks(unittest.TestCase):
     def load(self, name):
         return json.loads((self.FIX / name).read_text())
 
+    def test_dex_metrics_request_uses_the_stage_deadline(self):
+        seen = []
+
+        class FakeCc:
+            CHAINS = {"base": {"gt": "base"}}
+
+            @staticmethod
+            def http_json(url, body=None, **kwargs):
+                seen.append(kwargs.get("deadline"))
+                return []
+
+        self.assertEqual(
+            creator.fetch_dex_metrics(
+                FakeCc, "base", ["0x" + "1" * 40], deadline=123.0,
+            ),
+            {},
+        )
+        self.assertEqual(seen, [123.0])
+
     def test_solana_creator_exit_3_seconds(self):
         d = self.load("creator_exit_solana.json")
         line, _ = creator.creator_exit_solana(
@@ -112,7 +131,7 @@ class CreatorChecks(unittest.TestCase):
                 return {"data": pages[1], "paginationToken": None}
             raise AssertionError(token)
 
-        cc.http_json = lambda url, body=None, tries=7: d["dex_pairs"]
+        cc.http_json = lambda url, body=None, tries=7, **kwargs: d["dex_pairs"]
         try:
             r = {"notes": [], "extra_flags": []}
             cant = creator.add_solana_creator_checks(

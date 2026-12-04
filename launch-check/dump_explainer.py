@@ -1101,15 +1101,17 @@ def _failure_reason(error):
 
 def add_evm_dump_explainer(cc, rpc, report, token, head, unit, clock=time.monotonic,
                            before_classify=None):
-    started = clock()
     state = _blank()
     report["dump_explainer"] = state
+    if before_classify is not None:
+        before_classify(report)
+    started = clock()
     budget = creator_network.BudgetRpc(
         rpc, started + DUMP_SECONDS, DUMP_CALL_CAP, state, clock=clock,
     )
     try:
         result = _run_evm(
-            cc, report, token, head, unit, budget, before_classify=before_classify,
+            cc, report, token, head, unit, budget,
         )
         result.update({
             "calls": state["calls"], "retries": state["retries"], "capped": state["capped"],

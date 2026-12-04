@@ -106,10 +106,12 @@ MAX_HUMAN_SPAN_S = 30 * 86400
 INFLIGHT_RECOVERY_REPLIES = 20
 
 
-def run_parallel_stages(stages, max_workers=4, on_complete=None):
+def run_parallel_stages(stages, max_workers=4, on_complete=None, rpc=None):
     """Run isolated stage callables together and return outcomes in declared order."""
     completed = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    futures = {}
+    try:
         futures = {executor.submit(stage): name for name, stage in stages}
         for future in as_completed(futures):
             name = futures[future]
@@ -119,6 +121,18 @@ def run_parallel_stages(stages, max_workers=4, on_complete=None):
                 completed[name] = error
             if on_complete is not None:
                 on_complete(name, completed[name])
+    except BaseException:
+        if rpc is not None and hasattr(rpc, "cancel_work"):
+            rpc.cancel_work()
+        for future in futures:
+            future.cancel()
+        kwargs = {"wait": False}
+        if sys.version_info >= (3, 9):
+            kwargs["cancel_futures"] = True
+        executor.shutdown(**kwargs)
+        raise
+    else:
+        executor.shutdown(wait=True)
     return {name: completed[name] for name, _stage in stages}
 
 
@@ -820,7 +834,7 @@ def wallet_flow_note(rpc, token, wallets, total, unit, complete, logs, replay_ba
             if to not in ws
         ]
         for _order, to, amount in sorted(edges):
-            out[to] += amount / unit
+            out[to] += amount
     else:
         for l in logs:
             frm = "0x" + l["topics"][1][26:]
@@ -872,9 +886,13 @@ class TransferReplay:
         self._source_pre_pairs = []
         self._source_pre_recipients = set()
         self._source_creator_pre_receipts = collections.Counter()
+        self._source_pre_blocks = []
+        self._source_creator_pre_rows = []
         self._any_pre_pairs = []
         self._any_pre_recipients = set()
         self._any_creator_pre_receipts = collections.Counter()
+        self._any_pre_blocks = []
+        self._any_creator_pre_rows = []
         self._source_pre_snapshot = None
         self._any_pre_snapshot = None
         self.logs = []
@@ -886,6 +904,17 @@ class TransferReplay:
         self.trimmed = False
         self.source_sale = None
         self.any_sale = None
+
+    def _snapshot_before(self, block, source):
+        pairs = self._source_pre_pairs if source else self._any_pre_pairs
+        blocks = self._source_pre_blocks if source else self._any_pre_blocks
+        rows = self._source_creator_pre_rows if source else self._any_creator_pre_rows
+        before = [pair for pair, pair_block in zip(pairs, blocks) if pair_block < block]
+        receipts = collections.Counter()
+        for row_block, recipient, amount in rows:
+            if row_block < block:
+                receipts[recipient] += amount
+        return before, {to for _frm, to in before}, receipts
 
     def pre_state(self, source=True):
         snapshot = self._source_pre_snapshot if source else self._any_pre_snapshot
@@ -952,36 +981,34 @@ class TransferReplay:
                 self.first_receive_block[to] = block
             sale = frm not in (ZERO, self.creator, self.token) and to not in skip_to
             if sale and self.any_sale is None:
-                self._any_pre_snapshot = (
-                    list(self._any_pre_pairs), set(self._any_pre_recipients),
-                    self._any_creator_pre_receipts.copy(),
-                )
+                self._any_pre_snapshot = self._snapshot_before(block, source=False)
                 self.any_sale = (block, frm)
             source_sale = sale and (not self.swap_sources or frm in self.swap_sources)
             found_source_sale = source_sale and self.source_sale is None
             if found_source_sale:
-                self._source_pre_snapshot = (
-                    list(self._source_pre_pairs), set(self._source_pre_recipients),
-                    self._source_creator_pre_receipts.copy(),
-                )
+                self._source_pre_snapshot = self._snapshot_before(block, source=True)
                 self.source_sale = (block, frm)
                 if self.trimmed:
                     self._trim_logs()
             if len(self.senders_seen) < MAX_PRE_POOL_SENDERS or frm in self.swap_sources or self.any_sale == (block, frm):
                 self.senders_seen.add(frm)
-            self.outflows[frm][to] += amount
+            self.outflows[frm][to] += amount / self.unit
             self.outflow_first.setdefault((frm, to), self.transfer_count)
 
             if self.source_sale is None:
                 self._source_pre_pairs.append((frm, to))
+                self._source_pre_blocks.append(block)
                 self._source_pre_recipients.add(to)
                 if frm == self.creator:
                     self._source_creator_pre_receipts[to] += amount / self.unit
+                    self._source_creator_pre_rows.append((block, to, amount / self.unit))
             if self.any_sale is None:
                 self._any_pre_pairs.append((frm, to))
+                self._any_pre_blocks.append(block)
                 self._any_pre_recipients.add(to)
                 if frm == self.creator:
                     self._any_creator_pre_receipts[to] += amount / self.unit
+                    self._any_creator_pre_rows.append((block, to, amount / self.unit))
 
             if self.trimmed and self.transfer_count == self.retention_limit + 1:
                 self._trim_logs()
@@ -997,9 +1024,9 @@ class TransferReplay:
 
 def holder_replay_advice(chain):
     if chain in ("ethereum", "base", "bsc", "hyperevm"):
-        return "Set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for a higher replay cap."
+        return "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains."
     name = chain.upper() if chain else "<CHAIN>"
-    return f"Set RPC_{name} to a keyed archive RPC for a higher replay cap."
+    return f"set RPC_{name} to a keyed archive RPC for deeper history on this chain."
 
 
 def removal_time(rpc, last, first_add, start_ts):
@@ -1606,7 +1633,7 @@ def _contract_stage(rpc, report, addr, total_raw):
     )
 
 
-def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history):
+def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history, transfer_logs=None):
     local = copy.deepcopy(report)
     market_data = local.get("market") or {}
     pools_all = set(market_data.get("pairs") or [])
@@ -1619,7 +1646,7 @@ def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history):
         pool for pool in pools_all if pair_liq.get(pool.lower(), MIN_POOL_USD) >= MIN_POOL_USD
     }
     manager = (
-        v4_manager(rpc, addr, v4_ids_all, scan_from, head)
+        v4_manager(rpc, addr, v4_ids_all, scan_from, head, transfer_logs)
         if scan_from is not None and v4_ids_all else None
     )
     if scan_from is not None and lp_history:
@@ -1654,6 +1681,8 @@ class _PrestartedEvmStages:
         self.executor = ThreadPoolExecutor(max_workers=4)
         self.closed = False
         self.cancelled = threading.Event()
+        self._transfer_logs_ready = threading.Event()
+        self._transfer_logs = []
         self._publish_lock = threading.Lock()
         self.v4_pool_manager = None
         self.futures = {
@@ -1675,7 +1704,11 @@ class _PrestartedEvmStages:
         }
 
         def lp():
-            value, manager = _lp_stage(rpc, self.base, addr, report.get("creator"), t0, head, lp_history)
+            self._transfer_logs_ready.wait()
+            value, manager = _lp_stage(
+                rpc, self.base, addr, report.get("creator"), t0, head, lp_history,
+                self._transfer_logs,
+            )
             self.v4_pool_manager = manager
             return value
 
@@ -1683,6 +1716,10 @@ class _PrestartedEvmStages:
             _timed_stage, rpc, "lp_control_liquidity_pulls", lp,
         )
         self.futures["early_verdict"] = self.executor.submit(self._early_verdict)
+
+    def set_transfer_logs(self, logs):
+        self._transfer_logs = list(logs or [])
+        self._transfer_logs_ready.set()
 
     def _early_verdict(self):
         early_flags = []
@@ -1729,6 +1766,7 @@ class _PrestartedEvmStages:
         if cancel_futures:
             with self._publish_lock:
                 self.cancelled.set()
+            self._transfer_logs_ready.set()
             if hasattr(self.rpc, "cancel_work"):
                 self.rpc.cancel_work()
         kwargs = {"wait": not cancel_futures}
@@ -1945,7 +1983,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
             pre_from_source = False
         else:
             start, log_pool = first_sale(all_logs, creator, addr) or (None, None)
-    if start is None:  # too many transfers to replay: fall back to the minutes after the mint
+    fallback_to_t0 = start is None
+    if fallback_to_t0:  # too many transfers to replay: fall back to the minutes after the mint
         start = t0
         all_logs, complete = None, False
     r["launch"]["first_buy_block"] = start
@@ -1960,7 +1999,11 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     skip = (ZERO, DEAD, creator, addr)
     pre_logs = ([l for l in all_logs if int(l["blockNumber"], 16) < start]
                 if complete and transfer_replay is None else [])
-    replay_pre = replay_for_launch.pre_state(source=pre_from_source) if replay_for_launch is not None else ([], set(), {})
+    replay_pre = (
+        replay_for_launch.pre_state(source=pre_from_source)
+        if replay_for_launch is not None and not fallback_to_t0 else
+        ([], set(), {})
+    )
     pre_recipients = replay_pre[1]
     cand = sorted((pre_recipients | {"0x" + l["topics"][2][26:] for l in pre_logs + early_logs})
                   - set(skip) | ({log_pool} if log_pool else set()))
@@ -2299,9 +2342,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     v4_ids_control = {p for p in v4_ids_all if pair_liq.get(p, MIN_POOL_USD) >= MIN_POOL_USD}
     pools = {p for p in pools_all if pair_liq.get(p.lower(), MIN_POOL_USD) >= MIN_POOL_USD}
     scan_from = t0 if t0 is not None else rug_from
-    prestarted_cheap = prestarted.cheap_outcomes() if prestarted is not None else None
-    if prestarted is not None:
-        prestarted.early_value()
+    prestarted_cheap = None
     h = {}
     replay_bal = None
     if replay_state is not None:
@@ -2314,6 +2355,10 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
     else:
         complete = False
+    if prestarted is not None:
+        prestarted.set_transfer_logs(replay_state.logs if replay_state is not None else logs)
+        prestarted_cheap = prestarted.cheap_outcomes()
+        prestarted.early_value()
     v4_pool_manager = (
         prestarted.v4_pool_manager if prestarted is not None else
         v4_manager(rpc, addr, v4_ids_all, scan_from, head, logs if complete else None)
@@ -2410,7 +2455,10 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         funding = post_early_value.get("result")
         if funding:
             funding_report = funding["report"]
-            for key in ("launch", "clusters", "creator_funding", "_creator_funding_lookups"):
+            for key in (
+                "launch", "clusters", "creator_funding", "_creator_funding_lookups",
+                "_creator_funding_hops_checked",
+            ):
                 if key in funding_report:
                     serial_report[key] = copy.deepcopy(funding_report[key])
         return _serial_stage(rpc, serial_report, addr, t0, head, run_serial, deep)
@@ -2431,6 +2479,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
                     sys.modules[__name__], rpc, local, t0,
                     MONO() + serial_checks.serial_seconds(deep=deep),
                 )
+                local["_creator_funding_hops_checked"] = True
             value = stage_result(local, cant)
             post_early_value["result"] = value
             return value
@@ -2523,7 +2572,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             ("contract_traps", lambda: timed_stage("contract_traps", contract_stage)),
             ("lp_control_liquidity_pulls", lambda: timed_stage("lp_control_liquidity_pulls", lp_stage)),
         ]
-        cheap_outcomes = run_parallel_stages(cheap_stages, max_workers=2)
+        cheap_outcomes = run_parallel_stages(cheap_stages, max_workers=2, rpc=rpc)
         early_flags = []
         early_notes = []
         for stage_name in ("lp_control_liquidity_pulls", "contract_traps"):
@@ -2554,7 +2603,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
     deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
     deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
-    deep_outcomes = run_parallel_stages(deep_stages, max_workers=len(deep_stages))
+    deep_outcomes = run_parallel_stages(deep_stages, max_workers=len(deep_stages), rpc=rpc)
     if prestarted is not None:
         deep_outcomes["creator_history"] = prestarted.creator_history_outcome()
         prestarted.shutdown()
@@ -2600,10 +2649,14 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     contract_value = stage_values.get("contract_traps") or {}
 
     funding_report = funder_value.get("report") or {}
-    for key in ("launch", "clusters", "creator_funding", "_creator_funding_lookups"):
+    for key in (
+        "launch", "clusters", "creator_funding", "_creator_funding_lookups",
+        "_creator_funding_hops_checked",
+    ):
         if key in funding_report:
             r[key] = funding_report[key]
     r.pop("_creator_funding_lookups", None)
+    r.pop("_creator_funding_hops_checked", None)
     for c in r.get("clusters", []):
         c["flow_note"] = wallet_flow_note(
             rpc, addr, c["wallets"], total, unit, complete, logs, replay_bal, pool_targets,
@@ -2628,9 +2681,14 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     r["notes"] = list(initial_notes)
     for value in (funder_value, creator_value, serial_value, network_result, dump_value):
         r.setdefault("notes", []).extend(value.get("notes") or [])
+    copycat_note = m.get("copycat_note")
+    if copycat_note in finish_notes:
+        finish_notes.remove(copycat_note)
     r["notes"].extend(finish_notes)
-    for value in (lp_value, contract_value):
-        r["notes"].extend(value.get("notes") or [])
+    r["notes"].extend(lp_value.get("notes") or [])
+    if copycat_note:
+        r["notes"].append(copycat_note)
+    r["notes"].extend(contract_value.get("notes") or [])
     for name, key in (
         ("serial_launcher", "serial"),
         ("creator_network", "creator_network"),

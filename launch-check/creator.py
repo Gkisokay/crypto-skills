@@ -140,7 +140,7 @@ def _extract_created_mints(tx):
     return out
 
 
-def fetch_dex_metrics(cc, chain, addresses):
+def fetch_dex_metrics(cc, chain, addresses, deadline=None):
     if not addresses:
         return {}
     net = "solana" if chain == "solana" else (cc.CHAINS.get(chain, {}).get("gt") or chain)
@@ -149,7 +149,7 @@ def fetch_dex_metrics(cc, chain, addresses):
     for i in range(0, len(addresses), 30):
         part = addresses[i:i + 30]
         url = f"https://api.dexscreener.com/tokens/v1/{net}/" + ",".join(part)
-        page = cc.http_json(url)
+        page = cc.http_json(url, deadline=deadline)
         pairs = []
         if isinstance(page, list):
             pairs = page
@@ -507,7 +507,9 @@ def add_solana_creator_checks(cc, call, rpc_url, r, mint, creator, launch_ts, la
         checked = sorted(launches, key=lambda x: x["ts"], reverse=True)[:MAX_HISTORY_CHECKED]
         metrics = {}
         try:
-            metrics = fetch_dex_metrics(cc, "solana", [x["address"] for x in checked])
+            metrics = fetch_dex_metrics(
+                cc, "solana", [x["address"] for x in checked], deadline=deadline,
+            )
         except (OSError, RuntimeError, ValueError, TypeError):
             r.setdefault("notes", []).append("Creator history found launches, but DexScreener metrics were unavailable this run.")
         flag, note = summarize_creator_history(creator, launch_ts, launches, metrics, "solana", bool(partial))
@@ -682,7 +684,9 @@ def add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head):
         checked = sorted(launches, key=lambda x: x["ts"], reverse=True)[:MAX_HISTORY_CHECKED]
         metrics = {}
         try:
-            metrics = fetch_dex_metrics(cc, r.get("chain"), [x["address"] for x in checked])
+            metrics = fetch_dex_metrics(
+                cc, r.get("chain"), [x["address"] for x in checked], deadline=deadline,
+            )
         except (OSError, RuntimeError, ValueError, TypeError):
             r.setdefault("notes", []).append("Creator history found launches, but DexScreener metrics were unavailable this run.")
         flag, note = summarize_creator_history(creator, t0_ts, launches, metrics, r.get("chain"))

@@ -871,6 +871,36 @@ class BoundsAndCards(unittest.TestCase):
                 ))
                 self.assertEqual(de.card_lines(report), [])
 
+    def test_dump_budget_starts_after_slow_upstream_context(self):
+        now = [0.0]
+
+        class Rpc:
+            batch_size = 20
+
+            def batch(self, calls, deadline=None):
+                return ["0x1"] * len(calls)
+
+        def before_classify(report):
+            now[0] += 200.0
+            report["creator_network"] = {"status": "complete"}
+
+        def run(_cc, report, _token, _head, _unit, budget, before_classify=None):
+            if before_classify is not None:
+                before_classify(report)
+            self.assertIn("creator_network", report)
+            budget.batch([("eth_getCode", [addr(1), "latest"])])
+            return {"flag": "Dump sellers: fixture flag", "notes": [], "cant_check": []}
+
+        report = self.report()
+        with mock.patch.object(de, "_run_evm", side_effect=run):
+            de.add_evm_dump_explainer(
+                cc, Rpc(), report, addr(99), 200, 1,
+                clock=lambda: now[0], before_classify=before_classify,
+            )
+
+        self.assertIn("Dump sellers: fixture flag", report["extra_flags"])
+        self.assertEqual(report["dump_explainer"]["cant_check"], [])
+
     def test_solana_fallback_is_honest_and_has_no_clean_card(self):
         report = {"chain": "solana"}
         de.add_solana_dump_explainer(report)

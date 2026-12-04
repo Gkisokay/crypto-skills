@@ -211,6 +211,73 @@ class ParallelStages(unittest.TestCase):
         self.assertIsInstance(results["bad"], RuntimeError)
         self.assertEqual(results["good"], {"value": 2})
 
+    def test_keyboard_interrupt_cancels_rpc_without_waiting_for_other_stages(self):
+        class FakeRpc:
+            def __init__(self):
+                self.cancelled = False
+
+            def cancel_work(self):
+                self.cancelled = True
+
+        rpc = FakeRpc()
+
+        def slow():
+            time.sleep(0.3)
+
+        started = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            cc.run_parallel_stages([
+                ("interrupt", lambda: (_ for _ in ()).throw(KeyboardInterrupt())),
+                ("slow", slow),
+            ], max_workers=2, rpc=rpc)
+
+        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertTrue(rpc.cancelled)
+
+    def test_lp_note_stays_before_copycat_note(self):
+        import contract_traps
+        import creator_network
+        import dump_explainer
+        import serial_launcher
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def batch(self, calls, deadline=None):
+                return ["0x0"] * len(calls)
+
+            def eth_call(self, addr, data):
+                return "0x0"
+
+        report = {
+            "address": CREATOR, "chain": "base", "creator": CREATOR,
+            "launch": {"block": 10, "ts": 100, "block_time_s": 1.0},
+            "market": {
+                "pairs": [], "pairs_any": [], "pair_liquidity": {},
+                "copycat_note": "copycat note",
+            },
+            "notes": [], "extra_flags": [], "supply": {},
+        }
+
+        def serial(*args, **kwargs):
+            args[2]["serial"] = {"partial": False, "provider": "fixture"}
+            return []
+
+        with mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "lp_control", return_value=([], ["LP note"])), \
+                mock.patch.object(cc, "lp_control_v4", return_value=([], [])), \
+                mock.patch.object(cc, "liquidity_pulls", return_value=[]), \
+                mock.patch.object(cc, "v4_manager", return_value=None), \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
+                mock.patch.object(serial_launcher, "check", side_effect=serial), \
+                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=lambda *a, **k: a[2].update(creator_network={"cant_check": []})), \
+                mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=lambda *a, **k: a[2].update(dump_explainer={"cant_check": []})):
+            result = cc.finish(report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[])
+
+        self.assertLess(result["notes"].index("LP note"), result["notes"].index("copycat note"))
+
     def test_prestarted_creator_history_matches_later_direct_order(self):
         import contract_traps
         import creator
@@ -864,6 +931,65 @@ class SerialFunderDependency(unittest.TestCase):
         self.assertEqual(result["creator_funding"]["funder"], upstream)
         self.assertNotIn("_creator_funding_lookups", result)
 
+    def test_serial_does_not_repeat_funder_stage_source_hops_or_notes(self):
+        import contract_traps
+        import creator_network
+        import dump_explainer
+        import serial_launcher
+
+        class FakeRpc:
+            request_count = 0
+            rate_limited = 0
+
+            def batch(self, calls, deadline=None):
+                return []
+
+            def eth_call(self, addr, data):
+                return "0x0"
+
+        report = {
+            "address": CREATOR,
+            "chain": "base",
+            "creator": CREATOR,
+            "launch": {"block": 10, "ts": 100, "block_time_s": 1.0},
+            "market": {"pairs": [], "pairs_any": [], "pair_liquidity": {}},
+            "notes": [],
+            "extra_flags": [],
+            "supply": {},
+        }
+
+        def funder(local):
+            cc.first_funder(None, CREATOR, 10, 10, 1.0)
+            local["creator_funding"] = {
+                "funder": None, "funder_of_funder": None, "how": None, "block": 10,
+            }
+            local["_creator_funding_lookups"] = 1
+            return []
+
+        def serial_check(cc_module, rpc, local, token, launch_block, head, **kwargs):
+            serial_launcher._ensure_source_hops(
+                cc_module, rpc, local, launch_block, time.monotonic() + 1,
+            )
+            local["serial"] = {"partial": True, "provider": "fixture"}
+            return []
+
+        with mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(cc, "v4_manager", return_value=None), \
+                mock.patch.object(cc, "first_funder", return_value=None) as first_funder, \
+                mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
+                mock.patch.object(serial_launcher, "check", side_effect=serial_check), \
+                mock.patch.object(creator_network, "add_evm_creator_network", side_effect=lambda *a, **k: a[2].update(creator_network={"cant_check": []})), \
+                mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=lambda *a, **k: a[2].update(dump_explainer={"cant_check": []})):
+            result = cc.finish(
+                report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[],
+                post_early_stage=funder,
+            )
+
+        self.assertEqual(first_funder.call_count, 2)
+        for hop in ("hop 1", "hop 2"):
+            self.assertEqual(sum(hop in note for note in result["notes"]), 1, result["notes"])
+
 
 class Replay(unittest.TestCase):
     def test_balances_from_transfers(self):
@@ -939,6 +1065,40 @@ class Replay(unittest.TestCase):
 
         self.assertIn(pool, streamed.senders_seen)
 
+    def test_trimmed_wallet_flow_rounding_matches_full_log_replay(self):
+        wallet = "0x" + "a" * 40
+        pool = "0x" + "b" * 40
+        log = {
+            "blockNumber": "0x2",
+            "transactionHash": "0x" + "1" * 64,
+            "topics": [
+                cc.TRANSFER,
+                "0x" + "0" * 24 + wallet[2:],
+                "0x" + "0" * 24 + pool[2:],
+            ],
+            "data": "0x1",
+        }
+        logs = [log] * 150_001
+        streamed = cc.TransferReplay(
+            cap=500_000, creator=CREATOR, token="0x" + "9" * 40,
+            swap_sources={pool}, launch_block=1, launch_window_blocks=10,
+            recent_from_block=1_000, unit=3,
+        )
+        streamed.consume(logs)
+        total = 33_333_555.555555556
+
+        full_note = cc.wallet_flow_note(
+            None, streamed.token, [wallet], total, 3, True, logs,
+            streamed.balances, {pool},
+        )
+        trimmed_note = cc.wallet_flow_note(
+            None, streamed.token, [wallet], total, 3, True, None,
+            streamed.balances, {pool}, streamed.outflows, streamed.outflow_first,
+        )
+
+        self.assertTrue(streamed.trimmed)
+        self.assertEqual(trimmed_note, full_note)
+
     def test_streaming_replay_keeps_provisional_window_below_public_cap(self):
         def log(frm, to, block):
             return {
@@ -988,9 +1148,14 @@ class Replay(unittest.TestCase):
             self.assertEqual(cc._rpc_settings("elysium")["replay_cap"], 150_000)
 
     def test_replay_advice_is_chain_specific(self):
-        self.assertIn("RPC_ELYSIUM", cc.holder_replay_advice("elysium"))
-        self.assertNotIn("PUBLICNODE_TOKEN", cc.holder_replay_advice("elysium"))
-        self.assertIn("PUBLICNODE_TOKEN", cc.holder_replay_advice("base"))
+        self.assertEqual(
+            cc.holder_replay_advice("elysium"),
+            "set RPC_ELYSIUM to a keyed archive RPC for deeper history on this chain.",
+        )
+        self.assertEqual(
+            cc.holder_replay_advice("base"),
+            "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains.",
+        )
 
 
 class RealRpcReplayParity(unittest.TestCase):
@@ -1037,7 +1202,7 @@ class RealRpcReplayParity(unittest.TestCase):
         return rows
 
     def run_check(self, filler_count, streaming, listed=True, replay_cap=500_000,
-                  variable_block_time=False):
+                  variable_block_time=False, history=None, transfer_reads=None, v4=False):
         import contract_traps
         import creator
         import creator_network
@@ -1045,7 +1210,7 @@ class RealRpcReplayParity(unittest.TestCase):
         import serial_launcher
         import snipers
 
-        logs = self.history(filler_count)
+        logs = history if history is not None else self.history(filler_count)
         balances = cc.replay(logs)
         holder_calls = []
 
@@ -1069,6 +1234,8 @@ class RealRpcReplayParity(unittest.TestCase):
                 if topics == [cc.TRANSFER, cc.ZERO_TOPIC]:
                     source = [logs[0]]
                 elif topics == [cc.TRANSFER]:
+                    if flt.get("address") == self.TOKEN and transfer_reads is not None:
+                        transfer_reads.append((frm, to))
                     source = logs
                 elif flt.get("address") == self.POOL and topics == [cc.POOL_TRADE]:
                     source = [{"blockNumber": hex(self.MINT_BLOCK + 10)}]
@@ -1120,7 +1287,8 @@ class RealRpcReplayParity(unittest.TestCase):
         market = {
             "symbol": "SYN", "price": 1.0, "liquidity": 50_000.0, "dex_fdv": 1_000.0,
             "first_pair_ts": self.MINT_BLOCK * 3,
-            "pairs": [self.POOL] if listed else [], "pairs_any": [self.POOL] if listed else [],
+            "pairs": [self.POOL] if listed else [],
+            "pairs_any": ([self.POOL, "0x" + "55" * 32] if v4 else [self.POOL]) if listed else [],
             "pair_liquidity": {self.POOL: 50_000.0} if listed else {},
         }
         with contextlib.ExitStack() as stack:
@@ -1147,10 +1315,14 @@ class RealRpcReplayParity(unittest.TestCase):
             report = cc.check(self.TOKEN, "base", any_age=True)
         return report, holder_calls
 
-    def assert_parity(self, filler_count):
-        streamed, holder_calls = self.run_check(filler_count, streaming=True)
-        full, _ = self.run_check(filler_count, streaming=False)
-        for key in ("flags", "verdict", "launch", "clusters", "holders"):
+    def assert_parity(self, filler_count, listed=True, history=None):
+        streamed, holder_calls = self.run_check(
+            filler_count, streaming=True, listed=listed, history=history,
+        )
+        full, _ = self.run_check(
+            filler_count, streaming=False, listed=listed, history=history,
+        )
+        for key in ("flags", "verdict", "launch", "clusters", "holders", "notes", "cant_check"):
             self.assertEqual(streamed[key], full[key], key)
         self.assertTrue(holder_calls)
         self.assertIsNotNone(holder_calls[0][1])
@@ -1169,10 +1341,44 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertIn("0.4% moved to 4 other addresses", report["clusters"][0]["flow_note"])
 
     def test_real_rpc_streaming_counts_buyers_from_an_inferred_v2_pool(self):
-        report, _ = self.run_check(2, streaming=True, listed=False)
+        report = self.assert_parity(2, listed=False)
         self.assertEqual(report["launch"]["early_buyers"], 4)
         self.assertEqual(report["launch"]["early_bought_share"], 0.04)
         self.assertEqual(len(report["clusters"]), 1)
+
+    def test_same_block_creator_send_matches_non_streaming_airdrop_share(self):
+        recipient = "0x" + "c1" * 20
+        history = [
+            self.transfer(cc.ZERO, self.CREATOR, 1_000, self.MINT_BLOCK, self.MINT_TX),
+            self.transfer(self.CREATOR, self.POOL, 800, self.MINT_BLOCK + 1, self.LP_TX),
+            self.transfer(self.CREATOR, recipient, 50, self.MINT_BLOCK + 10, "0x" + "21" * 32),
+            self.transfer(self.POOL, self.BUYERS[0], 10, self.MINT_BLOCK + 10, "0x" + "22" * 32),
+        ]
+
+        report = self.assert_parity(0, history=history)
+
+        self.assertEqual(report["launch"]["airdropped"]["share"], 0.05)
+
+    def test_no_sale_creator_airdrops_match_only_the_t0_window(self):
+        early = "0x" + "c2" * 20
+        late = "0x" + "c3" * 20
+        history = [
+            self.transfer(cc.ZERO, self.CREATOR, 1_000, self.MINT_BLOCK, self.MINT_TX),
+            self.transfer(self.CREATOR, early, 50, self.MINT_BLOCK + 10, "0x" + "23" * 32),
+            self.transfer(self.CREATOR, late, 70, self.MINT_BLOCK + 1_000, "0x" + "24" * 32),
+        ]
+
+        report = self.assert_parity(0, listed=False, history=history)
+
+        self.assertEqual(report["launch"]["airdropped"]["share"], 0.05)
+        self.assertEqual(report["launch"]["airdropped"]["wallets"], [early])
+
+    def test_prestarted_v4_lookup_reuses_the_main_transfer_fetch(self):
+        transfer_reads = []
+
+        self.run_check(2, streaming=True, transfer_reads=transfer_reads, v4=True)
+
+        self.assertEqual(transfer_reads, [(self.MINT_BLOCK, self.HEAD)])
 
     def test_incomplete_streaming_scan_ignores_all_provisional_launch_state(self):
         report, holder_calls = self.run_check(2, streaming=True, replay_cap=2)

@@ -1021,6 +1021,18 @@ class TransferReplay:
             if start <= int(log["blockNumber"], 16) <= start + window_blocks
         ]
 
+    def first_transaction_logs(self, limit=20):
+        hashes = set()
+        out = []
+        for log in self.logs:
+            tx_hash = log.get("transactionHash")
+            if tx_hash and tx_hash not in hashes and len(hashes) >= limit:
+                break
+            out.append(log)
+            if tx_hash:
+                hashes.add(tx_hash)
+        return out, len(hashes) >= limit
+
 
 def holder_replay_advice(chain):
     if chain in ("ethereum", "base", "bsc", "hyperevm"):
@@ -1645,13 +1657,15 @@ def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history, transfer_
     pools = {
         pool for pool in pools_all if pair_liq.get(pool.lower(), MIN_POOL_USD) >= MIN_POOL_USD
     }
-    manager = (
-        v4_manager(rpc, addr, v4_ids_all, scan_from, head, transfer_logs)
-        if scan_from is not None and v4_ids_all else None
-    )
+    manager = None
     if scan_from is not None and lp_history:
         start = market_data.get("first_pair_ts") or (local.get("launch") or {}).get("ts") or 0
         lp_flags, lp_notes = lp_control(rpc, pools, creator, scan_from, head)
+        pull_flags = liquidity_pulls(rpc, pools_all, addr, creator, scan_from, head, start)
+    if scan_from is not None and v4_ids_all:
+        logs = transfer_logs() if callable(transfer_logs) else transfer_logs
+        manager = v4_manager(rpc, addr, v4_ids_all, scan_from, head, logs)
+    if scan_from is not None and lp_history:
         local.setdefault("extra_flags", []).extend(lp_flags)
         local.setdefault("notes", []).extend(lp_notes)
         v4_flags, v4_notes = lp_control_v4(
@@ -1660,9 +1674,7 @@ def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history, transfer_
         )
         local.setdefault("extra_flags", []).extend(v4_flags)
         local.setdefault("notes", []).extend(v4_notes)
-        local.setdefault("extra_flags", []).extend(
-            liquidity_pulls(rpc, pools_all, addr, creator, scan_from, head, start)
-        )
+        local.setdefault("extra_flags", []).extend(pull_flags)
     return _isolated_stage_result(
         list(report.get("extra_flags") or []), list(report.get("notes") or []), local,
     ), manager
@@ -1683,6 +1695,7 @@ class _PrestartedEvmStages:
         self.cancelled = threading.Event()
         self._transfer_logs_ready = threading.Event()
         self._transfer_logs = []
+        self._transfer_logs_lock = threading.Lock()
         self._publish_lock = threading.Lock()
         self.v4_pool_manager = None
         self.futures = {
@@ -1704,10 +1717,9 @@ class _PrestartedEvmStages:
         }
 
         def lp():
-            self._transfer_logs_ready.wait()
             value, manager = _lp_stage(
                 rpc, self.base, addr, report.get("creator"), t0, head, lp_history,
-                self._transfer_logs,
+                self._wait_for_transfer_logs,
             )
             self.v4_pool_manager = manager
             return value
@@ -1718,8 +1730,15 @@ class _PrestartedEvmStages:
         self.futures["early_verdict"] = self.executor.submit(self._early_verdict)
 
     def set_transfer_logs(self, logs):
-        self._transfer_logs = list(logs or [])
-        self._transfer_logs_ready.set()
+        with self._transfer_logs_lock:
+            if self._transfer_logs_ready.is_set():
+                return
+            self._transfer_logs = list(logs or [])
+            self._transfer_logs_ready.set()
+
+    def _wait_for_transfer_logs(self):
+        self._transfer_logs_ready.wait()
+        return self._transfer_logs
 
     def _early_verdict(self):
         early_flags = []
@@ -1944,15 +1963,25 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
             max(head - int(24 * 3600 / head_bt), t0), unit=unit,
             mint_tx_hash=mint["transactionHash"],
         )
+
+        def consume_transfer_chunk(rows):
+            transfer_replay.consume(rows)
+            first_logs, ready = transfer_replay.first_transaction_logs()
+            if ready:
+                prestarted.set_transfer_logs(first_logs)
+
         _unused, complete = rpc.logs(
             {"address": addr, "topics": [TRANSFER]}, t0, head,
-            cap=settings["replay_cap"], on_chunk=transfer_replay.consume,
+            cap=settings["replay_cap"], on_chunk=consume_transfer_chunk,
         )
         transfer_replay.complete = transfer_replay.complete and complete
+        first_logs, _ready = transfer_replay.first_transaction_logs()
+        prestarted.set_transfer_logs(first_logs)
         all_logs = transfer_replay.logs
         holder_logs = transfer_replay.logs if transfer_replay.complete else None
     else:
         all_logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
+        prestarted.set_transfer_logs(all_logs)
         holder_logs = all_logs if complete else None
     timer.stage("launch_window_early_buyers")
     replay_for_launch = transfer_replay if transfer_replay is not None and transfer_replay.complete else None

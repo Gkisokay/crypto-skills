@@ -59,6 +59,12 @@ creator/mint, launch-window and latest-24-hour entries plus full balances and wa
 cutoff uses the chain's current block time. Public RPCs retain the 150,000 cap, and above the applicable cap the
 holder list falls back to the summary.
 
+Couldn't-check setup advice is chain-specific: Ethereum, Base, BNB and HyperEVM name `PUBLICNODE_TOKEN`;
+Robinhood Chain and Elysium name `RPC_ROBINHOOD` or `RPC_ELYSIUM`; Solana names `HELIUS_API_KEY` where applicable.
+This wording intentionally differs from older reports that suggested PublicNode on unsupported chains. If the v4
+PoolManager lookup raises an error, the report now adds an `LP control and liquidity-pull checks couldn't finish`
+line instead of aborting the check.
+
 If the script exits with an error line instead of a report, show the user that line and what it suggests. An error
 is not a result: do not say or imply anything about the coin from a failed run. If the address isn't listed on
 DexScreener yet, ask the user which chain it is on and pass `--chain`.

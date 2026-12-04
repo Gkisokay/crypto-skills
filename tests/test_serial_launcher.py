@@ -672,6 +672,33 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(sleeps, [])
 
+    def test_rate_limit_backoff_can_be_cancelled(self):
+        class Cancelled:
+            def wait(self, seconds):
+                return True
+
+        def limited():
+            raise RuntimeError("rate limit")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            sl._retry_rate_limited(
+                limited, time.monotonic() + 10, cancel_event=Cancelled(),
+            )
+
+    def test_agora_fetch_backoff_can_be_cancelled(self):
+        class Cancelled:
+            def wait(self, seconds):
+                return True
+
+        def failed(url, deadline=None):
+            raise OSError("reset")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            sl._fetch(
+                failed, "https://example.invalid", time.monotonic() + 10,
+                cancel_event=Cancelled(),
+            )
+
     def test_trace_path_batches_block_times_filters_pairs_and_requires_symbol(self):
         rpc = TokenTraceRpc(self.NOW, [self.HOP1, self.HOP2, self.CLUSTER])
         r = self.report("base")

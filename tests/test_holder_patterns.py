@@ -108,6 +108,7 @@ class HolderPatterns(unittest.TestCase):
         finally:
             hp.time.monotonic = old
         self.assertTrue(any("RuntimeError" in c and "HELIUS_API_KEY" in c for c in cant), cant)
+        self.assertTrue(any("; set HELIUS_API_KEY" in c for c in cant), cant)
 
     def test_solana_wallet_farm_rpc_calls_stay_bounded(self):
         calls = []

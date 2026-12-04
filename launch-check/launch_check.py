@@ -159,7 +159,7 @@ def _rpc_settings(chain):
 
 
 def http_json(url, body=None, tries=7, deadline=None, retry_hook=None, rate_limit_hook=None,
-              request_context=None, backoff_hook=None):
+              request_context=None, backoff_hook=None, cancel_event=None):
     data = json.dumps(body).encode() if body is not None else None
     for i in range(tries):
         if deadline is None:
@@ -207,7 +207,10 @@ def http_json(url, body=None, tries=7, deadline=None, retry_hook=None, rate_limi
                 wait = min(wait, left)
             if wait > 0:
                 if backoff_hook is None:
-                    time.sleep(wait)  # jitter so parallel workers don't retry in step
+                    if cancel_event is not None and cancel_event.wait(wait):
+                        raise RuntimeError("HTTP work cancelled")
+                    if cancel_event is None:
+                        time.sleep(wait)  # jitter so parallel workers don't retry in step
                 else:
                     backoff_hook(wait)
 
@@ -470,6 +473,7 @@ class Rpc:
         }
         if http_json is _HTTP_JSON_IMPL:
             kwargs["backoff_hook"] = backoff
+            kwargs["cancel_event"] = self._cancelled
         if retry_hook is not None:
             kwargs["retry_hook"] = retry_hook
         acquire_slot()
@@ -1036,9 +1040,9 @@ class TransferReplay:
 
 def holder_replay_advice(chain):
     if chain in ("ethereum", "base", "bsc", "hyperevm"):
-        return "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains."
+        return "Set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains."
     name = chain.upper() if chain else "<CHAIN>"
-    return f"set RPC_{name} to a keyed archive RPC for deeper history on this chain."
+    return f"Set RPC_{name} to a keyed archive RPC for deeper history on this chain."
 
 
 def removal_time(rpc, last, first_add, start_ts):
@@ -2450,8 +2454,13 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         r.setdefault("extra_flags", []).extend(hp_flags)
         extra_cant.extend(hp_cant)
     except (RuntimeError, OSError, urllib.error.HTTPError, urllib.error.URLError) as e:
+        advice = (
+            "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode)."
+            if r.get("chain") in ("ethereum", "base", "bsc", "hyperevm") else
+            holder_replay_advice(r.get("chain"))
+        )
         extra_cant.append("Wallet-farm and fake-volume checks couldn't complete on this RPC "
-                          f"({type(e).__name__}); {holder_replay_advice(r.get('chain'))}")
+                          f"({type(e).__name__}); {advice}")
     holder_flags = _stage_additions(initial_flags + bundle_flags, r.get("extra_flags") or [])
     if m.get("copycat_flag"):
         r.setdefault("extra_flags", []).append(m["copycat_flag"])
@@ -2486,7 +2495,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             funding_report = funding["report"]
             for key in (
                 "launch", "clusters", "creator_funding", "_creator_funding_lookups",
-                "_creator_funding_hops_checked",
+                "_creator_funding_hops_checked", "_creator_funding_hops_cant",
+                "_creator_funding_hops_notes",
             ):
                 if key in funding_report:
                     serial_report[key] = copy.deepcopy(funding_report[key])
@@ -2504,10 +2514,15 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             local = copy.deepcopy(r)
             cant = post_early_stage(local) if post_early_stage is not None else []
             if run_serial and "_creator_funding_lookups" in local:
-                serial_checks._ensure_source_hops(
+                notes_before = list(local.get("notes") or [])
+                hop_cant = serial_checks._ensure_source_hops(
                     sys.modules[__name__], rpc, local, t0,
                     MONO() + serial_checks.serial_seconds(deep=deep),
                 )
+                hop_notes = _stage_additions(notes_before, local.get("notes") or [])
+                local["notes"] = notes_before
+                local["_creator_funding_hops_cant"] = hop_cant
+                local["_creator_funding_hops_notes"] = hop_notes
                 local["_creator_funding_hops_checked"] = True
             value = stage_result(local, cant)
             post_early_value["result"] = value
@@ -2686,6 +2701,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             r[key] = funding_report[key]
     r.pop("_creator_funding_lookups", None)
     r.pop("_creator_funding_hops_checked", None)
+    r.pop("_creator_funding_hops_cant", None)
+    r.pop("_creator_funding_hops_notes", None)
     for c in r.get("clusters", []):
         c["flow_note"] = wallet_flow_note(
             rpc, addr, c["wallets"], total, unit, complete, logs, replay_bal, pool_targets,

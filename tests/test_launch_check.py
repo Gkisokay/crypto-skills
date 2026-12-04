@@ -933,6 +933,7 @@ class SerialFunderDependency(unittest.TestCase):
 
     def test_serial_does_not_repeat_funder_stage_source_hops_or_notes(self):
         import contract_traps
+        import creator
         import creator_network
         import dump_explainer
         import serial_launcher
@@ -967,28 +968,39 @@ class SerialFunderDependency(unittest.TestCase):
             return []
 
         def serial_check(cc_module, rpc, local, token, launch_block, head, **kwargs):
-            serial_launcher._ensure_source_hops(
+            cant = serial_launcher._ensure_source_hops(
                 cc_module, rpc, local, launch_block, time.monotonic() + 1,
             )
             local["serial"] = {"partial": True, "provider": "fixture"}
+            return cant
+
+        def history(*args, **kwargs):
+            local = args[2]
+            local["notes"].append("Creator history: fixture history note.")
             return []
 
         with mock.patch.object(cc, "gt_holders", return_value=None), \
                 mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
                 mock.patch.object(cc, "v4_manager", return_value=None), \
                 mock.patch.object(cc, "first_funder", return_value=None) as first_funder, \
+                mock.patch.object(creator, "add_evm_creator_history", side_effect=history), \
                 mock.patch.object(contract_traps, "check_contract_traps", return_value={}), \
                 mock.patch.object(serial_launcher, "check", side_effect=serial_check), \
                 mock.patch.object(creator_network, "add_evm_creator_network", side_effect=lambda *a, **k: a[2].update(creator_network={"cant_check": []})), \
                 mock.patch.object(dump_explainer, "add_evm_dump_explainer", side_effect=lambda *a, **k: a[2].update(dump_explainer={"cant_check": []})):
             result = cc.finish(
                 report, FakeRpc(), CREATOR, 1, 1, 0, 10, 20, logs=[],
-                post_early_stage=funder,
+                post_early_stage=funder, run_creator_history=True, launch_ts=100,
             )
 
         self.assertEqual(first_funder.call_count, 2)
         for hop in ("hop 1", "hop 2"):
             self.assertEqual(sum(hop in note for note in result["notes"]), 1, result["notes"])
+            self.assertEqual(sum(hop in line for line in result["cant_check"]), 1, result["cant_check"])
+        history_index = result["notes"].index("Creator history: fixture history note.")
+        hop_index = next(i for i, note in enumerate(result["notes"]) if "creator funder hop 1" in note)
+        self.assertLess(history_index, hop_index, result["notes"])
+        self.assertFalse(any(key.startswith("_creator_funding_hops_") for key in result), result)
 
 
 class Replay(unittest.TestCase):
@@ -1150,11 +1162,11 @@ class Replay(unittest.TestCase):
     def test_replay_advice_is_chain_specific(self):
         self.assertEqual(
             cc.holder_replay_advice("elysium"),
-            "set RPC_ELYSIUM to a keyed archive RPC for deeper history on this chain.",
+            "Set RPC_ELYSIUM to a keyed archive RPC for deeper history on this chain.",
         )
         self.assertEqual(
             cc.holder_replay_advice("base"),
-            "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains.",
+            "Set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains.",
         )
 
 
@@ -1753,6 +1765,20 @@ class HttpJson(unittest.TestCase):
             {"result": "0x1"},
         )
         self.assertEqual(active_during_sleep, [0])
+
+    def test_retry_backoff_can_be_cancelled(self):
+        class Cancelled:
+            def wait(self, seconds):
+                return True
+
+        cc.urllib.request.urlopen = lambda *args, **kwargs: (_ for _ in ()).throw(
+            cc.urllib.error.URLError("reset")
+        )
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            cc.http_json(
+                "https://example.invalid", tries=2, deadline=cc.MONO() + 10,
+                cancel_event=Cancelled(),
+            )
 
 
 class NoArchive(unittest.TestCase):
@@ -4403,7 +4429,24 @@ class HolderPatternHookErrors(unittest.TestCase):
                             FakeRpc(), "0x" + "ab" * 20, 1, 1, 0, None, 1)
         finally:
             cc.holder_patterns.evm_holder_pattern_flags, cc.gt_holders = saved
-        self.assertTrue(any("RuntimeError" in c for c in out["cant_check"]), out["cant_check"])
+        line = next(c for c in out["cant_check"] if c.startswith("Wallet-farm and fake-volume"))
+        self.assertEqual(
+            line,
+            "Wallet-farm and fake-volume checks couldn't complete on this RPC (RuntimeError); "
+            "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode).",
+        )
+
+    def test_holder_replay_advice_matches_main_on_base(self):
+        self.assertEqual(
+            cc.holder_replay_advice("base"),
+            "Set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains.",
+        )
+
+    def test_holder_replay_advice_names_elysium_rpc(self):
+        self.assertEqual(
+            cc.holder_replay_advice("elysium"),
+            "Set RPC_ELYSIUM to a keyed archive RPC for deeper history on this chain.",
+        )
 
     def test_finish_does_not_swallow_unexpected_holder_pattern_error_type(self):
         saved = cc.holder_patterns.evm_holder_pattern_flags, cc.gt_holders

@@ -104,7 +104,15 @@ def _is_rate_limited(error):
     ))
 
 
-def _retry_rate_limited(operation, stop):
+def _wait(wait, cancel_event=None):
+    if cancel_event is not None:
+        if cancel_event.wait(wait):
+            raise RuntimeError("serial-launcher work cancelled")
+    else:
+        time.sleep(wait)
+
+
+def _retry_rate_limited(operation, stop, cancel_event=None):
     attempt = 0
     while True:
         _remaining(stop)
@@ -117,10 +125,10 @@ def _retry_rate_limited(operation, stop):
             wait = min(0.25 * (2 ** min(attempt, 3)), 2.0, left)
             attempt += 1
             if wait > 0:
-                time.sleep(wait)
+                _wait(wait, cancel_event)
 
 
-def _fetch(fetch_json, url, stop):
+def _fetch(fetch_json, url, stop, cancel_event=None):
     attempt = 0
     while True:
         _remaining(stop)
@@ -135,19 +143,25 @@ def _fetch(fetch_json, url, stop):
             left = _remaining(stop)
             wait = min(0.25 * (2 ** (attempt - 1)), left)
             if wait > 0:
-                time.sleep(wait)
+                _wait(wait, cancel_event)
 
 
 def _rpc_batch(rpc, calls, stop):
-    return _retry_rate_limited(lambda: rpc.batch(calls, deadline=stop), stop)
+    return _retry_rate_limited(
+        lambda: rpc.batch(calls, deadline=stop), stop, getattr(rpc, "_cancelled", None),
+    )
 
 
 def _rpc_call(rpc, method, params, stop):
-    return _retry_rate_limited(lambda: rpc.call(method, params, deadline=stop), stop)
+    return _retry_rate_limited(
+        lambda: rpc.call(method, params, deadline=stop), stop, getattr(rpc, "_cancelled", None),
+    )
 
 
 def _rpc_call_once(rpc, method, params, stop):
-    return _retry_rate_limited(lambda: rpc.call_once(method, params, deadline=stop), stop)
+    return _retry_rate_limited(
+        lambda: rpc.call_once(method, params, deadline=stop), stop, getattr(rpc, "_cancelled", None),
+    )
 
 
 def _first_funder(cc, rpc, wallet, block, block_time_s, stop):
@@ -157,6 +171,7 @@ def _first_funder(cc, rpc, wallet, block, block_time_s, stop):
             budget_s=_remaining(stop), lookback_days=30,
         ),
         stop,
+        getattr(rpc, "_cancelled", None),
     )
 
 
@@ -400,14 +415,16 @@ def _candidate(row, now):
     }
 
 
-def _agora_candidates(fetch_json, now, stop):
+def _agora_candidates(fetch_json, now, stop, cancel_event=None):
     candidates = {}
     malformed = 0
     partial = False
     for sort in ("volume", "trades"):
         for offset in (0, 200):
             try:
-                page = _fetch(fetch_json, AGORA_LIST.format(sort=sort, offset=offset), stop)
+                page = _fetch(
+                    fetch_json, AGORA_LIST.format(sort=sort, offset=offset), stop, cancel_event,
+                )
             except TimeoutError:
                 partial = True
                 break
@@ -430,7 +447,9 @@ def _agora_candidates(fetch_json, now, stop):
     pages = 0
     while not partial and pages < AGORA_NEW_PAGE_CAP:
         try:
-            page = _fetch(fetch_json, AGORA_LIST.format(sort="new", offset=offset), stop)
+            page = _fetch(
+                fetch_json, AGORA_LIST.format(sort="new", offset=offset), stop, cancel_event,
+            )
         except TimeoutError:
             partial = True
             break
@@ -472,7 +491,10 @@ def _creator_funding(cc, rpc, creator, block, block_time_s, stop):
 
 def _ensure_source_hops(cc, rpc, r, launch_block, stop):
     if r.pop("_creator_funding_hops_checked", False):
-        return []
+        for note in r.pop("_creator_funding_hops_notes", []):
+            if note not in r.setdefault("notes", []):
+                r["notes"].append(note)
+        return list(r.pop("_creator_funding_hops_cant", []))
     funding = r.setdefault(
         "creator_funding",
         {"funder": None, "funder_of_funder": None, "how": None, "block": None},
@@ -543,6 +565,7 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
     siblings = {}
     cant = []
     launches = []
+    cancel_event = getattr(rpc, "_cancelled", None)
     try:
         current_creator = (r.get("creator") or "").lower()
         current_funding = r.get("creator_funding") or {}
@@ -559,7 +582,9 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
                     "how": current_funding.get("how"),
                 }
         candidate_stop = min(stop, time.monotonic() + AGORA_FETCH_SECONDS)
-        launches, malformed, candidate_partial = _agora_candidates(fetch_json, now, candidate_stop)
+        launches, malformed, candidate_partial = _agora_candidates(
+            fetch_json, now, candidate_stop, cancel_event,
+        )
         serial["malformed"] += malformed
         serial["partial"] = candidate_partial
         launches = [row for row in launches if row["address"] != token]
@@ -585,7 +610,9 @@ def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, p
             detail_failed = False
             if not creator:
                 try:
-                    detail = _fetch(fetch_json, AGORA_TOKEN.format(address=row["address"]), stop)
+                    detail = _fetch(
+                        fetch_json, AGORA_TOKEN.format(address=row["address"]), stop, cancel_event,
+                    )
                     creator = _detail_creator(detail)
                 except (TimeoutError, OSError):
                     creator = ""

@@ -76,6 +76,10 @@ limits. Holder replay keeps every transfer through 150,000. On keyed RPCs, the r
 aggregates those checks need. The latest-24-hour cutoff uses the chain's current block time. Public RPCs keep the
 150,000 cap.
 
+Couldn't-check setup advice is chain-specific: Ethereum, Base, BNB and HyperEVM name `PUBLICNODE_TOKEN`;
+Robinhood Chain and Elysium name `RPC_ROBINHOOD` or `RPC_ELYSIUM`; Solana names `HELIUS_API_KEY` where applicable.
+This is an intentional wording change from reports that suggested PublicNode on unsupported chains.
+
 It will never tell you a coin is "safe". The best it can say is that these checks found no red flags.
 
 ### What it doesn't check (yet)

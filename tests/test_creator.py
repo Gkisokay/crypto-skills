@@ -3,6 +3,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import creator  # noqa: E402
@@ -33,6 +34,59 @@ class CreatorChecks(unittest.TestCase):
             {},
         )
         self.assertEqual(seen, [123.0])
+
+    def test_solana_history_metrics_get_a_fresh_budget_after_scan_deadline(self):
+        seen = []
+
+        class FakeCc:
+            CHAINS = {}
+
+            @staticmethod
+            def http_json(url, body=None, **kwargs):
+                seen.append(kwargs.get("deadline"))
+                return []
+
+        clock = mock.Mock()
+        clock.monotonic.side_effect = [100.0, 145.0]
+        launch = {"address": "Mint" + "1" * 40, "ts": 1_700_000_000}
+        with mock.patch.object(creator, "time", clock), \
+                mock.patch.object(creator, "creator_exit_solana", return_value=(None, None)), \
+                mock.patch.object(creator, "_solana_history_launches", return_value=([launch], None)):
+            creator.add_solana_creator_checks(
+                FakeCc, object(), "https://rpc.invalid", {"notes": [], "extra_flags": []},
+                "Mint" + "9" * 40, "Creator" + "1" * 37, 1_700_000_100, 1_000, [],
+            )
+
+        self.assertEqual(seen, [160.0])
+
+    def test_evm_history_metrics_get_a_fresh_budget_after_scan_deadline(self):
+        seen = []
+
+        class FakeCc:
+            CHAINS = {"base": {"gt": "base"}}
+
+            @staticmethod
+            def http_json(url, body=None, **kwargs):
+                seen.append(kwargs.get("deadline"))
+                return []
+
+        clock = mock.Mock()
+        clock.monotonic.side_effect = [100.0, 145.0]
+        launch = {"address": "0x" + "2" * 40, "ts": 1_700_000_000}
+        report = {
+            "creator": "0x" + "1" * 40,
+            "chain": "base",
+            "launch": {"block_time_s": 1.0},
+            "notes": [],
+            "extra_flags": [],
+        }
+        with mock.patch.object(creator, "time", clock), \
+                mock.patch.object(creator, "_evm_history_launches", return_value=([launch], None)):
+            creator.add_evm_creator_history(
+                FakeCc, object(), report, "0x" + "9" * 40, 100, 1_700_000_100, 200,
+            )
+
+        self.assertEqual(seen, [160.0])
 
     def test_solana_creator_exit_3_seconds(self):
         d = self.load("creator_exit_solana.json")

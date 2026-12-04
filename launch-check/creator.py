@@ -8,6 +8,7 @@ import time
 
 MAX_HISTORY_CALLS = 25
 MAX_HISTORY_SECONDS = 45
+DEX_METRICS_SECONDS = 15
 MAX_HISTORY_CHECKED = 10
 MAX_HISTORY_LAUNCHES = 20  # enough to call a wallet a serial launcher; stop reading there
 SERIAL_LAUNCHER_MIN = 3  # fewer other launches is a note, not a red flag
@@ -508,7 +509,8 @@ def add_solana_creator_checks(cc, call, rpc_url, r, mint, creator, launch_ts, la
         metrics = {}
         try:
             metrics = fetch_dex_metrics(
-                cc, "solana", [x["address"] for x in checked], deadline=deadline,
+                cc, "solana", [x["address"] for x in checked],
+                deadline=time.monotonic() + DEX_METRICS_SECONDS,
             )
         except (OSError, RuntimeError, ValueError, TypeError):
             r.setdefault("notes", []).append("Creator history found launches, but DexScreener metrics were unavailable this run.")
@@ -685,7 +687,8 @@ def add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head):
         metrics = {}
         try:
             metrics = fetch_dex_metrics(
-                cc, r.get("chain"), [x["address"] for x in checked], deadline=deadline,
+                cc, r.get("chain"), [x["address"] for x in checked],
+                deadline=time.monotonic() + DEX_METRICS_SECONDS,
             )
         except (OSError, RuntimeError, ValueError, TypeError):
             r.setdefault("notes", []).append("Creator history found launches, but DexScreener metrics were unavailable this run.")

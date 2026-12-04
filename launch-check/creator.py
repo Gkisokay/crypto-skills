@@ -7,7 +7,8 @@ import time
 
 
 MAX_HISTORY_CALLS = 25
-MAX_HISTORY_SECONDS = 15
+MAX_HISTORY_SECONDS = 45
+DEX_METRICS_SECONDS = 15
 MAX_HISTORY_CHECKED = 10
 MAX_HISTORY_LAUNCHES = 20  # enough to call a wallet a serial launcher; stop reading there
 SERIAL_LAUNCHER_MIN = 3  # fewer other launches is a note, not a red flag
@@ -140,7 +141,7 @@ def _extract_created_mints(tx):
     return out
 
 
-def fetch_dex_metrics(cc, chain, addresses):
+def fetch_dex_metrics(cc, chain, addresses, deadline=None):
     if not addresses:
         return {}
     net = "solana" if chain == "solana" else (cc.CHAINS.get(chain, {}).get("gt") or chain)
@@ -149,7 +150,7 @@ def fetch_dex_metrics(cc, chain, addresses):
     for i in range(0, len(addresses), 30):
         part = addresses[i:i + 30]
         url = f"https://api.dexscreener.com/tokens/v1/{net}/" + ",".join(part)
-        page = cc.http_json(url)
+        page = cc.http_json(url, deadline=deadline)
         pairs = []
         if isinstance(page, list):
             pairs = page
@@ -430,6 +431,13 @@ def _solana_history_launches(call, creator, current_mint, launch_ts, stop):
     return [{"address": a, "ts": ts} for a, ts in launches.items()], partial
 
 
+def _no_trace_api(error):
+    message = str(error)
+    return "trace_filter" in message and any(
+        term in message for term in ("-32601", "not available", "does not exist")
+    )
+
+
 def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, launch_ts, block_time_s, stop):
     if time.monotonic() >= stop:
         return [], "Creator history hit the time budget before EVM trace lookup."
@@ -443,9 +451,14 @@ def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, l
         "after": 0,
         "count": 300,
     }
-    traces = rpc.call("trace_filter", [params])  # some public RPCs don't support this method
+    try:
+        traces = rpc.call_once("trace_filter", [params], deadline=stop)
+    except (OSError, RuntimeError) as error:
+        if _no_trace_api(error):
+            raise
+        traces = rpc.call("trace_filter", [params], deadline=stop)
     addrs = []
-    by_addr = {}
+    block_by_addr = {}
     for tr in traces or []:
         if (tr.get("type") or "").lower() != "create":
             continue
@@ -453,20 +466,30 @@ def _evm_history_launches(cc, rpc, creator, current_token, launch_block, head, l
         addr = (res.get("address") or "").lower()
         if not addr or addr == current_token:
             continue
-        if addr in by_addr:
+        if addr in block_by_addr:
             continue
         blk = _hex_int(tr.get("blockNumber", 0))
-        by_addr[addr] = {"address": addr, "ts": rpc.block_ts(blk) if blk else launch_ts}
+        block_by_addr[addr] = blk
         addrs.append(addr)
     if not addrs:
         return [], None
+    blocks = sorted({block for block in block_by_addr.values() if block})
+    block_rows = rpc.batch(
+        [("eth_getBlockByNumber", [hex(block), False]) for block in blocks],
+        deadline=stop,
+    )
+    times = {
+        block: int((row or {}).get("timestamp", hex(int(launch_ts))), 16)
+        for block, row in zip(blocks, block_rows)
+    }
     calls = [("eth_call", [{"to": a, "data": "0x18160ddd"}, "latest"]) for a in addrs]
-    total = rpc.batch(calls)
+    total = rpc.batch(calls, deadline=stop)
     out = []
     for a, x in zip(addrs, total):
         if x in (None, "0x", "0x0"):
             continue
-        out.append(by_addr[a])
+        block = block_by_addr[a]
+        out.append({"address": a, "ts": times.get(block, launch_ts)})
     return out, None
 
 
@@ -497,7 +520,10 @@ def add_solana_creator_checks(cc, call, rpc_url, r, mint, creator, launch_ts, la
         checked = sorted(launches, key=lambda x: x["ts"], reverse=True)[:MAX_HISTORY_CHECKED]
         metrics = {}
         try:
-            metrics = fetch_dex_metrics(cc, "solana", [x["address"] for x in checked])
+            metrics = fetch_dex_metrics(
+                cc, "solana", [x["address"] for x in checked],
+                deadline=time.monotonic() + DEX_METRICS_SECONDS,
+            )
         except (OSError, RuntimeError, ValueError, TypeError):
             r.setdefault("notes", []).append("Creator history found launches, but DexScreener metrics were unavailable this run.")
         flag, note = summarize_creator_history(creator, launch_ts, launches, metrics, "solana", bool(partial))
@@ -563,8 +589,8 @@ def add_self_seed_check(cc, rpc, r, early_funders, early_buys, total):
         )
 
 
-def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
-                           early_funders=None, early_buys=None):
+def add_evm_creator_context(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
+                            early_funders=None, early_buys=None):
     cant = []
     creator = (r.get("creator") or "").lower()
     if not creator or t0 is None:
@@ -631,6 +657,16 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
         except (RuntimeError, OSError, ValueError, KeyError, TimeoutError):
             pass
 
+    return cant
+
+
+def add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head):
+    cant = []
+    creator = (r.get("creator") or "").lower()
+    if not creator or t0 is None:
+        return cant
+    block_time_s = (r.get("launch") or {}).get("block_time_s") or 1.0
+
     deadline = time.monotonic() + MAX_HISTORY_SECONDS
     launches, partial = [], None
     try:
@@ -645,8 +681,10 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
             block_time_s,
             deadline,
         )
+    except TimeoutError:
+        cant.append(f"Creator history check couldn't finish: timed out after {MAX_HISTORY_SECONDS} seconds.")
     except RuntimeError as e:
-        if "trace_filter" in str(e) and ("-32601" in str(e) or "not available" in str(e) or "does not exist" in str(e)):
+        if _no_trace_api(e):
             cant.append("Creator history on this EVM chain wasn't checked because this RPC has no trace API; "
                         "set RPC_<CHAIN> to a tracing endpoint.")
         elif "personal token" in str(e).lower():
@@ -660,7 +698,10 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
         checked = sorted(launches, key=lambda x: x["ts"], reverse=True)[:MAX_HISTORY_CHECKED]
         metrics = {}
         try:
-            metrics = fetch_dex_metrics(cc, r.get("chain"), [x["address"] for x in checked])
+            metrics = fetch_dex_metrics(
+                cc, r.get("chain"), [x["address"] for x in checked],
+                deadline=time.monotonic() + DEX_METRICS_SECONDS,
+            )
         except (OSError, RuntimeError, ValueError, TypeError):
             r.setdefault("notes", []).append("Creator history found launches, but DexScreener metrics were unavailable this run.")
         flag, note = summarize_creator_history(creator, t0_ts, launches, metrics, r.get("chain"))
@@ -671,3 +712,12 @@ def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, uni
     if partial:
         r.setdefault("notes", []).append(partial)
     return cant
+
+
+def add_evm_creator_checks(cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
+                           early_funders=None, early_buys=None):
+    cant = add_evm_creator_context(
+        cc, rpc, r, token, mint_tx_hash, t0, t0_ts, head, unit, total, logs,
+        early_funders=early_funders, early_buys=early_buys,
+    )
+    return cant + add_evm_creator_history(cc, rpc, r, token, t0, t0_ts, head)

@@ -62,6 +62,26 @@ history, so it takes minutes; the liquidity checks stay skipped. When DexScreene
 contract-trap checks still run. The old `--any-age` flag is still accepted but is no longer needed. Solana always
 scans its capped launch window, including liquidity-pull checks, so `--quick` does not change the Solana path.
 
+Independent EVM stages run in parallel once their inputs are ready. They share one RPC in-flight cap and, on
+Elysium, one request pacer. On slow or free RPCs, a stage can therefore use its time budget sooner than it would
+alone; it returns a partial result with a couldn't-check line, never a silent omission. The tool gives creator
+history up to 45 seconds, which can find more prior launches. Its follow-up DexScreener metrics fetch has a separate
+15-second budget, so slow or rate-limited metrics can be reported unavailable. It gives serial-launcher 45 seconds
+by default
+(`--deep` raises that to 120 seconds); Agora candidate fetching gets at most 15 seconds,
+so the serial result can be marked partial. `--no-serial` skips it with an explicit couldn't-check line. While deeper checks run, the CLI prints an `Early LP/contract look:` line that never
+claims the whole coin has no red flags; the final report recomputes the full verdict after bundles, early buyers,
+holder patterns and the funder-dependent stages finish. `--timings` prints per-stage wall time, RPC calls and rate
+limits. Holder replay keeps every transfer through 150,000. On keyed RPCs, the replay cap is 500,000 instead of
+150,000, so coins in that range get the full holder checks instead of only the summary; beyond
+150,000 it retains creator/mint, launch-window and latest-24-hour entries plus the full balances and wallet-flow
+aggregates those checks need. The latest-24-hour cutoff uses the chain's current block time. Public RPCs keep the
+150,000 cap.
+
+Couldn't-check setup advice is chain-specific: Ethereum, Base, BNB and HyperEVM name `PUBLICNODE_TOKEN`;
+Robinhood Chain and Elysium name `RPC_ROBINHOOD` or `RPC_ELYSIUM`; Solana names `HELIUS_API_KEY` where applicable.
+This is an intentional wording change from reports that suggested PublicNode on unsupported chains.
+
 It will never tell you a coin is "safe". The best it can say is that these checks found no red flags.
 
 ### What it doesn't check (yet)
@@ -154,11 +174,14 @@ mkdir -p ~/.claude/skills && cp -R launch-check cluster-map ~/.claude/skills/
 python3 launch-check/launch_check.py <address>
 python3 launch-check/launch_check.py <address> --chain base
 python3 launch-check/launch_check.py <address> --quick       # older EVM coin with a known age: skip slow history checks
+python3 launch-check/launch_check.py <address> --timings     # print stage timing and RPC-call counts
+python3 launch-check/launch_check.py <address> --deep        # serial-launcher: up to 120 s instead of 45 s
+python3 launch-check/launch_check.py <address> --no-serial   # skip serial-launcher and report the omission
 python3 -m unittest discover -s tests -q
 ```
 
 A check takes from seconds to about two minutes on Base and one to three minutes on Robinhood Chain; Elysium's
-serial-launcher step can add up to ~2 minutes. On an
+serial-launcher step uses the same 45-second default limit (120 seconds with `--deep`). On an
 older EVM coin, the launch, creator, funder and holder checks run automatically and take minutes; the liquidity
 checks stay skipped. Use `--quick` to skip the slow launch-history checks when DexScreener provides the coin's age.
 On Solana, `--quick` has no effect.

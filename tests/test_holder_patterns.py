@@ -75,6 +75,16 @@ class HolderPatterns(unittest.TestCase):
         flags, _ = hp.evm_holder_pattern_flags(None, "0x" + "ab" * 20, 1.0, 1, m, None, None, [], 2.0)
         self.assertIn("The pool is mostly this coin's own tokens; real money in it is about $5,417.", flags)
 
+    def test_zero_transfer_logs_need_a_full_holder_replay(self):
+        _, cant = hp.evm_holder_pattern_flags(
+            None, "token", 1_000.0, 1, None, [], {}, [], 2.0,
+        )
+
+        self.assertEqual(cant, [
+            "The wallet-farm check needs a full holder replay; this coin exceeded the transfer replay cap on this RPC. "
+            "Set RPC_<CHAIN> to a keyed archive RPC for a higher replay cap.",
+        ])
+
     def test_fake_volume_back_and_forth_pattern(self):
         stats = {}
         for i in range(4):
@@ -108,6 +118,7 @@ class HolderPatterns(unittest.TestCase):
         finally:
             hp.time.monotonic = old
         self.assertTrue(any("RuntimeError" in c and "HELIUS_API_KEY" in c for c in cant), cant)
+        self.assertTrue(any("; set HELIUS_API_KEY" in c for c in cant), cant)
 
     def test_solana_wallet_farm_rpc_calls_stay_bounded(self):
         calls = []

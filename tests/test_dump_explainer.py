@@ -871,6 +871,36 @@ class BoundsAndCards(unittest.TestCase):
                 ))
                 self.assertEqual(de.card_lines(report), [])
 
+    def test_dump_budget_starts_after_slow_upstream_context(self):
+        now = [0.0]
+
+        class Rpc:
+            batch_size = 20
+
+            def batch(self, calls, deadline=None):
+                return ["0x1"] * len(calls)
+
+        def before_classify(report):
+            now[0] += 200.0
+            report["creator_network"] = {"status": "complete"}
+
+        def run(_cc, report, _token, _head, _unit, budget, before_classify=None):
+            if before_classify is not None:
+                before_classify(report)
+            self.assertIn("creator_network", report)
+            budget.batch([("eth_getCode", [addr(1), "latest"])])
+            return {"flag": "Dump sellers: fixture flag", "notes": [], "cant_check": []}
+
+        report = self.report()
+        with mock.patch.object(de, "_run_evm", side_effect=run):
+            de.add_evm_dump_explainer(
+                cc, Rpc(), report, addr(99), 200, 1,
+                clock=lambda: now[0], before_classify=before_classify,
+            )
+
+        self.assertIn("Dump sellers: fixture flag", report["extra_flags"])
+        self.assertEqual(report["dump_explainer"]["cant_check"], [])
+
     def test_solana_fallback_is_honest_and_has_no_clean_card(self):
         report = {"chain": "solana"}
         de.add_solana_dump_explainer(report)
@@ -935,11 +965,13 @@ class BoundsAndCards(unittest.TestCase):
                 mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
                 mock.patch.object(de, "_block_at", side_effect=[10, 20]) as block_at, \
                 mock.patch.object(de, "_estimated_scan_calls", return_value=1), \
-                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)), \
+                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)) as swaps, \
                 mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
                 mock.patch.object(de, "_liquidity_removals", return_value=([], set())):
             de._run_evm(cc, self.report(), addr(99), 500, 1, budget)
         self.assertEqual([call.args[1] for call in block_at.call_args_list], [0, 7200])
+        self.assertEqual(swaps.call_args.kwargs["chunk"], 400)
+        self.assertEqual(budget.logs.call_args.kwargs["chunk"], 400)
 
     def test_preflight_counts_pending_merged_endpoint_lookups(self):
         drop = {

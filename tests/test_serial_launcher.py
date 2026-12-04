@@ -4,8 +4,11 @@ import os
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import launch_check as cc  # noqa: E402
@@ -160,6 +163,38 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(traces)
         self.assertTrue(all(0 < budget <= sl.SERIAL_MAX_SECONDS for wallet, budget in traces), traces)
 
+    def test_default_budget_is_45_seconds_and_env_or_deep_can_extend_it(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LAUNCH_CHECK_SERIAL_SECONDS", None)
+            self.assertEqual(sl.serial_seconds(), 45)
+            self.assertEqual(sl.serial_seconds(deep=True), 120)
+        with mock.patch.dict(os.environ, {"LAUNCH_CHECK_SERIAL_SECONDS": "17"}):
+            self.assertEqual(sl.serial_seconds(), 17)
+            self.assertEqual(sl.serial_seconds(deep=True), 120)
+
+    def test_keyed_agora_candidate_funding_lookups_use_four_workers(self):
+        rows = self.launches(4)
+        creators = {row["address"]: addr(150 + i) for i, row in enumerate(rows)}
+
+        def fetch(url, deadline=None):
+            if "/api/tokens/" in url:
+                token = url.split("/api/tokens/", 1)[1].split("?", 1)[0]
+                return {"creator": creators[token]}
+            return {"tokens": rows if "sort=volume" in url and "offset=0" in url else []}
+
+        def first_funder(rpc, wallet, t0, end, bt, **kwargs):
+            if wallet in creators.values():
+                time.sleep(0.05)
+                return {"funder": self.HOP1, "how": "direct native transfer", "block": 800}
+            return None
+
+        cc.first_funder = first_funder
+        r = self.report()
+        started = time.monotonic()
+        sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
+        self.assertLess(time.monotonic() - started, 0.4)
+        self.assertEqual(r["serial"]["traced"], 4)
+
     def test_budget_cut_reports_checked_counts(self):
         creators = [addr(150 + i) for i in range(3)]
         funders = {
@@ -252,7 +287,7 @@ class SerialLauncherTests(unittest.TestCase):
         sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
         self.assertEqual(order[:3], [creators[addr(102)], creators[addr(101)], creators[addr(100)]])
 
-    def test_missing_source_hop2_gets_30_day_budget_before_candidate_calls(self):
+    def test_missing_source_hop2_trace_precedes_candidate_fetch(self):
         events = []
         r = self.report()
         r["creator_funding"]["funder_of_funder"] = None
@@ -271,9 +306,10 @@ class SerialLauncherTests(unittest.TestCase):
         sl.check(cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW, fetch_json=fetch)
         self.assertEqual(r["creator_funding"]["funder_of_funder"], self.HOP2)
         self.assertEqual(events[0][0], "funder")
-        self.assertLessEqual(events[0][2], 30)
-        self.assertEqual(events[0][3], 30)
-        self.assertEqual(events[0][4:], (899, 899))
+        funder = next(event for event in events if event[0] == "funder")
+        self.assertLessEqual(funder[2], 30)
+        self.assertEqual(funder[3], 30)
+        self.assertEqual(funder[4:], (899, 899))
 
     def test_timeout_keeps_completed_candidate_results_and_counts(self):
         rows = self.launches(2)
@@ -342,6 +378,105 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(cant)
         self.assertIn("couldn't check", sl.card_lines(r)[0])
 
+    def test_rate_limited_http_and_rpc_replies_are_retried_within_budget(self):
+        http_attempts = 0
+
+        def fetch(url, deadline=None):
+            nonlocal http_attempts
+            http_attempts += 1
+            if http_attempts <= 2:
+                raise cc.urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            return {"tokens": []}
+
+        class RateLimitedRpc(AgoraRpc):
+            def __init__(self, now):
+                super().__init__(now)
+                self.rate_limits = 0
+
+            def batch(self, calls, deadline=None):
+                if self.rate_limits < 2:
+                    self.rate_limits += 1
+                    raise RuntimeError("batch kept failing: rate limited (429)")
+                return super().batch(calls, deadline)
+
+        rpc = RateLimitedRpc(self.NOW)
+        r = self.report()
+        with mock.patch.object(sl.time, "sleep", return_value=None):
+            cant = sl.check(
+                cc, rpc, r, self.TOKEN, 1000, 1100, now=self.NOW,
+                fetch_json=fetch, max_seconds=2,
+            )
+
+        self.assertEqual(cant, [])
+        self.assertEqual(rpc.rate_limits, 2)
+        self.assertGreater(http_attempts, 2)
+        self.assertNotIn("error", r["serial"])
+
+    def test_agora_candidate_fetch_does_not_wait_for_rpc_capacity(self):
+        release_rpc = threading.Event()
+        fetch_started = threading.Event()
+        occupied = threading.Barrier(3)
+        rpc = cc.Rpc("unused", 1_000, 2, max_inflight=2)
+
+        def hold_slot():
+            with rpc._inflight_slot():
+                occupied.wait()
+                release_rpc.wait(1)
+
+        holders = [threading.Thread(target=hold_slot) for _ in range(2)]
+        for holder in holders:
+            holder.start()
+        occupied.wait()
+
+        def fetch(url, deadline=None):
+            fetch_started.set()
+            return {"tokens": []}
+
+        def rpc_json(url, body=None, **kwargs):
+            replies = []
+            for item in body:
+                result = (
+                    {"timestamp": hex(self.NOW)}
+                    if item["method"] == "eth_getBlockByNumber" else "0xa"
+                )
+                replies.append({"id": item["id"], "result": result})
+            return replies
+
+        r = self.report()
+        worker = threading.Thread(target=sl.check, args=(
+            cc, rpc, r, self.TOKEN, 1000, 1100,
+        ), kwargs={"now": self.NOW, "fetch_json": fetch})
+        saved_http = cc.http_json
+        cc.http_json = rpc_json
+        try:
+            worker.start()
+            self.assertTrue(fetch_started.wait(0.2))
+        finally:
+            release_rpc.set()
+            worker.join(2)
+            for holder in holders:
+                holder.join(2)
+            cc.http_json = saved_http
+        self.assertFalse(worker.is_alive())
+
+    def test_agora_rpc_timeout_after_candidate_fetch_reports_partial_counts(self):
+        launches = self.launches(2)
+
+        class TimedOutRpc(AgoraRpc):
+            def batch(self, calls, deadline=None):
+                raise TimeoutError("RPC deadline reached")
+
+        r = self.report()
+        cant = sl.check(
+            cc, TimedOutRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": launches},
+        )
+
+        self.assertTrue(r["serial"]["partial"])
+        self.assertEqual(r["serial"]["total"], 2)
+        self.assertNotIn("error", r["serial"])
+        self.assertFalse(any("not checked" in line for line in cant), cant)
+
     def test_sibling_records_and_flag_name_the_exact_matching_source(self):
         funders = {
             addr(150 + i): {"funder": self.CLUSTER, "how": "direct native transfer", "block": 800}
@@ -373,6 +508,72 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(any("creator funder hop 1" in line for line in cant), cant)
         self.assertTrue(any("creator funder hop 2" in line for line in cant), cant)
         self.assertTrue(any("creator funder hop 1" in note for note in r["notes"]), r["notes"])
+
+    def test_no_sources_keeps_unresolved_creator_hop_disclosures(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        r["clusters"] = []
+        cc.first_funder = lambda *args, **kwargs: None
+
+        cant = sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": []},
+        )
+
+        self.assertEqual(cant, [
+            "Serial-launcher check: creator funder hop 1 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: creator funder hop 2 couldn't be traced; that source wasn't checked.",
+            sl.NO_SOURCES,
+        ])
+
+    def test_agora_failure_keeps_unresolved_creator_hop_disclosures(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        cc.first_funder = lambda *args, **kwargs: None
+
+        def failed_fetch(url, deadline=None):
+            raise ValueError("bad Agora reply")
+
+        cant = sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=failed_fetch,
+        )
+
+        self.assertEqual(cant, [
+            "Serial-launcher check: creator funder hop 1 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: creator funder hop 2 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: Agora or RPC request failed; not checked.",
+        ])
+
+    def test_unexpected_agora_failure_keeps_unresolved_creator_hop_disclosures(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        cc.first_funder = lambda *args, **kwargs: None
+
+        def failed_fetch(url, deadline=None):
+            raise AssertionError("unexpected Agora failure")
+
+        cant = sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=failed_fetch,
+        )
+
+        self.assertEqual(cant, [
+            "Serial-launcher check: creator funder hop 1 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: creator funder hop 2 couldn't be traced; that source wasn't checked.",
+            "Serial-launcher check: couldn't check (AssertionError); not checked.",
+        ])
+
+    def test_no_sources_does_not_report_unchecked_agora_candidates_as_total(self):
+        r = self.report()
+        r["creator_funding"] = {"funder": None, "funder_of_funder": None, "how": None, "block": 1000}
+        r["clusters"] = []
+        cc.first_funder = lambda *args, **kwargs: None
+        sl.check(
+            cc, AgoraRpc(self.NOW), r, self.TOKEN, 1000, 1100, now=self.NOW,
+            fetch_json=lambda url, deadline=None: {"tokens": self.launches(3)},
+        )
+        self.assertEqual(r["serial"]["total"], 0)
 
     def test_agora_limits_nearest_candidates_new_pages_and_block_boundaries(self):
         launch_ts = self.NOW - 1000
@@ -451,6 +652,36 @@ class SerialLauncherTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_one_creator_detail_timeout_keeps_other_resolved_creators(self):
+        launches = self.launches(3)
+        creators = {row["address"]: addr(150 + i) for i, row in enumerate(launches)}
+        funders = {
+            creators[launches[0]["address"]]: {"funder": self.HOP1, "how": "native transfer", "block": 800},
+            creators[launches[2]["address"]]: {"funder": self.HOP1, "how": "native transfer", "block": 800},
+        }
+
+        def first_funder(rpc, wallet, t0, end, bt, **kwargs):
+            return funders.get(wallet)
+
+        def fetch(url, deadline=None):
+            if "/api/tokens?" in url:
+                return {"tokens": launches}
+            token = url.split("/api/tokens/", 1)[1].split("?", 1)[0].lower()
+            if token == launches[1]["address"]:
+                raise TimeoutError("fixture timeout")
+            return {"creator": creators[token]}
+
+        cc.first_funder = first_funder
+        report = self.report()
+        sl.check(
+            cc, AgoraRpc(self.NOW), report, self.TOKEN, 1000, 1100,
+            now=self.NOW, fetch_json=fetch,
+        )
+
+        self.assertTrue(report["serial"]["partial"])
+        self.assertEqual(report["serial"]["traced"], 2)
+        self.assertEqual(report["serial"]["malformed"], 0)
+
     def test_chain_specific_cache_paths_under_override(self):
         self.assertEqual(sl.cache_path("base"), Path(self.temp.name) / "serial-base.json")
         self.assertEqual(sl.cache_path("elysium"), Path(self.temp.name) / "serial-elysium.json")
@@ -495,6 +726,33 @@ class SerialLauncherTests(unittest.TestCase):
             cc.http_json, cc.time.sleep = saved_http, saved_sleep
         self.assertEqual(len(calls), 1)
         self.assertEqual(sleeps, [])
+
+    def test_rate_limit_backoff_can_be_cancelled(self):
+        class Cancelled:
+            def wait(self, seconds):
+                return True
+
+        def limited():
+            raise RuntimeError("rate limit")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            sl._retry_rate_limited(
+                limited, time.monotonic() + 10, cancel_event=Cancelled(),
+            )
+
+    def test_agora_fetch_backoff_can_be_cancelled(self):
+        class Cancelled:
+            def wait(self, seconds):
+                return True
+
+        def failed(url, deadline=None):
+            raise OSError("reset")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            sl._fetch(
+                failed, "https://example.invalid", time.monotonic() + 10,
+                cancel_event=Cancelled(),
+            )
 
     def test_trace_path_batches_block_times_filters_pairs_and_requires_symbol(self):
         rpc = TokenTraceRpc(self.NOW, [self.HOP1, self.HOP2, self.CLUSTER])

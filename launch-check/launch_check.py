@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Launch check: who launched a token, who bought first, who funded them, and who holds it now.
 
-Usage:  python3 launch_check.py <token address> [--chain ethereum|base|bsc|robinhood|elysium|hyperevm] [--json] [--debug]
-                                               [--quick] [--any-age]
+Usage:  python3 launch_check.py <token address> [--chain ethereum|base|bsc|robinhood|elysium|hyperevm] [--json] [--timings] [--debug]
+                                               [--quick] [--any-age] [--deep] [--no-serial]
         (Solana mints are detected by their address format)
         Older EVM coins run the launch, creator, funder and holder checks automatically (takes minutes)
         --quick skips those checks when DexScreener provides an older EVM coin's age; it does not change Solana
@@ -14,6 +14,8 @@ Stdlib only. Reports what it found and what it could not check; it never says a 
 Known infrastructure labels are empty until an exchange hot wallet, bridge or multisend contract is verified per chain.
 """
 import collections
+import copy
+import contextlib
 import http.client
 import json
 import math
@@ -26,7 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import copycat
 import holder_patterns
 import snipers
@@ -67,13 +69,19 @@ MINIMUM_LIQUIDITY = 1000
 
 # chunk = blocks per eth_getLogs call that the default RPC accepted in testing (Nov 10 2026)
 CHAINS = {
-    "ethereum": {"gt": "eth", "rpc": "https://ethereum-rpc.publicnode.com", "chunk": 10000},
-    "base": {"gt": "base", "rpc": "https://base-rpc.publicnode.com", "chunk": 50000},
-    "bsc": {"gt": "bsc", "rpc": "https://bsc-rpc.publicnode.com", "chunk": 50000},
-    "robinhood": {"gt": "robinhood", "rpc": "https://rpc.mainnet.chain.robinhood.com", "chunk": 5000000, "workers": 2, "batch": 5},
-    "elysium": {"gt": None, "rpc": "https://rpc.elysium.kinetiq.xyz", "chunk": 5000, "workers": 2, "batch": 10, "rps": 8},  # Kinetiq official, archive; Boxa's RPC closed to outside sites Nov 10
+    "ethereum": {"gt": "eth", "rpc": "https://ethereum-rpc.publicnode.com", "chunk": 10000,
+                 "keyed_chunk": 50000, "keyed_workers": 6, "keyed_batch": 20},
+    "base": {"gt": "base", "rpc": "https://base-rpc.publicnode.com", "chunk": 50000,
+             "keyed_chunk": 100000, "keyed_workers": 6, "keyed_batch": 20},
+    "bsc": {"gt": "bsc", "rpc": "https://bsc-rpc.publicnode.com", "chunk": 50000,
+            "keyed_chunk": 100000, "keyed_workers": 6, "keyed_batch": 20},
+    "robinhood": {"gt": "robinhood", "rpc": "https://rpc.mainnet.chain.robinhood.com", "chunk": 5000000,
+                  "workers": 2, "batch": 5, "keyed_chunk": 5000000, "keyed_workers": 4, "keyed_batch": 10},
+    "elysium": {"gt": None, "rpc": "https://rpc.elysium.kinetiq.xyz", "chunk": 5000, "workers": 2, "batch": 10,
+                "rps": 8, "keyed_chunk": 150000, "keyed_workers": 6, "keyed_batch": 20},  # Kinetiq official, archive; Boxa's RPC closed to outside sites Nov 10
     "solana": {"gt": "solana", "rpc": None, "chunk": 0},  # handled by solana_check.py
-    "hyperevm": {"gt": "hyperevm", "rpc": "https://hyperliquid-rpc.publicnode.com", "chunk": 1000},  # rpc.hyperliquid.xyz rate-limits too hard
+    "hyperevm": {"gt": "hyperevm", "rpc": "https://hyperliquid-rpc.publicnode.com", "chunk": 1000,
+                 "keyed_chunk": 20000, "keyed_workers": 6, "keyed_batch": 20},  # rpc.hyperliquid.xyz rate-limits too hard
 }
 KNOWN_INFRA = {chain: {} for chain in CHAINS if chain != "solana"}
 
@@ -82,6 +90,7 @@ FUNDING_LOOKBACK_DAYS = 7  # funders: first native-coin deposit into each early 
 FUNDING_LOOKBACK_S = 3600  # fallback block scan when the RPC has pruned old balances
 MAX_FUND_BLOCKS = 8000  # cap on blocks scanned for funders (fast chains get a shorter lookback)
 MAX_LOGS = 150000       # holder replay gives up past this many transfers and falls back to summaries
+KEYED_MAX_LOGS = 500000
 WORKERS = 4            # parallel RPC requests (per-chain "workers" overrides); lower it if your RPC rate-limits
 MIN_CLUSTER_SHARE = 0.005  # a funder cluster must have bought at least 0.5% of supply to be flagged
 MIN_FDV_FLAG = 50000     # below this an FDV mismatch is noise (dead or rugged coins)
@@ -94,9 +103,65 @@ MAX_AIRDROP_WALLETS = 60  # launch.airdropped keeps the creator's biggest recipi
 FUNDING_BUDGET_S = 60
 MONO = time.monotonic
 MAX_HUMAN_SPAN_S = 30 * 86400
+INFLIGHT_RECOVERY_REPLIES = 20
 
 
-def http_json(url, body=None, tries=7, deadline=None, retry_hook=None):
+def run_parallel_stages(stages, max_workers=4, on_complete=None, rpc=None, cancel_events=()):
+    """Run isolated stage callables together and return outcomes in declared order."""
+    completed = {}
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    futures = {}
+    try:
+        futures = {executor.submit(stage): name for name, stage in stages}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                completed[name] = future.result()
+            except Exception as error:
+                completed[name] = error
+            if on_complete is not None:
+                on_complete(name, completed[name])
+    except BaseException:
+        if rpc is not None and hasattr(rpc, "cancel_work"):
+            rpc.cancel_work()
+        for event in cancel_events:
+            event.set()
+        for future in futures:
+            future.cancel()
+        kwargs = {"wait": False}
+        if sys.version_info >= (3, 9):
+            kwargs["cancel_futures"] = True
+        executor.shutdown(**kwargs)
+        raise
+    else:
+        executor.shutdown(wait=True)
+    return {name: completed[name] for name, _stage in stages}
+
+
+def _rpc_settings(chain):
+    cfg = CHAINS[chain]
+    rpc_env = "RPC_" + chain.upper()
+    custom_url = os.environ.get(rpc_env)
+    token = os.environ.get("PUBLICNODE_TOKEN")
+    publicnode_keyed = bool(token and "publicnode.com" in (cfg.get("rpc") or ""))
+    keyed = bool(custom_url or publicnode_keyed)
+    url = custom_url or cfg["rpc"]
+    if publicnode_keyed and not custom_url:
+        url = url.rstrip("/") + "/" + token
+    chunk = cfg.get("keyed_chunk", cfg["chunk"]) if keyed else cfg["chunk"]
+    workers = cfg.get("keyed_workers", cfg.get("workers", WORKERS)) if keyed else cfg.get("workers", WORKERS)
+    batch = cfg.get("keyed_batch", cfg.get("batch", 20)) if keyed else cfg.get("batch", 20)
+    chunk = max(int(os.environ.get("LAUNCH_CHECK_CHUNK", chunk)), 1)
+    workers = max(int(os.environ.get("LAUNCH_CHECK_WORKERS", workers)), 1)
+    default_inflight = 5 if keyed else workers
+    max_inflight = max(int(os.environ.get("LAUNCH_CHECK_MAX_INFLIGHT", default_inflight)), 2)
+    return {"url": url, "chunk": chunk, "workers": workers, "batch": batch,
+            "rps": None if custom_url else cfg.get("rps"), "max_inflight": max_inflight,
+            "replay_cap": KEYED_MAX_LOGS if keyed else MAX_LOGS}
+
+
+def http_json(url, body=None, tries=7, deadline=None, retry_hook=None, rate_limit_hook=None,
+              request_context=None, backoff_hook=None, cancel_event=None):
     data = json.dumps(body).encode() if body is not None else None
     for i in range(tries):
         if deadline is None:
@@ -109,13 +174,17 @@ def http_json(url, body=None, tries=7, deadline=None, retry_hook=None):
         if i and retry_hook is not None:
             retry_hook(1)
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, data, UA), timeout=timeout) as r:
-                return json.load(r)
+            context = request_context() if request_context is not None else contextlib.nullcontext()
+            with context:
+                with urllib.request.urlopen(urllib.request.Request(url, data, UA), timeout=timeout) as r:
+                    return json.load(r)
         # OSError covers URLError, timeouts (socket.timeout is not TimeoutError on Python 3.9), resets and TLS errors
         # raised while the body is read; HTTPException covers truncated replies
         except (OSError, http.client.HTTPException, json.JSONDecodeError) as e:
             if isinstance(e, http.client.InvalidURL):
                 raise
+            if isinstance(e, urllib.error.HTTPError) and e.code == 429 and rate_limit_hook is not None:
+                rate_limit_hook(1)
             if isinstance(e, urllib.error.HTTPError) and e.code == 403:
                 msg = e.read().decode(errors="replace")
                 if "archive" in msg.lower():  # publicnode without a token: old state is refused, not throttled
@@ -139,7 +208,16 @@ def http_json(url, body=None, tries=7, deadline=None, retry_hook=None):
                     raise TimeoutError("RPC deadline reached")
                 wait = min(wait, left)
             if wait > 0:
-                time.sleep(wait)  # jitter so parallel workers don't retry in step
+                if backoff_hook is None:
+                    if cancel_event is not None and cancel_event.wait(wait):
+                        raise RuntimeError("HTTP work cancelled")
+                    if cancel_event is None:
+                        time.sleep(wait)  # jitter so parallel workers don't retry in step
+                else:
+                    backoff_hook(wait)
+
+
+_HTTP_JSON_IMPL = http_json
 
 
 class Reverted(RuntimeError):
@@ -150,13 +228,189 @@ class PrunedState(RuntimeError):
     """The RPC doesn't have historical state at that block."""
 
 
+class StageTimer:
+    def __init__(self, report, rpc=None, clock=None, start_time=None):
+        self.report = report
+        self.rpc = rpc
+        self.clock = clock or MONO
+        now = self.clock()
+        self.wall_started = now if start_time is None else start_time
+        self.total_rpc_started = self._rpc_count()
+        self.total_rate_limited_started = self._rate_limited_count()
+        self.active = None
+        self.stage_started = now
+        self.stage_rpc_started = self.total_rpc_started
+        self.stage_rate_limited_started = self.total_rate_limited_started
+        self.paused = False
+
+    def _rpc_count(self):
+        return getattr(self.rpc, "request_count", 0) if self.rpc is not None else 0
+
+    def _rate_limited_count(self):
+        return getattr(self.rpc, "rate_limited", 0) if self.rpc is not None else 0
+
+    def stage(self, name):
+        now = self.clock() if self.active is not None or self.paused else self.stage_started
+        self._record(now)
+        self.active = name
+        self.paused = False
+        self.stage_started = now
+        self.stage_rpc_started = self._rpc_count()
+        self.stage_rate_limited_started = self._rate_limited_count()
+
+    def stop(self):
+        if self.active is not None:
+            self._record(self.clock())
+            self.paused = True
+
+    def _record(self, now):
+        if self.active is None:
+            return
+        timings = self.report.setdefault("timings", {})
+        previous = timings.get(self.active, {"seconds": 0.0, "rpc_calls": 0, "rate_limited": 0})
+        timings[self.active] = {
+            "seconds": round(previous["seconds"] + max(now - self.stage_started, 0.0), 3),
+            "rpc_calls": previous["rpc_calls"] + max(self._rpc_count() - self.stage_rpc_started, 0),
+            "rate_limited": previous.get("rate_limited", 0) + max(
+                self._rate_limited_count() - self.stage_rate_limited_started, 0,
+            ),
+        }
+        self.active = None
+
+    def finish(self):
+        now = self.clock()
+        self._record(now)
+        total = {
+            "seconds": round(max(now - self.wall_started, 0.0), 3),
+            "rpc_calls": max(self._rpc_count() - self.total_rpc_started, 0),
+            "rate_limited": max(self._rate_limited_count() - self.total_rate_limited_started, 0),
+        }
+        if self.rpc is not None and hasattr(self.rpc, "max_inflight"):
+            total["max_inflight"] = self.rpc.max_inflight
+        self.report.setdefault("timings", {})["total"] = total
+
+
 class Rpc:
-    def __init__(self, url, chunk, workers, batch_size=20, rps=None):
-        self.url, self.chunk, self.workers, self.batch_size = url, chunk, workers, batch_size
+    def __init__(self, url, chunk, workers, batch_size=20, rps=None, max_inflight=None):
+        self.url, self.workers, self.batch_size = url, workers, batch_size
+        self._chunk, self._chunk_lock = chunk, threading.Lock()
         self.rps, self._next, self._lock = rps, 0.0, threading.Lock()
+        self._request_count, self._rate_limited, self._count_lock = 0, 0, threading.Lock()
+        self._inflight_condition = threading.Condition()
+        self._inflight = 0
+        self._inflight_ceiling = max(int(max_inflight or workers), 2)
+        self._max_inflight = self._inflight_ceiling
+        self._clean_replies = 0
+        self._stage_local = threading.local()
+        self._stage_counts = collections.defaultdict(lambda: [0, 0])
+        self._cancelled = threading.Event()
+
+    def cancel_work(self):
+        self._cancelled.set()
+        with self._inflight_condition:
+            self._inflight_condition.notify_all()
+
+    def _raise_if_cancelled(self):
+        if self._cancelled.is_set():
+            raise RuntimeError("RPC work cancelled")
+
+    @property
+    def chunk(self):
+        with self._chunk_lock:
+            return self._chunk
+
+    @chunk.setter
+    def chunk(self, value):
+        with self._chunk_lock:
+            self._chunk = value
+
+    @property
+    def request_count(self):
+        with self._count_lock:
+            return self._request_count
+
+    @property
+    def rate_limited(self):
+        with self._count_lock:
+            return self._rate_limited
+
+    @property
+    def max_inflight(self):
+        with self._inflight_condition:
+            return self._max_inflight
+
+    def _count_requests(self, count):
+        with self._count_lock:
+            self._request_count += count
+            stage = getattr(self._stage_local, "name", None)
+            if stage is not None:
+                self._stage_counts[stage][0] += count
+
+    def _count_rate_limits(self, count):
+        with self._count_lock:
+            self._rate_limited += count
+            stage = getattr(self._stage_local, "name", None)
+            if stage is not None:
+                self._stage_counts[stage][1] += count
+
+    def _rate_limited_reply(self, count):
+        self._count_rate_limits(count)
+        with self._inflight_condition:
+            self._max_inflight = max(self._max_inflight - count, 2)
+            self._clean_replies = 0
+
+    def _clean_reply(self):
+        with self._inflight_condition:
+            if self._max_inflight >= self._inflight_ceiling:
+                return
+            self._clean_replies += 1
+            if self._clean_replies >= INFLIGHT_RECOVERY_REPLIES:
+                self._max_inflight += 1
+                self._clean_replies = 0
+                self._inflight_condition.notify_all()
+
+    @contextlib.contextmanager
+    def _inflight_slot(self, deadline=None):
+        with self._inflight_condition:
+            while self._inflight >= self._max_inflight:
+                self._raise_if_cancelled()
+                timeout = None if deadline is None else deadline - MONO()
+                if timeout is not None and timeout <= 0:
+                    raise TimeoutError("RPC deadline reached")
+                self._inflight_condition.wait(timeout=timeout)
+            self._raise_if_cancelled()
+            self._inflight += 1
+        try:
+            yield
+        finally:
+            with self._inflight_condition:
+                self._inflight -= 1
+                self._inflight_condition.notify_all()
+
+    @contextlib.contextmanager
+    def account_stage(self, name):
+        previous = getattr(self._stage_local, "name", None)
+        self._stage_local.name = name
+        try:
+            yield
+        finally:
+            self._stage_local.name = previous
+
+    def stage_counts(self, name):
+        with self._count_lock:
+            return tuple(self._stage_counts[name])
+
+    def _with_stage(self, name, function, *args, **kwargs):
+        with self.account_stage(name):
+            return function(*args, **kwargs)
+
+    def _shrink_chunk(self, limit):
+        with self._chunk_lock:
+            self._chunk = min(self._chunk, limit)
 
     def _pace(self, n, deadline=None):
         """Hold requests to the RPC's published rate; a batch of n calls counts as n requests (Conduit, Helius)."""
+        self._raise_if_cancelled()
         if not self.rps:
             return
         with self._lock:
@@ -165,7 +419,8 @@ class Rpc:
             if deadline is not None and start >= deadline:
                 raise TimeoutError("RPC deadline reached")
             self._next = start + n / self.rps
-        time.sleep(max(start - now, 0))
+        if self._cancelled.wait(max(start - now, 0)):
+            self._raise_if_cancelled()
 
     @staticmethod
     def _is_revert(err):
@@ -188,14 +443,66 @@ class Rpc:
         msg = msg.lower()
         return any(k in msg for k in ("historical state", "missing trie node", "header not found", "state not available"))
 
-    @staticmethod
-    def _request(url, body, deadline=None, retry_hook=None):
-        if retry_hook is None:
-            return http_json(url, body, deadline=deadline)
-        return http_json(url, body, deadline=deadline, retry_hook=retry_hook)
+    def _request(self, url, body, deadline=None, retry_hook=None):
+        slot = None
+        slot_active = False
+
+        def acquire_slot():
+            nonlocal slot, slot_active
+            self._raise_if_cancelled()
+            slot = self._inflight_slot(deadline)
+            slot.__enter__()
+            slot_active = True
+
+        def release_slot():
+            nonlocal slot_active
+            if slot_active:
+                slot_active = False
+                slot.__exit__(None, None, None)
+
+        def backoff(wait):
+            release_slot()
+            try:
+                if self._cancelled.wait(wait):
+                    self._raise_if_cancelled()
+            finally:
+                if not self._cancelled.is_set():
+                    acquire_slot()
+
+        kwargs = {
+            "deadline": deadline,
+            "rate_limit_hook": self._rate_limited_reply,
+        }
+        if http_json is _HTTP_JSON_IMPL:
+            kwargs["backoff_hook"] = backoff
+            kwargs["cancel_event"] = self._cancelled
+        if retry_hook is not None:
+            kwargs["retry_hook"] = retry_hook
+        acquire_slot()
+        try:
+            response = http_json(url, body, **kwargs)
+        finally:
+            release_slot()
+        rows = response if isinstance(response, list) else [response]
+        rate_limited = sum(
+            1 for row in rows
+            if isinstance(row, dict) and "error" in row and self._is_rate_limit(row["error"])
+        )
+        if rate_limited:
+            self._rate_limited_reply(rate_limited)
+        else:
+            self._clean_reply()
+        return response
 
     @staticmethod
-    def _retry_sleep(i, deadline=None):
+    def _is_rate_limit(err):
+        if isinstance(err, dict) and err.get("code") in (429, -32005):
+            return True
+        msg = (err.get("message") if isinstance(err, dict) else str(err)) or ""
+        msg = msg.lower()
+        return any(term in msg for term in ("rate limit", "rate-limit", "too many requests", "throttl"))
+
+    def _retry_sleep(self, i, deadline=None):
         wait = min(2 ** i, 30) * (0.5 + random.random())
         if deadline is not None:
             left = deadline - MONO()
@@ -203,17 +510,20 @@ class Rpc:
                 raise TimeoutError("RPC deadline reached")
             wait = min(wait, left)
         if wait > 0:
-            time.sleep(wait)
+            if self._cancelled.wait(wait):
+                self._raise_if_cancelled()
 
     def call(self, method, params, deadline=None, request_hook=None, retry_hook=None):
         retry_hook = request_hook if retry_hook is None else retry_hook
         for i in range(6):
+            self._raise_if_cancelled()
             if deadline is not None and MONO() >= deadline:
                 raise TimeoutError("RPC deadline reached")
             hook = request_hook if i == 0 else retry_hook
             if hook is not None:
                 hook(1)
             self._pace(1, deadline=deadline)
+            self._count_requests(1)
             request_kwargs = {"deadline": deadline}
             if retry_hook is not None:
                 request_kwargs["retry_hook"] = retry_hook
@@ -236,7 +546,9 @@ class Rpc:
             self._retry_sleep(i, deadline)
 
     def call_once(self, method, params, deadline=None, retry_hook=None):
+        self._raise_if_cancelled()
         self._pace(1, deadline=deadline)
+        self._count_requests(1)
         request_kwargs = {"deadline": deadline}
         if retry_hook is not None:
             request_kwargs["retry_hook"] = retry_hook
@@ -268,9 +580,11 @@ class Rpc:
         body = [{"jsonrpc": "2.0", "id": j, "method": m, "params": p} for j, (m, p) in enumerate(part)]
         last = None
         for i in range(6):
+            self._raise_if_cancelled()
             if i and retry_hook is not None:
                 retry_hook(len(part))
             self._pace(len(part), deadline=deadline)
+            self._count_requests(len(part))
             request_kwargs = {"deadline": deadline}
             if retry_hook is not None:
                 request_kwargs["retry_hook"] = lambda _count: retry_hook(len(part))
@@ -305,16 +619,23 @@ class Rpc:
         raise RuntimeError(f"batch kept failing: {last[:1]}")
 
     def batch(self, calls, size=None, deadline=None, retry_hook=None):
+        self._raise_if_cancelled()
         size = size or self.batch_size
         parts = [calls[i:i + size] for i in range(0, len(calls), size)]
+        stage = getattr(self._stage_local, "name", None)
         with ThreadPoolExecutor(self.workers) as ex:
             return [x for part in ex.map(
-                lambda p: self._batch(p, deadline=deadline, retry_hook=retry_hook), parts,
+                lambda p: self._with_stage(
+                    stage, self._batch, p, deadline=deadline, retry_hook=retry_hook,
+                ), parts,
             ) for x in part]
 
     def _range(self, flt, a, b, seen=None, deadline=None, charge=None, retry_charge=None):
-        if seen and seen[0] > seen[1]:
-            return []  # past the caller's cap: logs() reports the scan as incomplete, so the rest isn't read
+        self._raise_if_cancelled()
+        if seen:
+            with seen[2]:
+                if seen[0] > seen[1]:
+                    return []  # past the caller's cap: logs() reports the scan as incomplete, so the rest isn't read
         if deadline is not None and MONO() >= deadline:
             raise TimeoutError("RPC deadline reached")
         kwargs = {}
@@ -332,30 +653,38 @@ class Rpc:
             mid = (a + b) // 2  # the RPC refused the range (too many results or too wide): split it
             msg = str(e)
             if self._is_logs_range_error(msg):
-                self.chunk = min(self.chunk, max(mid - a + 1, 10))  # hard block-range caps should tune later spans
+                self._shrink_chunk(max(mid - a + 1, 10))  # hard block-range caps should tune later spans
             return self._range(flt, a, mid, seen, deadline, charge, retry_charge) + self._range(
                 flt, mid + 1, b, seen, deadline, charge, retry_charge
             )
         if seen:
-            seen[0] += len(got)
+            with seen[2]:
+                seen[0] += len(got)
         return got
 
-    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, retry_charge=None, chunk=None):
+    def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, retry_charge=None, chunk=None,
+             on_chunk=None):
         """Logs from block frm to to, fetched in parallel waves; stops early once past cap."""
         chunk = max(int(chunk or self.chunk), 1)
         spans = [(b, min(b + chunk - 1, to)) for b in range(frm, to + 1, chunk)]
         got = []
-        seen = [0, cap] if cap else None  # [logs read so far, cap]
+        seen = [0, cap, threading.Lock()] if cap else None  # [logs read so far, cap, counter lock]
+        stage = getattr(self._stage_local, "name", None)
         with ThreadPoolExecutor(self.workers) as ex:
             for i in range(0, len(spans), self.workers * 2):
+                self._raise_if_cancelled()
                 for part in ex.map(
-                    lambda ab: self._range(
-                        flt, *ab, seen, deadline, charge, retry_charge,
+                    lambda ab: self._with_stage(
+                        stage, self._range, flt, *ab, seen, deadline, charge, retry_charge,
                     ),
                     spans[i:i + self.workers * 2],
                 ):
-                    got += part
-                if cap and len(got) > cap:
+                    if on_chunk is None:
+                        got += part
+                    else:
+                        on_chunk(part)
+                count = seen[0] if seen is not None else len(got)
+                if cap and count > cap:
                     return got, False
         return got, True
 
@@ -488,7 +817,8 @@ def bundle_flags(open_ts, buys, total, wallet_profiles=None):
     return [x["text"] for x in groups]
 
 
-def wallet_flow_note(rpc, token, wallets, total, unit, complete, logs, replay_bal, pools):
+def wallet_flow_note(rpc, token, wallets, total, unit, complete, logs, replay_bal, pools, outflows=None,
+                     outflow_first=None):
     wallets = sorted(set(wallets))
     if not wallets or total <= 0:
         return "; they hold 0.0% now."
@@ -499,18 +829,27 @@ def wallet_flow_note(rpc, token, wallets, total, unit, complete, logs, replay_ba
         holds = {w: max(replay_bal.get(w, 0), 0) / unit for w in wallets}
     hold_share = sum(holds.values()) / total
     note = f"; they hold {hold_share:.1%} now"
-    if not complete or logs is None or replay_bal is None:
+    if not complete or replay_bal is None or (logs is None and outflows is None):
         return note + "."
     ws = set(wallets)
     out = collections.Counter()
-    for l in logs:
-        frm = "0x" + l["topics"][1][26:]
-        if frm not in ws:
-            continue
-        to = "0x" + l["topics"][2][26:]
-        if to in ws:
-            continue
-        out[to] += int(l["data"], 16) / unit
+    if outflows is not None:
+        edges = [
+            ((outflow_first or {}).get((wallet, to), 0), to, amount)
+            for wallet in ws for to, amount in outflows.get(wallet, {}).items()
+            if to not in ws
+        ]
+        for _order, to, amount in sorted(edges):
+            out[to] += amount
+    else:
+        for l in logs:
+            frm = "0x" + l["topics"][1][26:]
+            if frm not in ws:
+                continue
+            to = "0x" + l["topics"][2][26:]
+            if to in ws:
+                continue
+            out[to] += int(l["data"], 16) / unit
     sold = sum(amt for to, amt in out.items() if to in pools)
     moved = sum(amt for to, amt in out.items() if to not in pools)
     if sold > 0 and moved <= 0:
@@ -533,6 +872,179 @@ def replay(logs):
         bal["0x" + l["topics"][1][26:]] -= amt
         bal["0x" + l["topics"][2][26:]] += amt
     return bal
+
+
+class TransferReplay:
+    def __init__(self, cap, creator, token, swap_sources, launch_block, launch_window_blocks,
+                 recent_from_block, unit=1, mint_tx_hash=None):
+        self.cap = cap
+        self.retention_limit = min(cap, MAX_LOGS)
+        self.creator = creator
+        self.token = token
+        self.swap_sources = set(swap_sources)
+        self.mint_tx_hash = (mint_tx_hash or "").lower()
+        self.launch_block = launch_block
+        self.launch_window_blocks = launch_window_blocks
+        self.recent_from_block = recent_from_block
+        self.unit = unit
+        self.balances = collections.Counter()
+        self.first_receive_block = {}
+        self._source_pre_pairs = []
+        self._source_pre_recipients = set()
+        self._source_creator_pre_receipts = collections.Counter()
+        self._source_pre_blocks = []
+        self._source_creator_pre_rows = []
+        self._any_pre_pairs = []
+        self._any_pre_recipients = set()
+        self._any_creator_pre_receipts = collections.Counter()
+        self._any_pre_blocks = []
+        self._any_creator_pre_rows = []
+        self._source_pre_snapshot = None
+        self._any_pre_snapshot = None
+        self.logs = []
+        self.outflows = collections.defaultdict(collections.Counter)
+        self.outflow_first = {}
+        self.senders_seen = set()
+        self.transfer_count = 0
+        self.complete = True
+        self.trimmed = False
+        self.source_sale = None
+        self.any_sale = None
+
+    def _snapshot_before(self, block, source):
+        pairs = self._source_pre_pairs if source else self._any_pre_pairs
+        blocks = self._source_pre_blocks if source else self._any_pre_blocks
+        rows = self._source_creator_pre_rows if source else self._any_creator_pre_rows
+        before = [pair for pair, pair_block in zip(pairs, blocks) if pair_block < block]
+        receipts = collections.Counter()
+        for row_block, recipient, amount in rows:
+            if row_block < block:
+                receipts[recipient] += amount
+        return before, {to for _frm, to in before}, receipts
+
+    def pre_state(self, source=True):
+        snapshot = self._source_pre_snapshot if source else self._any_pre_snapshot
+        if snapshot is not None:
+            return snapshot
+        if source:
+            return self._source_pre_pairs, self._source_pre_recipients, self._source_creator_pre_receipts
+        return self._any_pre_pairs, self._any_pre_recipients, self._any_creator_pre_receipts
+
+    @property
+    def pre_pairs(self):
+        return self.pre_state(source=True)[0]
+
+    @property
+    def pre_recipients(self):
+        return self.pre_state(source=True)[1]
+
+    @property
+    def creator_pre_receipts(self):
+        return self.pre_state(source=True)[2]
+
+    def _keep_trimmed(self, log, block=None, frm=None, to=None):
+        topics = log.get("topics") or []
+        if len(topics) >= 3:
+            frm = frm or "0x" + topics[1][26:]
+            to = to or "0x" + topics[2][26:]
+        block = int(log["blockNumber"], 16) if block is None else block
+        start = (self.source_sale or self.any_sale or (None, None))[0]
+        in_launch = start is not None and start <= block <= start + self.launch_window_blocks
+        return (
+            in_launch
+            or block >= self.recent_from_block
+            or frm == self.creator
+            or to == self.creator
+            or (log.get("transactionHash") or "").lower() == self.mint_tx_hash
+        )
+
+    def _trim_logs(self):
+        self.logs = [log for log in self.logs if self._keep_trimmed(log)]
+
+    def consume(self, logs):
+        skip_to = {ZERO, DEAD, self.creator, self.token}
+        for log in logs:
+            self.transfer_count += 1
+            if self.transfer_count > self.cap:
+                self.complete = False
+            keep_full = self.transfer_count <= self.retention_limit
+            if keep_full:
+                self.logs.append(log)
+            elif not self.trimmed:
+                self.trimmed = True
+            topics = log.get("topics") or []
+            if len(topics) < 3:
+                if self.trimmed and self.transfer_count == self.retention_limit + 1:
+                    self._trim_logs()
+                continue
+            block = int(log["blockNumber"], 16)
+            frm = "0x" + topics[1][26:]
+            to = "0x" + topics[2][26:]
+            amount = int(log.get("data") or "0x0", 16)
+            self.balances[frm] -= amount
+            self.balances[to] += amount
+            if to not in self.first_receive_block:
+                self.first_receive_block[to] = block
+            sale = frm not in (ZERO, self.creator, self.token) and to not in skip_to
+            if sale and self.any_sale is None:
+                self._any_pre_snapshot = self._snapshot_before(block, source=False)
+                self.any_sale = (block, frm)
+            source_sale = sale and (not self.swap_sources or frm in self.swap_sources)
+            found_source_sale = source_sale and self.source_sale is None
+            if found_source_sale:
+                self._source_pre_snapshot = self._snapshot_before(block, source=True)
+                self.source_sale = (block, frm)
+                if self.trimmed:
+                    self._trim_logs()
+            if len(self.senders_seen) < MAX_PRE_POOL_SENDERS or frm in self.swap_sources or self.any_sale == (block, frm):
+                self.senders_seen.add(frm)
+            self.outflows[frm][to] += amount / self.unit
+            self.outflow_first.setdefault((frm, to), self.transfer_count)
+
+            if self.source_sale is None:
+                self._source_pre_pairs.append((frm, to))
+                self._source_pre_blocks.append(block)
+                self._source_pre_recipients.add(to)
+                if frm == self.creator:
+                    self._source_creator_pre_receipts[to] += amount / self.unit
+                    self._source_creator_pre_rows.append((block, to, amount / self.unit))
+            if self.any_sale is None:
+                self._any_pre_pairs.append((frm, to))
+                self._any_pre_blocks.append(block)
+                self._any_pre_recipients.add(to)
+                if frm == self.creator:
+                    self._any_creator_pre_receipts[to] += amount / self.unit
+                    self._any_creator_pre_rows.append((block, to, amount / self.unit))
+
+            if self.trimmed and self.transfer_count == self.retention_limit + 1:
+                self._trim_logs()
+            if not keep_full and self._keep_trimmed(log, block, frm, to):
+                self.logs.append(log)
+
+    def early_logs(self, start, window_blocks):
+        return [
+            log for log in self.logs
+            if start <= int(log["blockNumber"], 16) <= start + window_blocks
+        ]
+
+    def first_transaction_logs(self, limit=20):
+        hashes = set()
+        out = []
+        for log in self.logs:
+            tx_hash = log.get("transactionHash")
+            if tx_hash and tx_hash not in hashes and len(hashes) >= limit:
+                break
+            out.append(log)
+            if tx_hash:
+                hashes.add(tx_hash)
+        return out, len(hashes) >= limit
+
+
+def holder_replay_advice(chain):
+    if chain in ("ethereum", "base", "bsc", "hyperevm"):
+        return "Set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains."
+    name = chain.upper() if chain else "<CHAIN>"
+    return f"Set RPC_{name} to a keyed archive RPC for deeper history on this chain."
 
 
 def removal_time(rpc, last, first_add, start_ts):
@@ -1023,7 +1535,289 @@ def gt_holders(chain, addr):
     return a.get("holders")
 
 
-def check(addr, chain=None, any_age=False):
+def _stage_additions(before, after):
+    remaining = collections.Counter(before)
+    added = []
+    for item in after:
+        if remaining[item]:
+            remaining[item] -= 1
+        else:
+            added.append(item)
+    return added
+
+
+def _isolated_stage_result(base_flags, base_notes, local, cant=None):
+    return {
+        "report": local,
+        "flags": _stage_additions(base_flags, local.get("extra_flags") or []),
+        "notes": _stage_additions(base_notes, local.get("notes") or []),
+        "cant": list(cant or []),
+    }
+
+
+def _timed_stage(rpc, name, stage):
+    started = MONO()
+    before = rpc.stage_counts(name) if hasattr(rpc, "stage_counts") else (
+        getattr(rpc, "request_count", 0), getattr(rpc, "rate_limited", 0),
+    )
+    accounting = rpc.account_stage(name) if hasattr(rpc, "account_stage") else contextlib.nullcontext()
+    with accounting:
+        try:
+            value = stage()
+            error = None
+        except Exception as caught:
+            value = None
+            error = caught
+    after = rpc.stage_counts(name) if hasattr(rpc, "stage_counts") else (
+        getattr(rpc, "request_count", 0), getattr(rpc, "rate_limited", 0),
+    )
+    return {
+        "value": value,
+        "error": error,
+        "timing": {
+            "seconds": round(max(MONO() - started, 0.0), 3),
+            "rpc_calls": max(after[0] - before[0], 0),
+            "rate_limited": max(after[1] - before[1], 0),
+        },
+    }
+
+
+def _creator_history_stage(rpc, report, addr, t0, launch_ts, head):
+    import creator as creator_checks
+
+    local = copy.deepcopy(report)
+    cant = creator_checks.add_evm_creator_history(
+        sys.modules[__name__], rpc, local, addr, t0, launch_ts, head,
+    )
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local, cant,
+    )
+
+
+def _serial_stage(rpc, report, addr, t0, head, run_serial, deep):
+    import serial_launcher as serial_checks
+
+    local = copy.deepcopy(report)
+    if not run_serial:
+        local["serial"] = {
+            "sources": [], "siblings_7d": 0, "siblings_30d": 0, "examples": [],
+            "traced": 0, "total": 0, "partial": True, "provider": "skipped", "cached": 0,
+            "malformed": 0, "error": "serial-launcher skipped (--no-serial)",
+        }
+        return _isolated_stage_result(
+            list(report.get("extra_flags") or []), list(report.get("notes") or []), local,
+            ["couldn't check: serial-launcher skipped (--no-serial)"],
+        )
+    cant = serial_checks.check(
+        sys.modules[__name__], rpc, local, addr, t0, head, deep=deep,
+    )
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local, cant,
+    )
+
+
+def _creator_network_stage(rpc, report, addr, head, unit, total):
+    import creator_network as creator_network_checks
+
+    local = copy.deepcopy(report)
+    if "creator_network" not in local:
+        creator_network_checks.add_evm_creator_network(
+            sys.modules[__name__], rpc, local, addr, head, unit, total, native_unit=10**18,
+        )
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local,
+        (local.get("creator_network") or {}).get("cant_check") or [],
+    )
+
+
+def _contract_stage(rpc, report, addr, total_raw):
+    import contract_traps
+
+    local = copy.deepcopy(report)
+    cant = []
+    try:
+        traps = contract_traps.check_contract_traps(
+            rpc, addr, local.get("chain"), local.get("market") or {}, total_raw,
+        )
+        local.setdefault("extra_flags", []).extend(traps.get("flags") or [])
+        cant = traps.get("cant_check") or []
+    except RuntimeError as error:
+        cant = [
+            "Contract trap checks couldn't finish: this RPC refused one of the calls "
+            f"({type(error).__name__})."
+        ]
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local, cant,
+    )
+
+
+def _lp_stage(rpc, report, addr, creator, scan_from, head, lp_history, transfer_logs=None):
+    local = copy.deepcopy(report)
+    market_data = local.get("market") or {}
+    pools_all = set(market_data.get("pairs") or [])
+    pair_liq = {key.lower(): value for key, value in (market_data.get("pair_liquidity") or {}).items()}
+    v4_ids_all = {pool.lower() for pool in (market_data.get("pairs_any") or []) if len(pool) == 66}
+    v4_ids_control = {
+        pool for pool in v4_ids_all if pair_liq.get(pool, MIN_POOL_USD) >= MIN_POOL_USD
+    }
+    pools = {
+        pool for pool in pools_all if pair_liq.get(pool.lower(), MIN_POOL_USD) >= MIN_POOL_USD
+    }
+    manager = None
+    if scan_from is not None and lp_history:
+        start = market_data.get("first_pair_ts") or (local.get("launch") or {}).get("ts") or 0
+        lp_flags, lp_notes = lp_control(rpc, pools, creator, scan_from, head)
+        pull_flags = liquidity_pulls(rpc, pools_all, addr, creator, scan_from, head, start)
+    if scan_from is not None and v4_ids_all:
+        logs = transfer_logs() if callable(transfer_logs) else transfer_logs
+        manager = v4_manager(rpc, addr, v4_ids_all, scan_from, head, logs)
+    if scan_from is not None and lp_history:
+        local.setdefault("extra_flags", []).extend(lp_flags)
+        local.setdefault("notes", []).extend(lp_notes)
+        v4_flags, v4_notes = lp_control_v4(
+            rpc, addr, v4_ids_all, creator, scan_from, head, start,
+            manager, v4_ids_control, pair_liq,
+        )
+        local.setdefault("extra_flags", []).extend(v4_flags)
+        local.setdefault("notes", []).extend(v4_notes)
+        local.setdefault("extra_flags", []).extend(pull_flags)
+    return _isolated_stage_result(
+        list(report.get("extra_flags") or []), list(report.get("notes") or []), local,
+    ), manager
+
+
+class _PrestartedEvmStages:
+    def __init__(self, report, rpc, addr, unit, total, t0, launch_ts, head, lp_history,
+                 wall_started, early_callback, run_creator_history, run_serial, deep):
+        self.report = report
+        self.rpc = rpc
+        self.addr = addr
+        self.lp_history = lp_history
+        self.wall_started = wall_started
+        self.early_callback = early_callback
+        self.base = copy.deepcopy(report)
+        self.executor = ThreadPoolExecutor(max_workers=4)
+        self.closed = False
+        self.cancelled = threading.Event()
+        self.cancel_events = []
+        self._transfer_logs_ready = threading.Event()
+        self._transfer_logs = []
+        self._transfer_logs_lock = threading.Lock()
+        self._publish_lock = threading.Lock()
+        self.v4_pool_manager = None
+        self.futures = {
+            "contract_traps": self.executor.submit(
+                _timed_stage, rpc, "contract_traps",
+                lambda: _contract_stage(rpc, self.base, addr, int(total * unit)),
+            ),
+            "creator_history": self.executor.submit(
+                _timed_stage, rpc, "creator_history",
+                lambda: (
+                    _creator_history_stage(rpc, self.base, addr, t0, launch_ts, head)
+                    if run_creator_history else
+                    _isolated_stage_result(
+                        list(self.base.get("extra_flags") or []),
+                        list(self.base.get("notes") or []), copy.deepcopy(self.base),
+                    )
+                ),
+            ),
+        }
+
+        def lp():
+            value, manager = _lp_stage(
+                rpc, self.base, addr, report.get("creator"), t0, head, lp_history,
+                self._wait_for_transfer_logs,
+            )
+            self.v4_pool_manager = manager
+            return value
+
+        self.futures["lp_control_liquidity_pulls"] = self.executor.submit(
+            _timed_stage, rpc, "lp_control_liquidity_pulls", lp,
+        )
+        self.futures["early_verdict"] = self.executor.submit(self._early_verdict)
+
+    def set_transfer_logs(self, logs):
+        with self._transfer_logs_lock:
+            if self._transfer_logs_ready.is_set():
+                return
+            self._transfer_logs = list(logs or [])
+            self._transfer_logs_ready.set()
+
+    def _wait_for_transfer_logs(self):
+        self._transfer_logs_ready.wait()
+        return self._transfer_logs
+
+    def _early_verdict(self):
+        early_flags = []
+        early_notes = []
+        for name in ("lp_control_liquidity_pulls", "contract_traps"):
+            outcome = self.futures[name].result()
+            value = outcome.get("value") if isinstance(outcome, dict) else None
+            if value:
+                early_flags.extend(value["flags"])
+                early_notes.extend(value["notes"])
+        finding = bool(early_flags or verdict.creator_pull(early_flags, early_notes))
+        early_value = {
+            "verdict": (
+                verdict.main_verdict(early_flags, notes=early_notes)
+                if finding else
+                "No LP or contract trap found yet." if self.lp_history else
+                "LP checks were skipped; no contract trap found yet."
+            ),
+            "seconds": round(max(MONO() - self.wall_started, 0.0), 3),
+        }
+        with self._publish_lock:
+            if self.cancelled.is_set():
+                return None
+            self.report["early_verdict"] = early_value
+            if self.early_callback is not None:
+                self.early_callback(early_value)
+        return early_value
+
+    def cheap_outcomes(self):
+        return {
+            name: self.futures[name].result()
+            for name in ("contract_traps", "lp_control_liquidity_pulls")
+        }
+
+    def early_value(self):
+        return self.futures["early_verdict"].result()
+
+    def creator_history_outcome(self):
+        return self.futures["creator_history"].result()
+
+    def shutdown(self, cancel_futures=False):
+        if self.closed:
+            return
+        if cancel_futures:
+            with self._publish_lock:
+                self.cancelled.set()
+            self._transfer_logs_ready.set()
+            if hasattr(self.rpc, "cancel_work"):
+                self.rpc.cancel_work()
+            for event in self.cancel_events:
+                event.set()
+        kwargs = {"wait": not cancel_futures}
+        if sys.version_info >= (3, 9):
+            kwargs["cancel_futures"] = cancel_futures
+        self.executor.shutdown(**kwargs)
+        self.closed = True
+
+
+def check(addr, chain=None, any_age=False, serial=True, deep=False, early_callback=None):
+    prestarted = []
+    try:
+        return _check(addr, chain, any_age, serial, deep, early_callback, prestarted)
+    finally:
+        if prestarted and not prestarted[0].closed:
+            prestarted[0].shutdown(cancel_futures=sys.exc_info()[0] is not None)
+
+
+def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callback=None,
+           prestarted_out=None):
+    r = {"timings": {}}
+    timer = StageTimer(r)
+    timer.stage("market_lookup")
     if not addr.startswith("0x"):  # Solana addresses are base58 and case-sensitive
         chain, m = market(addr, "solana")
         if m:
@@ -1035,7 +1829,10 @@ def check(addr, chain=None, any_age=False):
             if cnote:
                 m["copycat_note"] = cnote
         import solana_check
-        return solana_check.check_solana(sys.modules[__name__], addr, m)
+        timer.stop()
+        return solana_check.check_solana(
+            sys.modules[__name__], addr, m, timings=r["timings"], wall_started=timer.wall_started,
+        )
     addr = addr.lower()
     chain, m = market(addr, chain)
     if m:
@@ -1046,13 +1843,14 @@ def check(addr, chain=None, any_age=False):
             m["copycat_cant_check"] = ccant
         if cnote:
             m["copycat_note"] = cnote
-    cfg = CHAINS[chain]
-    url = os.environ.get("RPC_" + chain.upper()) or cfg["rpc"]
-    if "publicnode.com" in url and os.environ.get("PUBLICNODE_TOKEN") and not os.environ.get("RPC_" + chain.upper()):
-        url = url.rstrip("/") + "/" + os.environ["PUBLICNODE_TOKEN"]  # free personal token: archive data, fewer limits
-    rpc = Rpc(url, cfg["chunk"], cfg.get("workers", WORKERS), cfg.get("batch", 20),
-              None if os.environ.get("RPC_" + chain.upper()) else cfg.get("rps"))
-    r = {"address": addr, "chain": chain, "market": m, "notes": []}
+    settings = _rpc_settings(chain)
+    rpc = Rpc(
+        settings["url"], settings["chunk"], settings["workers"], settings["batch"],
+        settings["rps"], settings["max_inflight"],
+    )
+    r.update({"address": addr, "chain": chain, "market": m, "notes": []})
+    timer.rpc = rpc
+    timer.stage("token_info")
 
     try:
         dec = int(rpc.eth_call(addr, "0x313ce567"), 16)
@@ -1068,9 +1866,11 @@ def check(addr, chain=None, any_age=False):
     r["supply"] = {"total": total, "burned": burned,
                    "real_fdv": real_fdv(m["price"], total, burned) if m and m["price"] else None}
 
+    timer.stage("launch_history")
     head = int(rpc.call("eth_blockNumber", []), 16)
     head_ts = rpc.block_ts(head)
     bt = (head_ts - rpc.block_ts(head - 1000)) / 1000 or 1.0
+    head_bt = bt
     old = False
     automatic_old_age = None
     if m and m.get("first_pair_ts"):
@@ -1081,16 +1881,15 @@ def check(addr, chain=None, any_age=False):
                 r["notes"].append(f"This coin is {age_d} days old. launch-check is built for new launches (first {MAX_AGE_DAYS} days), "
                                   "so the launch, bundle and liquidity checks were skipped. The full run is the default "
                                   "for older coins; this run used --quick.")
-                import serial_launcher as serial_checks
-                serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, None, head)
                 r["dump_explainer"] = {
                     "status": "unavailable", "calls": 0, "retries": 0, "seconds": 0.0,
                     "capped": False,
                     "cant_check": ["couldn't check dump sellers: skipped by --quick"],
                 }
-                out = finish(r, rpc, addr, unit, total, burned, None, head)
-                out["cant_check"] += [line for line in serial_cant if line not in out["cant_check"]]
-                return out
+                return finish(
+                    r, rpc, addr, unit, total, burned, None, head, timer=timer,
+                    run_serial=serial, deep=deep, early_callback=early_callback,
+                )
             old = True
             if any_age is None:
                 automatic_old_age = age_d
@@ -1132,12 +1931,11 @@ def check(addr, chain=None, any_age=False):
                              "Set RPC_" + chain.upper() + " to an archive RPC (most providers' free tiers have one).")
                           if out_of_history else
                           "Couldn't find the mint within 7 days before the first pool, so launch checks were skipped.")
-        import serial_launcher as serial_checks
-        serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, None, head)
-        out = finish(r, rpc, addr, unit, total, burned, None, head, rug_from=None if out_of_history else anchor,
-                     lp_history=not old)
-        out["cant_check"] += [line for line in serial_cant if line not in out["cant_check"]]
-        return out
+        return finish(
+            r, rpc, addr, unit, total, burned, None, head,
+            rug_from=None if out_of_history else anchor, lp_history=not old, timer=timer,
+            run_serial=serial, deep=deep, early_callback=early_callback,
+        )
 
     t0 = int(mint["blockNumber"], 16)
     t0_ts = rpc.block_ts(t0)
@@ -1152,21 +1950,62 @@ def check(addr, chain=None, any_age=False):
                           f"automatically because the coin is {automatic_old_age} days old; this takes minutes. The liquidity "
                           "checks (who controls it, whether it was pulled) were skipped: on an old coin they take many minutes.")
 
+    prestarted = _PrestartedEvmStages(
+        r, rpc, addr, unit, total, t0, t0_ts, head, not old,
+        timer.wall_started, early_callback, True, serial, deep,
+    )
+    if prestarted_out is not None:
+        prestarted_out.append(prestarted)
     win = int(LAUNCH_WINDOW_S / bt)
-    all_logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
-    holder_logs = all_logs if complete else None  # finish() replays these; None means the scan hit MAX_LOGS
     import contract_traps
     # a buy is the coin leaving one of its pools, the v4 PoolManager or a known router; airdrops and wallet-to-wallet
     # sends (and Transfer events a token emits from any address it likes) aren't
     swap_from = set((m or {}).get("pairs") or []) | {a for a in (V4_POOL_MANAGERS.get(chain),
                                                                  contract_traps.ROUTER_BY_CHAIN.get(chain)) if a}
-    start, log_pool = (first_sale(all_logs, creator, addr, swap_from) or (None, None)) if complete else (None, None)
+    timer.stage("transfer_log_fetch")
+    streaming = getattr(type(rpc).logs, "__qualname__", "") == "Rpc.logs"
+    transfer_replay = None
+    if streaming:
+        transfer_replay = TransferReplay(
+            settings["replay_cap"], creator, addr, swap_from, t0,
+            max(int((LAUNCH_WINDOW_S + 300) / bt), 1),
+            max(head - int(24 * 3600 / head_bt), t0), unit=unit,
+            mint_tx_hash=mint["transactionHash"],
+        )
+
+        def consume_transfer_chunk(rows):
+            transfer_replay.consume(rows)
+            first_logs, ready = transfer_replay.first_transaction_logs()
+            if ready:
+                prestarted.set_transfer_logs(first_logs)
+
+        _unused, complete = rpc.logs(
+            {"address": addr, "topics": [TRANSFER]}, t0, head,
+            cap=settings["replay_cap"], on_chunk=consume_transfer_chunk,
+        )
+        transfer_replay.complete = transfer_replay.complete and complete
+        first_logs, _ready = transfer_replay.first_transaction_logs()
+        prestarted.set_transfer_logs(first_logs)
+        all_logs = transfer_replay.logs
+        holder_logs = transfer_replay.logs if transfer_replay.complete else None
+    else:
+        all_logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
+        prestarted.set_transfer_logs(all_logs)
+        holder_logs = all_logs if complete else None
+    timer.stage("launch_window_early_buyers")
+    replay_for_launch = transfer_replay if transfer_replay is not None and transfer_replay.complete else None
+    pre_from_source = True
+    if replay_for_launch is not None:
+        start, log_pool = replay_for_launch.source_sale or (None, None)
+    else:
+        start, log_pool = (first_sale(all_logs, creator, addr, swap_from) or (None, None)) if complete else (None, None)
     buyers_cant = []
     if start is not None:
         # a contract that sent the coin out before the listed pool (a bonding curve, an earlier pool, a distributor):
         # its buyers aren't counted, so say so; adding liquidity to a pool isn't sending it out
-        pre = [("0x" + l["topics"][1][26:], "0x" + l["topics"][2][26:]) for l in all_logs
-               if int(l["blockNumber"], 16) < start]
+        pre = (replay_for_launch.pre_state(source=True)[0] if replay_for_launch is not None else
+               [("0x" + l["topics"][1][26:], "0x" + l["topics"][2][26:]) for l in all_logs
+                if int(l["blockNumber"], 16) < start])
         senders = list(dict.fromkeys(f for f, to in pre if f not in (ZERO, creator, addr) and f not in swap_from
                                      and to not in (ZERO, DEAD, creator, addr) and to not in swap_from))
         if len(senders) > MAX_PRE_POOL_SENDERS:
@@ -1177,20 +2016,35 @@ def check(addr, chain=None, any_age=False):
             buyers_cant.append("Early buyers: a contract sent the coin out before the listed pool opened (a bonding curve, "
                                "an earlier pool or a distributor); buyers there aren't counted.")
     if complete and start is None:  # DexScreener doesn't list the pool (new, or delisted): the first seller may be it
-        start, log_pool = first_sale(all_logs, creator, addr) or (None, None)
-    if start is None:  # too many transfers to replay: fall back to the minutes after the mint
+        if replay_for_launch is not None:
+            start, log_pool = replay_for_launch.any_sale or (None, None)
+            pre_from_source = False
+        else:
+            start, log_pool = first_sale(all_logs, creator, addr) or (None, None)
+    fallback_to_t0 = start is None
+    if fallback_to_t0:  # too many transfers to replay: fall back to the minutes after the mint
         start = t0
         all_logs, complete = None, False
     r["launch"]["first_buy_block"] = start
     if start != t0:
         r["launch"]["first_buy_ts"] = rpc.block_ts(start)
-    if complete:
+    if replay_for_launch is not None:
+        early_logs = replay_for_launch.early_logs(start, win)
+    elif complete:
         early_logs = [l for l in all_logs if start <= int(l["blockNumber"], 16) <= start + win]
     else:
         early_logs, _ = rpc.logs({"address": addr, "topics": [TRANSFER]}, start, min(start + win, head))
     skip = (ZERO, DEAD, creator, addr)
-    pre_logs = [l for l in all_logs if int(l["blockNumber"], 16) < start] if complete else []
-    cand = sorted({"0x" + l["topics"][2][26:] for l in pre_logs + early_logs} - set(skip) | ({log_pool} if log_pool else set()))
+    pre_logs = ([l for l in all_logs if int(l["blockNumber"], 16) < start]
+                if complete and transfer_replay is None else [])
+    replay_pre = (
+        replay_for_launch.pre_state(source=pre_from_source)
+        if replay_for_launch is not None and not fallback_to_t0 else
+        ([], set(), {})
+    )
+    pre_recipients = replay_pre[1]
+    cand = sorted((pre_recipients | {"0x" + l["topics"][2][26:] for l in pre_logs + early_logs})
+                  - set(skip) | ({log_pool} if log_pool else set()))
     kinds = dict(zip(cand, (wallet_kind(c) for c in rpc.batch([("eth_getCode", [a, "latest"]) for a in cand]))))
     if (log_pool and log_pool not in swap_from and kinds.get(log_pool) == "contract"
             and rpc.logs({"address": log_pool, "topics": [POOL_TRADE]}, start, min(start + win, head))[0]):
@@ -1212,7 +2066,11 @@ def check(addr, chain=None, any_age=False):
             recv[to] += int(l["data"], 16) / unit
             first_block[to] = min(first_block.get(to, blk), blk) if to in first_block else blk
     people = {a for a in recv if kinds.get(a, "").startswith("person")}
-    dropped = collections.Counter()
+    dropped = collections.Counter({
+        wallet: amount
+        for wallet, amount in replay_pre[2].items()
+        if kinds.get(wallet, "").startswith("person")
+    })
     for l in pre_logs + early_logs:
         to = "0x" + l["topics"][2][26:]
         if "0x" + l["topics"][1][26:] == creator and kinds.get(to, "").startswith("person"):
@@ -1220,7 +2078,9 @@ def check(addr, chain=None, any_age=False):
     if dropped:
         r["launch"]["airdropped"] = {"count": len(dropped), "share": sum(dropped.values()) / total,
                                      "wallets": [w for w, _ in dropped.most_common(MAX_AIRDROP_WALLETS)]}
-    if not any("0x" + l["topics"][1][26:] in swap_from for l in (all_logs if complete else early_logs)):
+    saw_swap = (bool(replay_for_launch.senders_seen & swap_from) if replay_for_launch is not None else
+                any("0x" + l["topics"][1][26:] in swap_from for l in (all_logs if complete else early_logs)))
+    if not saw_swap:
         people = set()
         r["launch"]["early_buyers"] = r["launch"]["early_bought_share"] = None
         buyers_cant.append("Early buyers: no listed pool, v4 PoolManager or router was seen sending the coin (DexScreener "
@@ -1243,6 +2103,7 @@ def check(addr, chain=None, any_age=False):
             peak_held = max(peak_held, live)
         r["launch"]["early_bought_share"] = peak_held / total if total else 0
     r["launch"]["early_buyer_wallets"] = sorted(people)
+    timer.stage("bundles")
     if people:
         open_ts = t0_ts if start == t0 else r["launch"]["first_buy_ts"]
         blocks = sorted({first_block[a] for a in people if a in first_block})
@@ -1255,32 +2116,41 @@ def check(addr, chain=None, any_age=False):
         profiles = snipers.evm_wallet_profiles(rpc, list(buys))
         r["bundles"] = snipers.relabel_bundle_groups(r["bundles"], open_ts, buys, total, profiles, held=peak_held)
 
-    sends, unresolved = first_funders(rpc, sorted(people), start, min(start + win, head), bt, r)
-    r["launch"]["funding_unresolved_count"] = unresolved
-    r["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
-    cl = funder_clusters(sends, creator)
-    nonces = {}
-    if cl:
-        real = [f for f in cl if f.startswith("0x") and f not in KNOWN_INFRA.get(chain, {})]
-        values = rpc.batch([("eth_getTransactionCount", [f, "latest"]) for f in real])
-        nonces = {f: int(value, 16) for f, value in zip(real, values)}
-    held_all = {}
-    ws_all = sorted({w for ws in cl.values() for w in ws})
-    if ws_all:
-        res = rpc.batch([("eth_call", [{"to": addr, "data": "0x70a08231" + word(w)}, "latest"]) for w in ws_all])
-        held_all = {w: int(x or "0x0", 16) / unit for w, x in zip(ws_all, res)}
-    r["clusters"] = build_funder_clusters(
-        chain, sends, creator, recv, total, held_all, nonces, len(people)
-    )
     import creator as creator_checks
-    creator_cant = creator_checks.add_evm_creator_checks(
-        sys.modules[__name__], rpc, r, addr, mint["transactionHash"], t0, t0_ts, head, unit, total, holder_logs,
-        early_funders=sends, early_buys=recv,
-    )
-    import serial_launcher as serial_checks
-    serial_cant = serial_checks.check(sys.modules[__name__], rpc, r, addr, t0, head)
-    out = finish(r, rpc, addr, unit, total, burned, t0, head, holder_logs, too_many=holder_logs is None, lp_history=not old)
-    out["cant_check"] += [x for x in creator_cant + serial_cant + buyers_cant if x not in out["cant_check"]]
+
+    def funder_and_creator_context(local):
+        sends, unresolved = first_funders(
+            rpc, sorted(people), start, min(start + win, head), bt, local,
+        )
+        local["launch"]["funding_unresolved_count"] = unresolved
+        local["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
+        clusters = funder_clusters(sends, creator)
+        nonces = {}
+        if clusters:
+            real = [f for f in clusters if f.startswith("0x") and f not in KNOWN_INFRA.get(chain, {})]
+            values = rpc.batch([("eth_getTransactionCount", [f, "latest"]) for f in real])
+            nonces = {f: int(value, 16) for f, value in zip(real, values)}
+        held_all = {}
+        wallets = sorted({wallet for cluster in clusters.values() for wallet in cluster})
+        if wallets:
+            values = rpc.batch([
+                ("eth_call", [{"to": addr, "data": "0x70a08231" + word(wallet)}, "latest"])
+                for wallet in wallets
+            ])
+            held_all = {wallet: int(value or "0x0", 16) / unit for wallet, value in zip(wallets, values)}
+        local["clusters"] = build_funder_clusters(
+            chain, sends, creator, recv, total, held_all, nonces, len(people),
+        )
+        return creator_checks.add_evm_creator_context(
+            sys.modules[__name__], rpc, local, addr, mint["transactionHash"], t0, t0_ts, head, unit, total,
+            holder_logs, early_funders=sends, early_buys=recv,
+        )
+
+    out = finish(r, rpc, addr, unit, total, burned, t0, head, holder_logs, too_many=holder_logs is None,
+                 lp_history=not old, timer=timer, launch_ts=t0_ts, run_creator_history=True,
+                 run_serial=serial, deep=deep, early_callback=early_callback, prestarted=prestarted,
+                 post_early_stage=funder_and_creator_context, replay_state=transfer_replay)
+    out["cant_check"] += [x for x in buyers_cant if x not in out["cant_check"]]
     return out
 
 
@@ -1491,11 +2361,16 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
     return None
 
 
-def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True):
-    import creator_network as creator_network_checks
+def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,
+           timer=None, launch_ts=None, run_creator_history=False, run_serial=True, deep=False,
+           early_callback=None, post_early_stage=None, prestarted=None, replay_state=None):
     import dump_explainer as dump_checks
     import serial_launcher as serial_checks
 
+    timer = timer or StageTimer(r, rpc)
+    timer.stage("holder_replay")
+    initial_flags = list(r.get("extra_flags") or [])
+    initial_notes = list(r.get("notes") or [])
     creator = r.get("creator")
     m = r.get("market") or {}
     pools_all = set(m.get("pairs") or [])
@@ -1505,30 +2380,35 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     v4_ids_control = {p for p in v4_ids_all if pair_liq.get(p, MIN_POOL_USD) >= MIN_POOL_USD}
     pools = {p for p in pools_all if pair_liq.get(p.lower(), MIN_POOL_USD) >= MIN_POOL_USD}
     scan_from = t0 if t0 is not None else rug_from
-    if "creator_network" not in r:
-        creator_network_checks.add_evm_creator_network(
-            sys.modules[__name__], rpc, r, addr, head, unit, total, native_unit=10**18,
-        )
-    creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
-    if "dump_explainer" not in r:
-        dump_checks.add_evm_dump_explainer(sys.modules[__name__], rpc, r, addr, head, unit)
-    dump_cant = (r.get("dump_explainer") or {}).get("cant_check") or []
+    prestarted_cheap = None
     h = {}
     replay_bal = None
-    if logs is not None:
+    if replay_state is not None:
+        complete = replay_state.complete
+        logs = replay_state.logs if complete else None
+        replay_bal = replay_state.balances if complete else None
+    elif logs is not None:
         complete = True
     elif t0 is not None and not too_many:
         logs, complete = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, head, cap=MAX_LOGS)
     else:
         complete = False
-    v4_pool_manager = (v4_manager(rpc, addr, v4_ids_all, scan_from, head, logs if complete else None)
-                       if scan_from is not None and v4_ids_all else None)
+    if prestarted is not None:
+        prestarted.set_transfer_logs(replay_state.logs if replay_state is not None else logs)
+        prestarted_cheap = prestarted.cheap_outcomes()
+        prestarted.early_value()
+    v4_pool_manager = (
+        prestarted.v4_pool_manager if prestarted is not None else
+        v4_manager(rpc, addr, v4_ids_all, scan_from, head, logs if complete else None)
+        if scan_from is not None and v4_ids_all else None
+    )
     if scan_from is not None and not pools_all and not v4_ids_all:
         r["notes"].append("DexScreener lists no pools for this coin on this chain yet, so the liquidity checks (who controls it, "
                           "whether it was pulled) had nothing to check, and pools show as 'contract' in the holder list. "
                           "New pools can take a few minutes to be listed; run it again later.")
     if complete:
-        replay_bal = replay(logs)
+        if replay_bal is None:
+            replay_bal = replay(logs)
         top = [(a, b / unit) for a, b in replay_bal.most_common(25) if a not in (ZERO,) and b > 0]
         codes = rpc.batch([("eth_getCode", [a, "latest"]) for a, _ in top])
         rows, people = [], 0.0
@@ -1540,7 +2420,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             rows.append({"address": a, "share": amt / total, "kind": kind})
         h["top"] = rows[:20]
         h["top10_people_share"] = sum(x["share"] for x in [x for x in rows if x["kind"].startswith("person")][:10])
-        h["transfers"] = len(logs)
+        h["transfers"] = replay_state.transfer_count if replay_state is not None else len(logs)
     elif t0 is None:
         h["note"] = "No launch block to replay from; holder list from GeckoTerminal's summary only."
     else:
@@ -1555,47 +2435,338 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     pool_targets = set(pools_all)
     if v4_pool_manager:
         pool_targets.add(v4_pool_manager)
+    replay_outflows = replay_state.outflows if replay_state is not None and replay_state.trimmed else None
+    replay_outflow_first = replay_state.outflow_first if replay_state is not None and replay_state.trimmed else None
     for b in r.get("bundles", []):
         r.setdefault("extra_flags", []).append(b["text"].rstrip(".") + wallet_flow_note(rpc, addr, b["wallets"], total, unit,
-                                                                                         complete, logs, replay_bal, pool_targets))
+                                                                                         complete, logs, replay_bal, pool_targets,
+                                                                                         replay_outflows, replay_outflow_first))
+    bundle_flags = _stage_additions(initial_flags, r.get("extra_flags") or [])
     for c in r.get("clusters", []):
         c["flow_note"] = wallet_flow_note(rpc, addr, c["wallets"], total, unit,
-                                          complete, logs, replay_bal, pool_targets)
+                                          complete, logs, replay_bal, pool_targets, replay_outflows,
+                                          replay_outflow_first)
         c["held_share"] = sum(max((replay_bal or {}).get(w, 0), 0) for w in c["wallets"]) / unit / total if complete and replay_bal else c.get("held_share", 0)
-    if scan_from is not None and lp_history:
-        start = m.get("first_pair_ts") or (r.get("launch") or {}).get("ts") or 0
-        lp_flags, lp_notes = lp_control(rpc, pools, creator, scan_from, head)
-        r.setdefault("extra_flags", []).extend(lp_flags)
-        r["notes"].extend(lp_notes)
-        v4_flags, v4_notes = lp_control_v4(rpc, addr, v4_ids_all, creator, scan_from, head, start,
-                                           v4_pool_manager, v4_ids_control, pair_liq)
-        r.setdefault("extra_flags", []).extend(v4_flags)
-        r["notes"].extend(v4_notes)
-        r.setdefault("extra_flags", []).extend(liquidity_pulls(rpc, pools_all, addr, creator, scan_from, head, start))
+    timer.stage("holder_patterns")
     extra_cant = []
     try:
         hp_flags, hp_cant = holder_patterns.evm_holder_pattern_flags(
-            rpc, addr, total, unit, m, logs if complete else None, replay_bal, pools_all, (r.get("launch") or {}).get("block_time_s")
+            rpc, addr, total, unit, m, logs if complete else None, replay_bal, pools_all,
+            (r.get("launch") or {}).get("block_time_s"),
+            first_receive_block=(replay_state.first_receive_block if replay_state is not None else None),
+            replay_advice=holder_replay_advice(r.get("chain")),
         )
         r.setdefault("extra_flags", []).extend(hp_flags)
         extra_cant.extend(hp_cant)
     except (RuntimeError, OSError, urllib.error.HTTPError, urllib.error.URLError) as e:
+        advice = (
+            "set PUBLICNODE_TOKEN (free at allnodes.com/publicnode)."
+            if r.get("chain") in ("ethereum", "base", "bsc", "hyperevm") else
+            f"set RPC_{(r.get('chain') or '<CHAIN>').upper()} to a keyed archive RPC."
+        )
         extra_cant.append("Wallet-farm and fake-volume checks couldn't complete on this RPC "
-                          f"({type(e).__name__}); set PUBLICNODE_TOKEN (free at allnodes.com/publicnode).")
+                          f"({type(e).__name__}); {advice}")
+    holder_flags = _stage_additions(initial_flags + bundle_flags, r.get("extra_flags") or [])
     if m.get("copycat_flag"):
         r.setdefault("extra_flags", []).append(m["copycat_flag"])
     if m.get("copycat_note"):
         r["notes"].append(m["copycat_note"])
     if m.get("copycat_cant_check"):
         extra_cant.append(m["copycat_cant_check"])
-    contract_traps_cant = []
-    try:
+    copycat_flags = _stage_additions(
+        initial_flags + bundle_flags + holder_flags, r.get("extra_flags") or [],
+    )
+    timer.stop()
+    base_flags = list(r.get("extra_flags") or [])
+    base_notes = list(r.get("notes") or [])
+    finish_notes = _stage_additions(initial_notes, base_notes)
+
+    def stage_result(local, cant=None):
+        return _isolated_stage_result(base_flags, base_notes, local, cant)
+
+    def timed_stage(name, stage):
+        return _timed_stage(rpc, name, stage)
+
+    def wait_until_ready(event):
+        event.wait()
+        if hasattr(rpc, "_raise_if_cancelled"):
+            rpc._raise_if_cancelled()
+
+    def creator_history_stage():
+        if run_creator_history:
+            return _creator_history_stage(rpc, r, addr, t0, launch_ts, head)
+        return stage_result(copy.deepcopy(r))
+
+    def serial_stage():
+        wait_until_ready(post_early_ready)
+        serial_report = copy.deepcopy(r)
+        funding = post_early_value.get("result")
+        if funding:
+            funding_report = funding["report"]
+            for key in (
+                "launch", "clusters", "creator_funding", "_creator_funding_lookups",
+                "_creator_funding_hops_checked", "_creator_funding_hops_cant",
+                "_creator_funding_hops_notes",
+            ):
+                if key in funding_report:
+                    serial_report[key] = copy.deepcopy(funding_report[key])
+        return _serial_stage(rpc, serial_report, addr, t0, head, run_serial, deep)
+
+    network_ready = threading.Event()
+    network_value = {}
+    post_early_ready = threading.Event()
+    post_early_value = {}
+    if prestarted is not None:
+        prestarted.cancel_events.extend((post_early_ready, network_ready))
+    if post_early_stage is None:
+        post_early_ready.set()
+
+    def funder_stage():
+        try:
+            local = copy.deepcopy(r)
+            cant = post_early_stage(local) if post_early_stage is not None else []
+            if run_serial and "_creator_funding_lookups" in local:
+                notes_before = list(local.get("notes") or [])
+                hop_cant = serial_checks._ensure_source_hops(
+                    sys.modules[__name__], rpc, local, t0,
+                    MONO() + serial_checks.serial_seconds(deep=deep),
+                )
+                hop_notes = _stage_additions(notes_before, local.get("notes") or [])
+                local["notes"] = notes_before
+                local["_creator_funding_hops_cant"] = hop_cant
+                local["_creator_funding_hops_notes"] = hop_notes
+                local["_creator_funding_hops_checked"] = True
+            value = stage_result(local, cant)
+            post_early_value["result"] = value
+            return value
+        finally:
+            post_early_ready.set()
+
+    def creator_network_stage():
+        try:
+            wait_until_ready(post_early_ready)
+            network_report = copy.deepcopy(r)
+            funding = post_early_value.get("result")
+            if funding:
+                funding_report = funding["report"]
+                for key in ("launch", "clusters", "creator_funding", "_creator_funding_lookups"):
+                    if key in funding_report:
+                        network_report[key] = copy.deepcopy(funding_report[key])
+            value = _creator_network_stage(rpc, network_report, addr, head, unit, total)
+            network_value["result"] = value
+            return value
+        finally:
+            network_ready.set()
+
+    def dump_stage():
+        local = copy.deepcopy(r)
+
+        def add_deep_context(report):
+            wait_until_ready(network_ready)
+            network = network_value.get("result")
+            wait_until_ready(post_early_ready)
+            if network:
+                report["creator_network"] = copy.deepcopy(
+                    network["report"].get("creator_network")
+                )
+            funding = post_early_value.get("result")
+            if funding:
+                funding_report = funding["report"]
+                for key in ("clusters", "creator_funding"):
+                    if key in funding_report:
+                        report[key] = copy.deepcopy(funding_report[key])
+                if "launch" in funding_report:
+                    report["launch"] = copy.deepcopy(funding_report["launch"])
+
+        if "dump_explainer" not in local:
+            dump_checks.add_evm_dump_explainer(
+                sys.modules[__name__], rpc, local, addr, head, unit,
+                before_classify=add_deep_context,
+            )
+        return stage_result(local, (local.get("dump_explainer") or {}).get("cant_check") or [])
+
+    def lp_stage():
+        local = copy.deepcopy(r)
+        if scan_from is not None and lp_history:
+            start = m.get("first_pair_ts") or (local.get("launch") or {}).get("ts") or 0
+            lp_flags, lp_notes = lp_control(rpc, pools, creator, scan_from, head)
+            local.setdefault("extra_flags", []).extend(lp_flags)
+            local["notes"].extend(lp_notes)
+            v4_flags, v4_notes = lp_control_v4(
+                rpc, addr, v4_ids_all, creator, scan_from, head, start,
+                v4_pool_manager, v4_ids_control, pair_liq,
+            )
+            local.setdefault("extra_flags", []).extend(v4_flags)
+            local["notes"].extend(v4_notes)
+            local.setdefault("extra_flags", []).extend(
+                liquidity_pulls(rpc, pools_all, addr, creator, scan_from, head, start)
+            )
+        return stage_result(local)
+
+    def contract_stage():
         import contract_traps
-        traps = contract_traps.check_contract_traps(rpc, addr, r.get("chain"), m, int(total * unit))
-        r.setdefault("extra_flags", []).extend(traps.get("flags") or [])
-        contract_traps_cant = traps.get("cant_check") or []
-    except RuntimeError as e:
-        contract_traps_cant = [f"Contract trap checks couldn't finish: this RPC refused one of the calls ({type(e).__name__})."]
+
+        local = copy.deepcopy(r)
+        cant = []
+        try:
+            traps = contract_traps.check_contract_traps(
+                rpc, addr, local.get("chain"), m, int(total * unit),
+            )
+            local.setdefault("extra_flags", []).extend(traps.get("flags") or [])
+            cant = traps.get("cant_check") or []
+        except RuntimeError as error:
+            cant = [
+                "Contract trap checks couldn't finish: this RPC refused one of the calls "
+                f"({type(error).__name__})."
+            ]
+        return stage_result(local, cant)
+
+    if prestarted_cheap is not None:
+        cheap_outcomes = prestarted_cheap
+    else:
+        cheap_stages = [
+            ("contract_traps", lambda: timed_stage("contract_traps", contract_stage)),
+            ("lp_control_liquidity_pulls", lambda: timed_stage("lp_control_liquidity_pulls", lp_stage)),
+        ]
+        cheap_outcomes = run_parallel_stages(cheap_stages, max_workers=2, rpc=rpc)
+        early_flags = []
+        early_notes = []
+        for stage_name in ("lp_control_liquidity_pulls", "contract_traps"):
+            wrapped = cheap_outcomes[stage_name]
+            value = wrapped.get("value") if isinstance(wrapped, dict) else None
+            if value:
+                early_flags.extend(value["flags"])
+                early_notes.extend(value["notes"])
+        finding = bool(early_flags or verdict.creator_pull(early_flags, early_notes))
+        early_value = {
+            "verdict": (
+                verdict.main_verdict(early_flags, notes=early_notes)
+                if finding else
+                "No LP or contract trap found yet." if scan_from is not None and lp_history else
+                "LP checks were skipped; no contract trap found yet."
+            ),
+            "seconds": round(max(MONO() - timer.wall_started, 0.0), 3),
+        }
+        r["early_verdict"] = early_value
+        if early_callback is not None:
+            early_callback(early_value)
+
+    deep_stages = []
+    if post_early_stage is not None:
+        deep_stages.append(("funder_tracing", lambda: timed_stage("funder_tracing", funder_stage)))
+    if prestarted is None:
+        deep_stages.append(("creator_history", lambda: timed_stage("creator_history", creator_history_stage)))
+    deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
+    deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
+    deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
+    deep_outcomes = run_parallel_stages(
+        deep_stages, max_workers=len(deep_stages), rpc=rpc,
+        cancel_events=(post_early_ready, network_ready),
+    )
+    if prestarted is not None:
+        deep_outcomes["creator_history"] = prestarted.creator_history_outcome()
+        prestarted.shutdown()
+    stage_outcomes = {
+        "creator_history": deep_outcomes["creator_history"],
+        "contract_traps": cheap_outcomes["contract_traps"],
+        "lp_control_liquidity_pulls": cheap_outcomes["lp_control_liquidity_pulls"],
+        "serial_launcher": deep_outcomes["serial_launcher"],
+        "creator_network": deep_outcomes["creator_network"],
+        "dump_explainer": deep_outcomes["dump_explainer"],
+    }
+    if "funder_tracing" in deep_outcomes:
+        stage_outcomes["funder_tracing"] = deep_outcomes["funder_tracing"]
+    stage_values = {}
+    for name, outcome in stage_outcomes.items():
+        if isinstance(outcome, dict):
+            r.setdefault("timings", {})[name] = outcome["timing"]
+            if outcome.get("value") is not None:
+                stage_values[name] = outcome["value"]
+            elif outcome.get("error") is not None:
+                stage_values[name] = {"error": outcome["error"], "flags": [], "notes": [], "cant": []}
+
+    failures = {
+        "funder_tracing": "Funder tracing and creator-context checks couldn't finish",
+        "creator_history": "Creator history check couldn't finish",
+        "serial_launcher": "Serial-launcher check couldn't finish",
+        "creator_network": "Creator-network check couldn't finish",
+        "dump_explainer": "Dump-explainer check couldn't finish",
+        "lp_control_liquidity_pulls": "LP control and liquidity-pull checks couldn't finish",
+        "contract_traps": "Contract trap checks couldn't finish",
+    }
+    for name, value in stage_values.items():
+        if value.get("error") is not None:
+            error = value["error"]
+            value["cant"] = [f"{failures[name]} ({type(error).__name__})."]
+
+    funder_value = stage_values.get("funder_tracing") or {}
+    creator_value = stage_values.get("creator_history") or {}
+    serial_value = stage_values.get("serial_launcher") or {}
+    network_result = stage_values.get("creator_network") or {}
+    dump_value = stage_values.get("dump_explainer") or {}
+    lp_value = stage_values.get("lp_control_liquidity_pulls") or {}
+    contract_value = stage_values.get("contract_traps") or {}
+
+    funding_report = funder_value.get("report") or {}
+    for key in (
+        "launch", "clusters", "creator_funding", "_creator_funding_lookups",
+        "_creator_funding_hops_checked",
+    ):
+        if key in funding_report:
+            r[key] = funding_report[key]
+    r.pop("_creator_funding_lookups", None)
+    r.pop("_creator_funding_hops_checked", None)
+    r.pop("_creator_funding_hops_cant", None)
+    r.pop("_creator_funding_hops_notes", None)
+    for c in r.get("clusters", []):
+        c["flow_note"] = wallet_flow_note(
+            rpc, addr, c["wallets"], total, unit, complete, logs, replay_bal, pool_targets,
+            replay_outflows, replay_outflow_first,
+        )
+        if complete and replay_bal:
+            c["held_share"] = sum(max(replay_bal.get(w, 0), 0) for w in c["wallets"]) / unit / total
+    serial_flags = serial_value.get("flags") or []
+    r["extra_flags"] = (
+        list(serial_flags)
+        + initial_flags
+        + list(funder_value.get("flags") or [])
+        + list(creator_value.get("flags") or [])
+        + list(network_result.get("flags") or [])
+        + list(dump_value.get("flags") or [])
+        + bundle_flags
+        + list(lp_value.get("flags") or [])
+        + holder_flags
+        + copycat_flags
+        + list(contract_value.get("flags") or [])
+    )
+    r["notes"] = list(initial_notes)
+    for value in (funder_value, creator_value, serial_value, network_result, dump_value):
+        r.setdefault("notes", []).extend(value.get("notes") or [])
+    copycat_note = m.get("copycat_note")
+    if copycat_note in finish_notes:
+        finish_notes.remove(copycat_note)
+    r["notes"].extend(finish_notes)
+    r["notes"].extend(lp_value.get("notes") or [])
+    if copycat_note:
+        r["notes"].append(copycat_note)
+    r["notes"].extend(contract_value.get("notes") or [])
+    for name, key in (
+        ("serial_launcher", "serial"),
+        ("creator_network", "creator_network"),
+        ("dump_explainer", "dump_explainer"),
+    ):
+        value = stage_values.get(name) or {}
+        report = value.get("report") or {}
+        if key in report:
+            r[key] = report[key]
+
+    contract_traps_cant = contract_value.get("cant") or []
+    creator_network_cant = network_result.get("cant") or []
+    dump_cant = dump_value.get("cant") or []
+    stage_cant = []
+    for value in (funder_value, creator_value, serial_value, lp_value):
+        stage_cant.extend(value.get("cant") or [])
+    timer.stage("verdict")
     r["flags"] = flags(r)
     r["flag_codes"] = verdict.flag_codes(r["flags"])
     unresolved_share = (r.get("launch") or {}).get("funding_unresolved_share", 0.0)
@@ -1622,7 +2793,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         "one isn't counted among early buyers, funders or 'person' holders. 'person' means a plain wallet, which can also be a bot or an exchange.",
         "'Creator' means the wallet that sent the transaction that first minted the token. On launchpads that can be the "
         "launchpad's own wallet, not the person behind the coin.",
-    ] + extra_cant + contract_traps_cant + creator_network_cant + dump_cant))
+    ] + extra_cant + contract_traps_cant + creator_network_cant + dump_cant + stage_cant))
+    timer.finish()
     return r
 
 
@@ -1652,10 +2824,14 @@ def fmt(r):
         and not (serial_result.get("partial")
                  and serial_result.get("siblings_30d", 0) < serial_checks.SERIAL_MIN)
     )
-    lines.append(r.get("verdict") or verdict.main_verdict(
+    final_verdict = r.get("verdict") or verdict.main_verdict(
         r.get("flags", []), launch_checks_ran=bool(r.get("launch")), notes=r.get("notes"),
         unresolved_funder_share=unresolved_share, serial_complete=serial_complete,
-    ))
+    )
+    lines.append(final_verdict)
+    early = (r.get("early_verdict") or {}).get("verdict")
+    if early and early != final_verdict:
+        lines.append(f"Early LP/contract look: {early}")
     if r.get("serial"):
         lines += serial_checks.card_lines(r)
     if r.get("creator_network"):
@@ -1708,6 +2884,23 @@ def fmt(r):
     lines.append("")
     lines.append("Couldn't check:")
     lines += [f"- {c}" for c in r["cant_check"]]
+    return "\n".join(lines)
+
+
+def fmt_timings(r):
+    timings = r.get("timings") or {}
+    rows = sorted(((stage, values) for stage, values in timings.items() if stage != "total"),
+                  key=lambda row: row[1]["seconds"], reverse=True)
+    width = max([len("Stage")] + [len(stage) for stage, _ in rows])
+    lines = ["Timings:", f"{'Stage':<{width}}  {'Seconds':>7}  {'Calls':>5}  {'Rate limited':>12}"]
+    lines += [f"{stage:<{width}}  {values['seconds']:7.3f}  {values['rpc_calls']:5d}  "
+              f"{values.get('rate_limited', 0):12d}" for stage, values in rows]
+    total = timings.get("total") or {"seconds": sum(values["seconds"] for _, values in rows),
+                                      "rpc_calls": sum(values["rpc_calls"] for _, values in rows),
+                                      "rate_limited": sum(values.get("rate_limited", 0) for _, values in rows)}
+    lines.append(f"Total wall time: {total['seconds']:.3f}s · {total['rpc_calls']} calls · "
+                 f"{total.get('rate_limited', 0)} rate limited"
+                 + (f" · final in-flight cap {total['max_inflight']}" if "max_inflight" in total else ""))
     return "\n".join(lines)
 
 
@@ -1769,8 +2962,22 @@ def run(argv):
         raise SystemExit(f"'{addr}' isn't a token address. Pass the contract address: 0x followed by 40 hex characters, "
                          "or a Solana mint address (32 to 44 base58 characters).")
     any_age = False if "--quick" in argv else True if "--any-age" in argv else None
-    r = check(addr, chain, any_age=any_age)
-    print(json.dumps(r, indent=1) if "--json" in argv else fmt(r))
+    json_output = "--json" in argv
+
+    def show_early(result):
+        print(f"Early look (LP + contract only): {result['verdict']}", flush=True)
+
+    r = check(
+        addr,
+        chain,
+        any_age=any_age,
+        serial="--no-serial" not in argv,
+        deep="--deep" in argv,
+        early_callback=None if json_output else show_early,
+    )
+    print(json.dumps(r, indent=1) if json_output else fmt(r))
+    if "--timings" in argv:
+        print(fmt_timings(r))
 
 
 if __name__ == "__main__":

@@ -26,13 +26,25 @@ python3 <this skill's folder>/launch_check.py <address>            # chain auto-
 python3 <this skill's folder>/launch_check.py <address> --chain base
 python3 <this skill's folder>/launch_check.py <address> --json      # full data, for follow-up questions
 python3 <this skill's folder>/launch_check.py <address> --quick     # older EVM coin with a known age: skip slow history
+python3 <this skill's folder>/launch_check.py <address> --timings   # stage wall times, RPC calls and rate limits
+python3 <this skill's folder>/launch_check.py <address> --deep      # give serial-launcher up to 120 s instead of 45 s
+python3 <this skill's folder>/launch_check.py <address> --no-serial # skip serial-launcher and report that omission
 python3 -m unittest discover -s tests -q                            # from repo root, runs all tests
 ```
 
 It takes from a few seconds to about two minutes on Base and from one to several minutes on other chains or busy
-tokens; Elysium's serial-launcher step can add up to ~2 minutes. Tell the user it's
-running. It sends the token address and the wallet addresses it looks up to DexScreener, GeckoTerminal and the
-chain's RPC endpoint; say so if the user asks what is shared.
+tokens. Creator history gets up to 45 seconds, so it can find more prior launches. Its follow-up DexScreener metrics
+fetch has a separate 15-second budget, so slow or rate-limited metrics can be reported unavailable. Serial-launcher
+gets 45 seconds by default; `--deep` raises that to 120 seconds.
+Agora candidate fetching gets at most 15 seconds and can make the serial result partial. `--no-serial` skips it.
+Independent EVM work (transfer replay, creator history, LP/contract
+checks, then the funder-dependent serial/creator-network/dump stages) overlaps where its inputs allow. Parallel
+stages share one RPC in-flight cap and, on Elysium, one request pacer. On slow or free RPCs, a stage can use its time
+budget sooner than it would alone and return partial, with a couldn't-check line rather than a silent omission. The
+CLI can therefore print `Early LP/contract look: ...` while deeper checks continue; this is not the full verdict,
+which is recomputed for the final report. `--timings` prints stage wall time, RPC-call and rate-limit counts. Tell the
+user it's running. It sends the token address and the wallet addresses it looks up to DexScreener, GeckoTerminal and
+the chain's RPC endpoint; say so if the user asks what is shared.
 
 launch-check is built for coins in their first 7 days. On older EVM coins the CLI automatically reads the whole
 history and runs the launch, creator, funder and holder checks, so it takes minutes; say so before running it. The
@@ -41,8 +53,18 @@ provides the coin's age, add `--quick` to skip those slow history checks; supply
 holder-summary/pattern, copycat and contract-trap checks still run. In code, `check(address, chain)` keeps the quick
 behavior, `any_age=None` is automatic and `any_age=True` explicitly runs the full checks. The old `--any-age` flag
 is still accepted but is no longer needed. Solana always scans its capped launch window, including liquidity-pull
-checks, so `--quick` does not change the Solana path. On a coin with more than 150,000 transfers the holder list
-still falls back to the summary.
+checks, so `--quick` does not change the Solana path. Holder balances are replayed as transfer chunks arrive and all
+transfer entries are kept through 150,000. On keyed RPCs the replay cap is 500,000 instead of 150,000,
+so coins in that range get the full holder checks instead of only the summary. Past 150,000 it retains
+creator/mint, launch-window and latest-24-hour entries plus full balances and wallet-flow aggregates; the recent
+cutoff uses the chain's current block time. Public RPCs retain the 150,000 cap, and above the applicable cap the
+holder list falls back to the summary.
+
+Couldn't-check setup advice is chain-specific: Ethereum, Base, BNB and HyperEVM name `PUBLICNODE_TOKEN`;
+Robinhood Chain and Elysium name `RPC_ROBINHOOD` or `RPC_ELYSIUM`; Solana names `HELIUS_API_KEY` where applicable.
+This wording intentionally differs from older reports that suggested PublicNode on unsupported chains. If the v4
+PoolManager lookup raises an error, the report now adds an `LP control and liquidity-pull checks couldn't finish`
+line instead of aborting the check.
 
 If the script exits with an error line instead of a report, show the user that line and what it suggests. An error
 is not a result: do not say or imply anything about the coin from a failed run. If the address isn't listed on

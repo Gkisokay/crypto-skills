@@ -269,7 +269,8 @@ def fake_volume_flag_from_stats(stats):
             f"and {_format_pct(vol_share)} of volume, with near-symmetric in/out flow (median {med_sym:.2f}).")
 
 
-def evm_holder_pattern_flags(rpc, token, total_supply, unit, market, logs, replay_bal, pools, launch_block_time_s):
+def evm_holder_pattern_flags(rpc, token, total_supply, unit, market, logs, replay_bal, pools,
+                             launch_block_time_s, first_receive_block=None, replay_advice=None):
     flags = []
     cant = []
 
@@ -298,22 +299,28 @@ def evm_holder_pattern_flags(rpc, token, total_supply, unit, market, logs, repla
                 tx_counts_hex = rpc.batch([("eth_getTransactionCount", [w, "latest"]) for w in tx_probe])
                 tx_count_by_wallet = {w: int(x or "0x0", 16) for w, x in zip(tx_probe, tx_counts_hex)}
                 targets = set(group["wallets"][:WALLET_FARM_SAMPLE])
-                first_receive = {}
-                for l in logs:
-                    ts = l.get("topics") or []
-                    if len(ts) < 3:
-                        continue
-                    to = "0x" + ts[2][26:]
-                    if to in targets and to not in first_receive:
-                        first_receive[to] = int(l["blockNumber"], 16)
-                        if len(first_receive) == len(targets):
-                            break
+                first_receive = {
+                    wallet: first_receive_block[wallet]
+                    for wallet in targets
+                    if first_receive_block and wallet in first_receive_block
+                }
+                if len(first_receive) < len(targets):
+                    for l in logs or []:
+                        ts = l.get("topics") or []
+                        if len(ts) < 3:
+                            continue
+                        to = "0x" + ts[2][26:]
+                        if to in targets and to not in first_receive:
+                            first_receive[to] = int(l["blockNumber"], 16)
+                            if len(first_receive) == len(targets):
+                                break
                 sampled = [w for w in group["wallets"][:WALLET_FARM_SAMPLE] if w in first_receive]
                 funders = _scan_evm_funders_one_hop(rpc, first_receive, sampled, launch_block_time_s or 2.0)
                 flags.append(wallet_farm_flag(group, sampled, funders, tx_count_by_wallet))
     else:
+        advice = replay_advice or "Set RPC_<CHAIN> to a keyed archive RPC for a higher replay cap."
         cant.append("The wallet-farm check needs a full holder replay; this coin exceeded the transfer replay cap on this RPC. "
-                    "Set PUBLICNODE_TOKEN (free at allnodes.com/publicnode) for deeper history on supported EVM chains.")
+                    + advice)
     return flags, cant
 
 

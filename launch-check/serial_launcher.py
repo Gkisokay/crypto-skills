@@ -4,17 +4,22 @@ import json
 import os
 import tempfile
 import time
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
 SERIAL_MIN = 3
 SERIAL_MAX_NEW_CREATORS = 150
 SERIAL_MAX_SECONDS = 120
+SERIAL_DEFAULT_SECONDS = 45
 SERIAL_OUTGOING_CAP = 300
 SERIAL_RECIPIENT_CAP = 50
 SOURCE_FUNDING_SECONDS = 30
 AGORA_CANDIDATE_CAP = 60
 AGORA_NEW_PAGE_CAP = 30
+AGORA_FETCH_SECONDS = 15
+AGORA_FETCH_ATTEMPTS = 3
 WINDOW_7D = 7 * 86400
 WINDOW_30D = 30 * 86400
 AGORA_LIST = "https://www.agoradex.app/api/tokens?sort={sort}&launchpad=all&limit=200&offset={offset}"
@@ -25,6 +30,12 @@ NO_SOURCES = "Serial-launcher check: couldn't trace an eligible funding source f
 TOTAL_SUPPLY = "0x18160ddd"
 SYMBOL = "0x95d89b41"
 TOKEN0 = "0x0dfe1681"
+
+
+def serial_seconds(deep=False):
+    if deep:
+        return SERIAL_MAX_SECONDS
+    return max(float(os.environ.get("LAUNCH_CHECK_SERIAL_SECONDS", SERIAL_DEFAULT_SECONDS)), 1.0)
 
 
 def _blank(provider):
@@ -84,12 +95,84 @@ def _save_cache(path, cache):
             pass
 
 
-def _fetch(fetch_json, url, stop):
-    _remaining(stop)
-    try:
-        return fetch_json(url, deadline=stop)
-    except TypeError:
-        return fetch_json(url)
+def _is_rate_limited(error):
+    if isinstance(error, urllib.error.HTTPError) and error.code == 429:
+        return True
+    message = str(error).lower()
+    return any(term in message for term in (
+        "rate limit", "rate-limit", "too many requests", "throttl", "429", "-32005",
+    ))
+
+
+def _wait(wait, cancel_event=None):
+    if cancel_event is not None:
+        if cancel_event.wait(wait):
+            raise RuntimeError("serial-launcher work cancelled")
+    else:
+        time.sleep(wait)
+
+
+def _retry_rate_limited(operation, stop, cancel_event=None):
+    attempt = 0
+    while True:
+        _remaining(stop)
+        try:
+            return operation()
+        except (OSError, RuntimeError) as error:
+            if not _is_rate_limited(error):
+                raise
+            left = _remaining(stop)
+            wait = min(0.25 * (2 ** min(attempt, 3)), 2.0, left)
+            attempt += 1
+            if wait > 0:
+                _wait(wait, cancel_event)
+
+
+def _fetch(fetch_json, url, stop, cancel_event=None):
+    attempt = 0
+    while True:
+        _remaining(stop)
+        try:
+            return fetch_json(url, deadline=stop)
+        except TypeError:
+            return fetch_json(url)
+        except OSError as error:
+            attempt += 1
+            if attempt >= AGORA_FETCH_ATTEMPTS:
+                raise
+            left = _remaining(stop)
+            wait = min(0.25 * (2 ** (attempt - 1)), left)
+            if wait > 0:
+                _wait(wait, cancel_event)
+
+
+def _rpc_batch(rpc, calls, stop):
+    return _retry_rate_limited(
+        lambda: rpc.batch(calls, deadline=stop), stop, getattr(rpc, "_cancelled", None),
+    )
+
+
+def _rpc_call(rpc, method, params, stop):
+    return _retry_rate_limited(
+        lambda: rpc.call(method, params, deadline=stop), stop, getattr(rpc, "_cancelled", None),
+    )
+
+
+def _rpc_call_once(rpc, method, params, stop):
+    return _retry_rate_limited(
+        lambda: rpc.call_once(method, params, deadline=stop), stop, getattr(rpc, "_cancelled", None),
+    )
+
+
+def _first_funder(cc, rpc, wallet, block, block_time_s, stop):
+    return _retry_rate_limited(
+        lambda: cc.first_funder(
+            rpc, wallet, block, block, block_time_s,
+            budget_s=_remaining(stop), lookback_days=30,
+        ),
+        stop,
+        getattr(rpc, "_cancelled", None),
+    )
 
 
 def _created(value):
@@ -162,9 +245,10 @@ def _eligible_sources(cc, rpc, r, stop):
     }
     need = [source for source in candidates if source not in known and source not in nonce_by]
     if need:
-        values = rpc.batch(
+        values = _rpc_batch(
+            rpc,
             [("eth_getTransactionCount", [source, "latest"]) for source in need],
-            deadline=stop,
+            stop,
         )
         nonce_by.update((source, int(value, 16)) for source, value in zip(need, values))
     for source in candidates:
@@ -215,7 +299,7 @@ def card_lines(r):
             f"checked {serial.get('traced', 0)} of {serial.get('total', 0)} nearest active coins "
             f"(selected from the top 400 by volume and by trades, plus new coins with trades in 24 h); "
             f"{serial.get('cached', 0)} from cache; budget {SERIAL_MAX_NEW_CREATORS} new traces / "
-            f"{SERIAL_MAX_SECONDS:g} s{suffix}"
+            f"{serial.get('budget_seconds', SERIAL_DEFAULT_SECONDS):g} s{suffix}"
         )
     lines = []
     if serial.get("siblings_30d", 0) >= SERIAL_MIN:
@@ -238,9 +322,10 @@ def _block_times(rpc, blocks, stop):
     unique = sorted(set(blocks))
     if not unique:
         return {}
-    rows = rpc.batch(
+    rows = _rpc_batch(
+        rpc,
         [("eth_getBlockByNumber", [hex(block), False]) for block in unique],
-        deadline=stop,
+        stop,
     )
     return {
         block: int((row or {}).get("timestamp", "0x0"), 16)
@@ -330,12 +415,20 @@ def _candidate(row, now):
     }
 
 
-def _agora_candidates(fetch_json, now, stop):
+def _agora_candidates(fetch_json, now, stop, cancel_event=None):
     candidates = {}
     malformed = 0
+    partial = False
     for sort in ("volume", "trades"):
         for offset in (0, 200):
-            rows = _rows(_fetch(fetch_json, AGORA_LIST.format(sort=sort, offset=offset), stop))
+            try:
+                page = _fetch(
+                    fetch_json, AGORA_LIST.format(sort=sort, offset=offset), stop, cancel_event,
+                )
+            except TimeoutError:
+                partial = True
+                break
+            rows = _rows(page)
             for row in rows:
                 candidate = _candidate(row, now)
                 if candidate is None:
@@ -346,12 +439,21 @@ def _agora_candidates(fetch_json, now, stop):
                 old = candidates.get(candidate["address"])
                 if old is None or candidate["volume"] > old["volume"]:
                     candidates[candidate["address"]] = candidate
+        if partial:
+            break
 
     offset = 0
     cutoff_24h = now - 86400
     pages = 0
-    while pages < AGORA_NEW_PAGE_CAP:
-        rows = _rows(_fetch(fetch_json, AGORA_LIST.format(sort="new", offset=offset), stop))
+    while not partial and pages < AGORA_NEW_PAGE_CAP:
+        try:
+            page = _fetch(
+                fetch_json, AGORA_LIST.format(sort="new", offset=offset), stop, cancel_event,
+            )
+        except TimeoutError:
+            partial = True
+            break
+        rows = _rows(page)
         pages += 1
         if not rows:
             break
@@ -373,27 +475,26 @@ def _agora_candidates(fetch_json, now, stop):
         if oldest <= cutoff_24h:
             break
         offset += 200
-    return list(candidates.values()), malformed
+    return list(candidates.values()), malformed, partial
 
 
 def _creator_funding(cc, rpc, creator, block, block_time_s, stop):
-    first = cc.first_funder(
-        rpc, creator, block, block, block_time_s,
-        budget_s=_remaining(stop), lookback_days=30,
-    )
+    first = _first_funder(cc, rpc, creator, block, block_time_s, stop)
     hop1 = ((first or {}).get("funder") or "").lower() or None
     hop2 = None
     if hop1 and hop1.startswith("0x"):
         second_block = max(((first or {}).get("block") or block) - 1, 1)
-        second = cc.first_funder(
-            rpc, hop1, second_block, second_block, block_time_s,
-            budget_s=_remaining(stop), lookback_days=30,
-        )
+        second = _first_funder(cc, rpc, hop1, second_block, block_time_s, stop)
         hop2 = ((second or {}).get("funder") or "").lower() or None
     return {"hop1": hop1, "hop2": hop2, "how": (first or {}).get("how")}
 
 
 def _ensure_source_hops(cc, rpc, r, launch_block, stop):
+    if r.pop("_creator_funding_hops_checked", False):
+        for note in r.pop("_creator_funding_hops_notes", []):
+            if note not in r.setdefault("notes", []):
+                r["notes"].append(note)
+        return list(r.pop("_creator_funding_hops_cant", []))
     funding = r.setdefault(
         "creator_funding",
         {"funder": None, "funder_of_funder": None, "how": None, "block": None},
@@ -408,9 +509,8 @@ def _ensure_source_hops(cc, rpc, r, launch_block, stop):
         lookups = int(r.pop("_creator_funding_lookups", 0) or 0)
         try:
             if not funding.get("funder") and lookups < 2:
-                first = cc.first_funder(
-                    rpc, creator, block, block, block_time_s,
-                    budget_s=_remaining(source_stop), lookback_days=30,
+                first = _first_funder(
+                    cc, rpc, creator, block, block_time_s, source_stop,
                 )
                 lookups += 1
                 if first:
@@ -422,9 +522,8 @@ def _ensure_source_hops(cc, rpc, r, launch_block, stop):
             hop1 = funding.get("funder")
             if hop1 and hop1.startswith("0x") and not funding.get("funder_of_funder") and lookups < 2:
                 second_block = max((funding.get("block") or block) - 1, 1)
-                second = cc.first_funder(
-                    rpc, hop1, second_block, second_block, block_time_s,
-                    budget_s=_remaining(source_stop), lookback_days=30,
+                second = _first_funder(
+                    cc, rpc, hop1, second_block, block_time_s, source_stop,
                 )
                 if second:
                     funding["funder_of_funder"] = second.get("funder")
@@ -460,11 +559,13 @@ def _finish(r, serial, siblings):
         r.setdefault("extra_flags", []).insert(0, _flag(serial))
 
 
-def _agora_check(cc, rpc, r, token, head, now, stop, fetch_json, path):
+def _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch_json, path):
     serial = _blank("agora")
     cache = _load_cache(path)
     siblings = {}
     cant = []
+    launches = []
+    cancel_event = getattr(rpc, "_cancelled", None)
     try:
         current_creator = (r.get("creator") or "").lower()
         current_funding = r.get("creator_funding") or {}
@@ -480,86 +581,115 @@ def _agora_check(cc, rpc, r, token, head, now, stop, fetch_json, path):
                     "hop2": current_funding.get("funder_of_funder"),
                     "how": current_funding.get("how"),
                 }
+        candidate_stop = min(stop, time.monotonic() + AGORA_FETCH_SECONDS)
+        launches, malformed, candidate_partial = _agora_candidates(
+            fetch_json, now, candidate_stop, cancel_event,
+        )
+        serial["malformed"] += malformed
+        serial["partial"] = candidate_partial
+        launches = [row for row in launches if row["address"] != token]
+        launch_ts = (r.get("launch") or {}).get("ts") or now
+        launches.sort(key=lambda row: (abs(row["created"] - launch_ts), -row["volume"], -row["created"]))
+        launches = launches[:AGORA_CANDIDATE_CAP]
+
         serial["sources"] = _eligible_sources(cc, rpc, r, stop)
         if not serial["sources"]:
             serial["partial"] = True
             serial["error"] = "no eligible creator or early-buyer funding source was traced"
             r["serial"] = serial
             return [NO_SOURCES]
-        launches, malformed = _agora_candidates(fetch_json, now, stop)
-        serial["malformed"] += malformed
-        launches = [row for row in launches if row["address"] != token]
-        launch_ts = (r.get("launch") or {}).get("ts") or now
-        launches.sort(key=lambda row: (abs(row["created"] - launch_ts), -row["volume"], -row["created"]))
-        launches = launches[:AGORA_CANDIDATE_CAP]
         serial["total"] = len(launches)
         head_ts = _block_times(rpc, [head], stop)[head]
         block_time_s = (r.get("launch") or {}).get("block_time_s") or 1.0
+        workers = 4 if getattr(rpc, "rps", None) is None else 1
+
+        def find_creator(row):
+            token_cached = cache["tokens"].get(row["address"]) or {}
+            creator = (token_cached.get("creator") or "").lower()
+            detail_failed = False
+            if not creator:
+                try:
+                    detail = _fetch(
+                        fetch_json, AGORA_TOKEN.format(address=row["address"]), stop, cancel_event,
+                    )
+                    creator = _detail_creator(detail)
+                except (TimeoutError, OSError):
+                    creator = ""
+                    detail_failed = True
+            return row, token_cached, creator, detail_failed
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            creator_rows = list(executor.map(find_creator, launches))
+
         new_creators = 0
         prepared = []
-        for row in launches:
-            if time.monotonic() >= stop:
+        for row, token_cached, creator, detail_failed in creator_rows:
+            if not creator:
+                if not detail_failed:
+                    serial["malformed"] += 1
                 serial["partial"] = True
-                break
-            try:
-                token_cached = cache["tokens"].get(row["address"]) or {}
-                creator = (token_cached.get("creator") or "").lower()
-                if not creator:
-                    detail = _fetch(fetch_json, AGORA_TOKEN.format(address=row["address"]), stop)
-                    creator = _detail_creator(detail)
-                    if not creator:
-                        serial["malformed"] += 1
-                        serial["partial"] = True
-                        continue
-                creator_cached = cache["creators"].get(creator)
-                fully_cached = bool(token_cached.get("creator")) and creator_cached is not None
-                if creator_cached is None:
-                    if new_creators >= SERIAL_MAX_NEW_CREATORS:
-                        serial["partial"] = True
-                        break
-                    new_creators += 1
-                cache["tokens"][row["address"]] = {
-                    "creator": creator,
-                    "created": row["created"],
-                    "symbol": row["symbol"],
-                }
-                prepared.append((row, creator, creator_cached, fully_cached))
-            except TimeoutError:
-                serial["partial"] = True
-                break
+                continue
+            creator_cached = cache["creators"].get(creator)
+            fully_cached = bool(token_cached.get("creator")) and creator_cached is not None
+            if creator_cached is None:
+                if new_creators >= SERIAL_MAX_NEW_CREATORS:
+                    serial["partial"] = True
+                    break
+                new_creators += 1
+            cache["tokens"][row["address"]] = {
+                "creator": creator,
+                "created": row["created"],
+                "symbol": row["symbol"],
+            }
+            prepared.append((row, creator, creator_cached, fully_cached))
         uncached = [row["created"] for row, creator, funding, fully_cached in prepared if funding is None]
         blocks = _blocks_at(rpc, uncached, head, head_ts, block_time_s, stop) if uncached else {}
         labels = source_labels(r)
         sources = set(serial["sources"])
+        uncached_rows = [item for item in prepared if item[2] is None]
+
+        def trace_creator(item):
+            row, creator, _creator_cached, _fully_cached = item
+            return creator, _creator_funding(
+                cc, rpc, creator, blocks[row["created"]], block_time_s, stop,
+            )
+
+        traced = {}
+        if uncached_rows:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(trace_creator, item) for item in uncached_rows]
+                for future in futures:
+                    try:
+                        creator, funding = future.result()
+                    except TimeoutError:
+                        serial["partial"] = True
+                        break
+                    traced[creator] = funding
+
         for row, creator, creator_cached, fully_cached in prepared:
-            if time.monotonic() >= stop:
-                serial["partial"] = True
-                break
-            try:
+            if creator_cached is None:
+                creator_cached = traced.get(creator)
                 if creator_cached is None:
-                    creator_cached = _creator_funding(
-                        cc, rpc, creator, blocks[row["created"]], block_time_s, stop
-                    )
-                    cache["creators"][creator] = creator_cached
-                elif fully_cached:
-                    serial["cached"] += 1
-                serial["traced"] += 1
-                matched = next(
-                    (source for source in (creator_cached.get("hop1"), creator_cached.get("hop2"))
-                     if source in sources),
-                    None,
+                    serial["partial"] = True
+                    continue
+                cache["creators"][creator] = creator_cached
+            elif fully_cached:
+                serial["cached"] += 1
+            serial["traced"] += 1
+            matched = next(
+                (source for source in (creator_cached.get("hop1"), creator_cached.get("hop2"))
+                 if source in sources),
+                None,
+            )
+            if matched:
+                siblings[row["address"]] = dict(
+                    row, now=now, source=matched, source_label=labels.get(matched, "a funding source")
                 )
-                if matched:
-                    siblings[row["address"]] = dict(
-                        row, now=now, source=matched, source_label=labels.get(matched, "a funding source")
-                    )
-            except TimeoutError:
-                serial["partial"] = True
-                break
         if serial["traced"] < serial["total"] or serial["malformed"]:
             serial["partial"] = True
     except TimeoutError:
         serial["partial"] = True
+        serial["total"] = len(launches)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as e:
         serial["partial"] = True
         serial["error"] = f"Agora or RPC failed ({type(e).__name__})"
@@ -592,10 +722,9 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
         outgoing_count = 0
         first_source = serial["sources"][0]
         remaining = SERIAL_OUTGOING_CAP
-        traces = rpc.call_once(
-            "trace_filter",
-            [dict(window, fromAddress=[first_source], count=remaining)],
-            deadline=stop,
+        traces = _rpc_call_once(
+            rpc, "trace_filter",
+            [dict(window, fromAddress=[first_source], count=remaining)], stop,
         )
         traces = list(traces or [])[:SERIAL_OUTGOING_CAP]
         source_pages = [(first_source, traces)]
@@ -605,10 +734,9 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
             if remaining <= 0:
                 serial["partial"] = True
                 break
-            rows = rpc.call(
-                "trace_filter",
-                [dict(window, fromAddress=[source], count=remaining)],
-                deadline=stop,
+            rows = _rpc_call(
+                rpc, "trace_filter",
+                [dict(window, fromAddress=[source], count=remaining)], stop,
             )
             rows = list(rows or [])[:remaining]
             outgoing_count += len(rows)
@@ -636,10 +764,9 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
             if time.monotonic() >= stop:
                 serial["partial"] = True
                 break
-            rows = rpc.call(
-                "trace_filter",
-                [dict(window, fromAddress=[recipient], count=SERIAL_OUTGOING_CAP)],
-                deadline=stop,
+            rows = _rpc_call(
+                rpc, "trace_filter",
+                [dict(window, fromAddress=[recipient], count=SERIAL_OUTGOING_CAP)], stop,
             )
             serial["traced"] += 1
             for trace in rows or []:
@@ -674,7 +801,7 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
                 ("eth_call", [{"to": address, "data": SYMBOL}, "latest"]),
                 ("eth_call", [{"to": address, "data": TOKEN0}, "latest"]),
             ])
-        answers = rpc.batch(calls, deadline=stop) if calls else []
+        answers = _rpc_batch(rpc, calls, stop) if calls else []
         block_times = _block_times(rpc, [row["block"] for row in created.values() if row["block"]], stop)
         for i, address in enumerate(addresses):
             total_supply, symbol_data, token0 = answers[i * 3:i * 3 + 3]
@@ -711,10 +838,12 @@ def _trace_check(cc, rpc, r, token, head, now, stop, path):
     return []
 
 
-def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cache_dir=None):
+def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cache_dir=None,
+          deep=False, max_seconds=None):
     started = time.monotonic()
     now = float(now if now is not None else time.time())
-    stop = started + SERIAL_MAX_SECONDS
+    budget_seconds = serial_seconds(deep=deep) if max_seconds is None else max(float(max_seconds), 1.0)
+    stop = started + budget_seconds
     token = token.lower()
     path = cache_path(r.get("chain"), cache_dir)
     provider = "agora" if r.get("chain") == "elysium" else "trace_filter"
@@ -725,7 +854,7 @@ def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cach
             fetch = fetch_json or (
                 lambda url, deadline=None: cc.http_json(url, tries=1, deadline=deadline)
             )
-            cant = _agora_check(cc, rpc, r, token, head, now, stop, fetch, path)
+            cant = _agora_check(cc, rpc, r, token, launch_block, head, now, stop, fetch, path)
         else:
             cant = _trace_check(cc, rpc, r, token, head, now, stop, path)
         return source_cant + [line for line in cant if line not in source_cant]
@@ -739,3 +868,4 @@ def check(cc, rpc, r, token, launch_block, head, now=None, fetch_json=None, cach
     finally:
         if r.get("serial") is not None:
             r["serial"]["seconds"] = round(max(time.monotonic() - started, 0.0), 3)
+            r["serial"]["budget_seconds"] = budget_seconds

@@ -131,9 +131,15 @@ class CreatorNetworkTests(unittest.TestCase):
         self.assertIn("sent 68.7 HYPE to its funding wallets after claiming 30 HYPE in fees", fee_flag)
         self.assertNotIn("68.7 HYPE of claimed fees", fee_flag)
         self.assertTrue(any("holds 6.0%" in x for x in r["extra_flags"]), r["extra_flags"])
+        self.assertEqual(sum(network["calls_by_step"].values()), network["calls"])
+        self.assertIn("wallet_histories", network["calls_by_step"])
+        self.assertIn("role_logs", network["calls_by_step"])
         line = creator_network.card_lines(r)[0]
         self.assertIn("Creator network", line)
         self.assertIn("looks like fee claims", line)
+        self.assertIn("calls by step:", line)
+        self.assertIn("wallet_profiles=", line)
+        self.assertIn("role_logs=", line)
         self.assertIn("150 s", line)
         self.assertIn("calls", line)
 
@@ -179,6 +185,78 @@ class CreatorNetworkTests(unittest.TestCase):
             details[self.CONTRACT]["roles"],
             {name: [addr(i + 20)] for i, name in enumerate(expected_selectors)},
         )
+
+    def test_sparse_role_log_scan_keeps_contract_findings_with_fewer_calls(self):
+        role = "0x" + "11" * 32
+        candidates = {
+            self.CONTRACT: {
+                "block": 10, "deployment_block": 10,
+                "deployer": self.CREATOR, "callers": [],
+            },
+        }
+        labels = {self.HOP2: "funder's funder"}
+
+        class SparseRoleRpc:
+            batch_size = 20
+
+            def batch(self, calls, deadline=None):
+                answers = []
+                for _, params in calls:
+                    data = params[0]["data"]
+                    if data == creator_network.OWNER:
+                        answers.append("0x" + "00" * 32)
+                    elif data == creator_network.PENDING_OWNER:
+                        answers.append("0x" + "00" * 32)
+                    elif data == creator_network.GET_MIN_DELAY:
+                        answers.append("0x1")
+                    elif data == creator_network.ROLE_GETTERS["proposer"]:
+                        answers.append(role)
+                    else:
+                        answers.append(None)
+                return answers
+
+            def logs(self, flt, frm, to, cap=None, deadline=None, charge=None,
+                     retry_charge=None, chunk=None):
+                span = to - frm + 1
+                calls = (span + (chunk or 10) - 1) // (chunk or 10)
+                if charge is not None:
+                    charge(calls)
+                return [{
+                    "address": CreatorNetworkTests.CONTRACT,
+                    "topics": [
+                        creator_network.ROLE_GRANTED_TOPIC, role,
+                        "0x" + "00" * 12 + CreatorNetworkTests.HOP2[2:],
+                    ],
+                }], True
+
+        class LegacyBudgetRpc(creator_network.BudgetRpc):
+            def logs(self, flt, frm, to, cap=None):
+                return self.rpc.logs(
+                    flt, frm, to, cap=cap, deadline=self.deadline, charge=self._take,
+                )
+
+        baseline_state = creator_network._blank()
+        baseline_rpc = LegacyBudgetRpc(
+            SparseRoleRpc(), 1_000, 1_000, baseline_state, clock=lambda: 0,
+        )
+        baseline, baseline_error = creator_network._read_contracts(
+            baseline_rpc, candidates, labels, 100,
+        )
+        optimized_state = creator_network._blank()
+        optimized_rpc = creator_network.BudgetRpc(
+            SparseRoleRpc(), 1_000, 1_000, optimized_state, clock=lambda: 0,
+        )
+        optimized, optimized_error = creator_network._read_contracts(
+            optimized_rpc, candidates, labels, 100,
+        )
+
+        self.assertIsNone(baseline_error)
+        self.assertIsNone(optimized_error)
+        self.assertEqual(optimized, baseline)
+        self.assertEqual(set(optimized), {self.CONTRACT})
+        self.assertEqual(optimized_state["calls_by_step"]["role_logs"], 1)
+        self.assertEqual(baseline_state["calls_by_step"]["role_logs"], 10)
+        self.assertLess(optimized_state["calls"], baseline_state["calls"])
 
     def test_failed_eth_call_batch_retries_items_and_keeps_successes(self):
         role_hash = "0x" + "11" * 32
@@ -1321,6 +1399,22 @@ class CreatorNetworkTests(unittest.TestCase):
             "couldn't check related/controlled contracts fully: KeyError: 'block'",
             r["creator_network"]["cant_check"],
         )
+
+    def test_capped_wallet_history_does_not_add_a_contract_stage_error(self):
+        def capped_history(rpc, wallet, head=None, deadline=None, state=None, cap=None, clock=None):
+            state["capped"] = True
+            return []
+
+        r = self.report()
+        with mock.patch.object(
+                creator_network.wallet_history, "evm_sent_transactions", side_effect=capped_history):
+            creator_network.add_evm_creator_network(
+                cc, FakeRpc(self.CREATOR, self.CONTRACT, self.HOP1, self.HOP2),
+                r, addr(40), 100, 10**18, 1_000,
+            )
+
+        self.assertTrue(r["creator_network"]["capped"])
+        self.assertEqual(r["creator_network"]["cant_check"], [])
 
     def test_solana_exception_and_call_cap_are_stated(self):
         r = {"chain": "solana", "creator": "Creator11111111111111111111111111111111111", "extra_flags": []}

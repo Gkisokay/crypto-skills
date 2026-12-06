@@ -224,6 +224,33 @@ class Rules(unittest.TestCase):
         self.assertEqual((found["buys"], found["sells"]), (0, 0))
         self.assertFalse(found["fires"])
 
+    def test_dust_left_after_selling_isnt_parked(self):
+        sellers = [addr(0xA00 + i) for i in range(12)]
+        holders = [addr(0xB00 + i) for i in range(3)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for w in sellers:
+            t.add(10, self.POOL, w, int(0.005 * SUPPLY))
+            t.add(20, w, self.POOL, int(0.005 * SUPPLY) - 1)
+        for w in holders:
+            t.add(10, self.POOL, w, int(0.02 * SUPPLY))
+        balances = {**{w: 1 for w in sellers}, **{w: int(0.02 * SUPPLY) for w in holders}}
+        found = cs.assess(dict.fromkeys(sellers + holders, 1), t, balances, SUPPLY, set())
+        self.assertTrue(found["fires"])
+        self.assertIsNone(found["parked"])
+        self.assertNotIn("parked", cs.flag_text(found))
+
+    def test_three_wallets_must_touch_the_market(self):
+        creator = addr(0xC0)
+        buyer, team = addr(0xD00), [addr(0xD01), addr(0xD02)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        t.add(10, self.POOL, buyer, int(0.05 * SUPPLY))
+        for w in team:
+            t.add(1300, creator, w, int(0.001 * SUPPLY))
+        balances = {buyer: int(0.05 * SUPPLY), **{w: int(0.001 * SUPPLY) for w in team}}
+        found = cs.assess(dict.fromkeys([buyer] + team, 1), t, balances, SUPPLY, set())
+        self.assertEqual(found["wallets"], 3)
+        self.assertFalse(found["fires"])
+
     def test_direct_only_holders_arent_counted_as_parked(self):
         creator = addr(0xC0)
         team = [addr(0x900 + i) for i in range(10)]

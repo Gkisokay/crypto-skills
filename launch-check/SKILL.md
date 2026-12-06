@@ -105,8 +105,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
 - **Creator-linked wallets (EVM only):** plain wallets the creator or its funder paid at least 0.001 of the native
   coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
   launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL
-  payments, wages) aren't counted. It fires at 3+ such wallets whose net take (bought minus sold, per wallet) is 5%+ of
-  supply between them, or that bought from a pool or at launch and hold 5%+ now; gross buys and sells, one-way
+  payments, wages) aren't counted. It fires at 3+ such wallets that bought from a pool or at launch, whose net take
+  (bought minus sold, per wallet) is 5%+ of supply between them or who hold 5%+ now; gross buys and sells, one-way
   sellers, any group parked just under 1% each and the last 24 hours of selling are context. A sell routed through an
   aggregator contract in the same transaction is the wallet's sell. Say it looks like one operator, with the numbers;
   it isn't proof. Known limits: payers with more than 500 transactions, contracts and labeled infrastructure aren't

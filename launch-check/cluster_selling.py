@@ -10,10 +10,10 @@ known infrastructure is never traced) and the plain-wallet recipients of their n
 more between WINDOW_BEFORE_S before the mint and WINDOW_AFTER_S after it. A recipient is linked when it was paid no
 later than the block it first got the coin (a payment after that is more likely a giveaway, a KOL payment or a wage)
 and it was a launch buyer, holds more than MIN_HOLD_SHARE of supply now (from the full transfer replay, not a
-top-holder cut) or sold into a pool. With at least MIN_WALLETS linked wallets whose net take (per wallet, what it bought
-from the pools minus what it sold into them, floored at 0) is MIN_SHARE of supply between them, or whose wallets that
-bought from a pool or at launch hold MIN_SHARE now, it fires. Gross buys and sells are context only: day traders churn
-large gross volume.
+top-holder cut) or sold into a pool. With at least MIN_WALLETS linked wallets that bought from
+a pool or at launch, whose net take (per wallet, what it bought from the pools minus what it sold into them, floored
+at 0) is MIN_SHARE of supply between them or who hold MIN_SHARE now, it fires. Gross buys and sells are context
+only: day traders churn large gross volume.
 """
 import re
 import time
@@ -118,7 +118,7 @@ def funded_recipients(sent, lo_ts, hi_ts, roots):
 
 
 def _parked(shares):
-    shares = sorted(s for s in shares if 0 < s < PARK_CEILING)
+    shares = sorted(s for s in shares if MIN_HOLD_SHARE < s < PARK_CEILING)
     best, j = None, 0
     for i, low in enumerate(shares):
         j = max(j, i)
@@ -164,7 +164,7 @@ def assess(funded, trades, balances, supply, early_buyers):
                    "last_block": max((s[6] for s in stats.values() if s[6] is not None), default=None)},
         "linked_wallets": sorted(linked),
     }
-    found["fires"] = found["wallets"] >= MIN_WALLETS and max(found["net"], found["held"]) >= MIN_SHARE
+    found["fires"] = len(market) >= MIN_WALLETS and max(found["net"], found["held"]) >= MIN_SHARE
     return found
 
 

@@ -2155,7 +2155,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
             else:
                 wash_logs, wash_read = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, wash_end, cap=MAX_LOGS)
             wash, wash_cant = (pool_wash.check(rpc, addr, wash_logs, swap_from, mint["transactionHash"], total_raw,
-                                               start, bt, creator=creator, funder=pool_wash_funder(t0, wash_end, bt))
+                                               start, bt, creator=creator, funder=pool_wash_funder(t0, wash_end, bt),
+                                               seed_tx=pool_wash.first_pool_tx(wash_logs, swap_from))
                                if wash_read else (None, pool_wash.UNREAD))
     except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         wash, wash_cant = None, pool_wash.UNREAD

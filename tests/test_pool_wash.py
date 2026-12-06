@@ -149,6 +149,25 @@ class Rules(unittest.TestCase):
         d["launch_tx"] = d["logs"][0]["transactionHash"]
         self.assertEqual(len(candidates(d)), 1)
 
+    def test_the_transaction_that_seeds_the_pool_is_not_a_sell(self):
+        d = self.world([], {self.CREATOR: self.FUNDER})
+        h, logs = self.sell(1, self.CREATOR, self.POOL, int(0.6 * self.SUPPLY), 0)
+        for n in range(10):
+            receiver = "0x" + f"{0xe0 + n:02x}" * 20
+            logs.append({**logs[1], "topics": [TRANSFER, self.topic(self.POOL), self.topic(receiver)],
+                         "data": hex(self.SUPPLY // 50), "logIndex": hex(2 + n)})
+            d["codes"][receiver], d["funders"][receiver] = "0x", self.FUNDER
+        d["logs"], d["tx"][h], d["codes"][self.CREATOR] = logs[:1] + logs[2:], {"from": self.CREATOR}, "0x"
+        self.assertEqual(pw.first_pool_tx(d["logs"], d["targets"]), h)
+        self.assertEqual(run(d, seed_tx=h), (None, None))
+
+    def test_a_later_sell_by_whoever_seeded_the_pool_still_counts(self):
+        d = self.world([0.015, 0.016])
+        seed, logs = self.sell(0, self.CREATOR, self.POOL, int(0.6 * self.SUPPLY), 0, block=self.T0 - 1)
+        d["logs"] = logs[:1] + d["logs"]
+        self.assertEqual(pw.first_pool_tx(d["logs"], d["targets"]), seed)
+        self.assertEqual(run(d, seed_tx=seed)[0]["pairs"], 2)
+
     def test_after_the_window_is_not_counted(self):
         d = self.world([0.02])
         h, logs = self.sell(9, "0x" + "19" * 20, "0x" + "89" * 20, 10 ** 26, 10 ** 26, block=self.T0 + 301)
@@ -290,6 +309,22 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("pool_wash", report["launch"])
         self.assertIn("Pool wash handoff: couldn't tell when trading opened, so it wasn't checked.",
                       report["cant_check"])
+
+    def test_liquidity_added_with_buys_in_one_transaction_is_not_a_sell(self):
+        # the creator seeds the pool with 60% and the same transaction buys 2% each for 10 wallets sharing its funder
+        h = self.H
+        wallets = ["0x" + f"{0xe0 + n:02x}" * 20 for n in range(10)]
+        history = ([h.transfer(cc.ZERO, h.CREATOR, 1_000, h.MINT_BLOCK, h.MINT_TX),
+                    h.transfer(h.CREATOR, h.POOL, 600, h.MINT_BLOCK + 1, h.LP_TX)]
+                   + [h.transfer(h.POOL, w, 20, h.MINT_BLOCK + 1, h.LP_TX) for w in wallets]
+                   + [h.transfer(h.POOL, buyer, 10, h.MINT_BLOCK + 10 + i, "0x" + f"{20 + i:064x}")
+                      for i, buyer in enumerate(h.BUYERS)])
+        linked = mock.patch.object(cc, "pool_wash_funder", return_value=lambda rpc, wallet, **kwargs: h.FUNDER)
+        for streaming in (True, False):
+            with linked:
+                report = self.run_check(streaming=streaming, history=history)
+            self.assertNotIn("pool_wash", report["launch"], streaming)
+            self.assertFalse([x for x in report["flags"] + report["cant_check"] if x.startswith("Pool wash")])
 
     def test_an_ordinary_launch_is_quiet(self):
         for streaming in (True, False):

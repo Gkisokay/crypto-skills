@@ -55,9 +55,21 @@ def _flow(moves, sources, sinks=()):
     return credit
 
 
-def candidates(token, logs, targets, launch_tx, t0, block_time):
+def first_pool_tx(logs, targets):
+    """The transaction that first sent the coin to a pool target: the one that seeded the pool, or None. logs: the
+    coin's Transfer logs from the mint."""
+    targets = {a.lower() for a in targets}
+    for log in sorted(logs, key=lambda log: (int(log["blockNumber"], 16), int(log.get("logIndex") or "0x0", 16))):
+        topics = log.get("topics") or []
+        if len(topics) == 3 and topics[0] == TRANSFER and _address(topics[2]) in targets:
+            return log["transactionHash"]
+    return None
+
+
+def candidates(token, logs, targets, launch_tx, t0, block_time, seed_tx=None):
     """Transactions in the window with a seller into the pool targets and a receiver out of them, from the coin's
-    Transfer logs alone: [{"tx", "block", "sellers": {address: raw sold}, "receivers": {address: raw received}}]."""
+    Transfer logs alone: [{"tx", "block", "sellers": {address: raw sold}, "receivers": {address: raw received}}].
+    seed_tx: the transaction that seeded the pool (liquidity going in is not a sell)."""
     token, targets = token.lower(), {a.lower() for a in targets}
     last = t0 + int(WINDOW_S / block_time)
     by_tx = collections.defaultdict(list)
@@ -66,7 +78,7 @@ def candidates(token, logs, targets, launch_tx, t0, block_time):
         if (log.get("address") or "").lower() != token or len(topics) != 3 or topics[0] != TRANSFER:
             continue
         block = int(log["blockNumber"], 16)
-        if log["transactionHash"] == launch_tx or not t0 <= block <= last:
+        if log["transactionHash"] in (launch_tx, seed_tx) or not t0 <= block <= last:
             continue
         by_tx[log["transactionHash"]].append(log)
     out = []
@@ -150,12 +162,12 @@ def _shared_funder(rpc, funder, pair, creator):
     return any(funder(rpc, a) in linked for a in pair["receivers"])
 
 
-def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=None, funder=None, seconds=SECONDS,
-          call_cap=CALL_CAP, clock=time.monotonic):
+def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=None, funder=None, seed_tx=None,
+          seconds=SECONDS, call_cap=CALL_CAP, clock=time.monotonic):
     """(found, couldn't-check line): found is None when nothing fires. t0: the block trading opened. logs: the coin's
     Transfer logs from the mint; targets: its pools, the v4 PoolManager and routers; funder(rpc, address) -> first
-    native funder or None."""
-    found = sorted(candidates(token, logs, targets, launch_tx, t0, block_time),
+    native funder or None; seed_tx: see candidates."""
+    found = sorted(candidates(token, logs, targets, launch_tx, t0, block_time, seed_tx),
                    key=lambda c: -sum(c["receivers"].values()))
     if not found or not supply:
         return None, None

@@ -33,6 +33,7 @@ import atomic_bundle
 import cluster_selling
 import copycat
 import holder_patterns
+import pool_wash
 import snipers
 import verdict
 
@@ -2142,6 +2143,23 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
             peak_held = max(peak_held, live)
         r["launch"]["early_bought_share"] = peak_held / total if total else 0
     r["launch"]["early_buyer_wallets"] = sorted(people)
+    timer.stage("pool_wash")
+    wash_end = min(t0 + int(pool_wash.WINDOW_S / bt), head)
+    try:
+        if complete and all_logs is not None and not (transfer_replay is not None and transfer_replay.trimmed):
+            wash_logs, wash_read = all_logs, True
+        else:
+            wash_logs, wash_read = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, wash_end, cap=MAX_LOGS)
+        wash, wash_cant = (pool_wash.check(rpc, addr, wash_logs, swap_from, mint["transactionHash"], total_raw, t0, bt,
+                                           creator=creator, funder=pool_wash_funder(t0, wash_end, bt))
+                           if wash_read else (None, pool_wash.UNREAD))
+    except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        wash, wash_cant = None, pool_wash.UNREAD
+    if wash:
+        r["launch"]["pool_wash"] = wash
+        r.setdefault("extra_flags", []).append(pool_wash.flag_text(wash))
+    if wash_cant:
+        launch_cant.append(wash_cant)
     timer.stage("bundles")
     if people:
         open_ts = t0_ts if start == t0 else r["launch"]["first_buy_ts"]
@@ -2399,6 +2417,17 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
     if sends:
         return {"funder": sends[0][0], "how": "native transfer", "block": None}
     return None
+
+
+def pool_wash_funder(t0, end, bt):
+    """funder(rpc, wallet) for pool_wash.check: the wallet's first native funder or None. first_funder reads a lookup
+    that ran out of budget as no funder; this raises TimeoutError instead, so the check says it wasn't checked."""
+    def funder(rpc, wallet):
+        hit = first_funder(rpc, wallet, t0, end, bt, budget_s=pool_wash.SECONDS)
+        if hit is None and (rpc.state["capped"] or MONO() >= rpc.deadline):
+            raise TimeoutError("pool wash funder lookups ran out of budget")
+        return hit and hit["funder"]
+    return funder
 
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,

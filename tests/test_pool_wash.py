@@ -8,11 +8,17 @@ its fee contract while a wallet sells AERO.
 """
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import launch_check as cc  # noqa: E402
 import pool_wash as pw  # noqa: E402
+import test_launch_check as tlc  # noqa: E402
+import verdict  # noqa: E402
 
 FIX = Path(__file__).parent / "fixtures"
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -62,6 +68,15 @@ class RealChain(unittest.TestCase):
         self.assertEqual(pw.flag_text(found),
                          "Pool wash handoff: 15 sells handed 24.6% of supply to 15 other wallets in the same "
                          "transaction within 17 s of launch; those wallets hold 9.2% now.")
+
+    def test_the_flag_maps_to_its_code_and_bundle_tier(self):
+        text = pw.flag_text(run(fixture("troy"))[0])
+        self.assertEqual(verdict.flag_codes([text])[0]["code"], "POOL_WASH_HANDOFF")
+        primary = verdict.primary_flag(["Creator wallet holds 14.0% of supply.", text])
+        self.assertEqual((primary["code"], primary["severity"]), ("POOL_WASH_HANDOFF", 3))
+        self.assertIn("handed the coin to other wallets in the same transaction", primary["verdict"])
+        rows = [rule.code for rule in verdict.RULES]
+        self.assertEqual(rows.index("POOL_WASH_HANDOFF"), rows.index("ATOMIC_LAUNCH_BUNDLE") + 1)
 
     def test_pocket_clean_launch_never_fires(self):
         self.assertEqual(run(fixture("pocket")), (None, None))
@@ -178,6 +193,79 @@ class Rules(unittest.TestCase):
         self.assertIsNone(found)
         self.assertEqual(cant, "Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s "
                                "were checked, so it wasn't checked.")
+
+    def test_a_funder_lookup_out_of_budget_says_so(self):
+        d = self.world([0.025], {"0x" + "81" * 20: self.FUNDER, self.CREATOR: self.FUNDER})
+        funder = cc.pool_wash_funder(self.T0, self.T0 + 300, 1.0)
+        found, cant = pw.check(FakeRpc(d), d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"],
+                               d["t0"], d["block_time"], creator=d["creator"], funder=funder, call_cap=2)
+        self.assertEqual((found, cant), (None, pw.CANT))
+
+
+class Wiring(unittest.TestCase):
+    """_check on the fake RPC launch-check's own tests use: a launch with two same-transaction sell-and-handoffs by
+    the creator in its first seconds (Troy's shape), and the ordinary launch those tests already use (POCKET's)."""
+    H = tlc.RealRpcReplayParity
+    WASHED = ["0x" + "c5" * 20, "0x" + "c6" * 20]
+
+    def washed_history(self):
+        h = self.H
+        rows = [h.transfer(cc.ZERO, h.CREATOR, 1_000, h.MINT_BLOCK, h.MINT_TX),
+                h.transfer(h.CREATOR, h.POOL, 800, h.MINT_BLOCK + 1, h.LP_TX)]
+        for n, wallet in enumerate(self.WASHED):
+            tx = "0x" + f"{70 + n:064x}"
+            rows += [h.transfer(h.CREATOR, h.POOL, 30, h.MINT_BLOCK + 5 + n, tx),
+                     h.transfer(h.POOL, wallet, 20, h.MINT_BLOCK + 5 + n, tx)]
+        rows += [h.transfer(h.POOL, buyer, 10, h.MINT_BLOCK + 10 + i, "0x" + f"{20 + i:064x}")
+                 for i, buyer in enumerate(h.BUYERS)]
+        return rows
+
+    def run_check(self, **kwargs):
+        return self.H("run_check").run_check(0, **kwargs)[0]
+
+    def test_a_washed_launch_flags_streaming_and_not(self):
+        for streaming in (True, False):
+            reads = []
+            report = self.run_check(streaming=streaming, history=self.washed_history(), transfer_reads=reads)
+            text = ("Pool wash handoff: 2 sells handed 4.0% of supply to 2 other wallets in the same transaction "
+                    "within 18 s of launch; those wallets hold 4.0% now.")
+            self.assertIn(text, report["flags"], streaming)
+            self.assertIn({"code": "POOL_WASH_HANDOFF", "text": text}, report["flag_codes"])
+            self.assertEqual(report["launch"]["pool_wash"]["pairs"], 2)
+            self.assertIn("pool_wash", report["timings"])
+            self.assertEqual(reads, [(self.H.MINT_BLOCK, self.H.HEAD)], streaming)  # the main fetch is reused
+            self.assertFalse([x for x in report["cant_check"] if x.startswith("Pool wash")])
+
+    def test_a_scan_that_stopped_early_reads_the_first_300_s_itself(self):
+        reads = []
+        report = self.run_check(streaming=True, history=self.washed_history(), transfer_reads=reads, replay_cap=2)
+        self.assertIn((self.H.MINT_BLOCK, self.H.MINT_BLOCK + 100), reads)
+        self.assertIn("POOL_WASH_HANDOFF", [c["code"] for c in report["flag_codes"]])
+
+    def test_an_ordinary_launch_is_quiet(self):
+        for streaming in (True, False):
+            report = self.run_check(streaming=streaming)
+            self.assertNotIn("pool_wash", report["launch"])
+            self.assertNotIn("POOL_WASH_HANDOFF", [c["code"] for c in report["flag_codes"]])
+            self.assertFalse([x for x in report["cant_check"] if x.startswith("Pool wash")])
+
+    def test_an_rpc_error_is_said_and_the_report_stands(self):
+        for streaming in (True, False):
+            for error in (RuntimeError("eth_getLogs: busy"), TimeoutError("read timed out"),
+                          cc.urllib.error.HTTPError("https://rpc.invalid", 413, "too large", None, None),
+                          KeyError("from"), TypeError("'NoneType' object is not subscriptable")):
+                with mock.patch.object(cc.pool_wash, "check", side_effect=error):
+                    report = self.run_check(streaming=streaming, history=self.washed_history())
+                self.assertIn("Pool wash handoff: couldn't read the first 300 s of trades, so it wasn't checked.",
+                              report["cant_check"])
+                self.assertNotIn("pool_wash", report["launch"])
+                self.assertEqual(report["launch"]["early_buyers"], 6)
+                self.assertTrue(report["verdict"])
+
+    def test_the_module_couldnt_check_line_reaches_the_report(self):
+        with mock.patch.object(cc.pool_wash, "check", return_value=(None, pw.CANT)):
+            report = self.run_check(streaming=True, history=self.washed_history())
+        self.assertIn(pw.CANT, report["cant_check"])
 
 
 if __name__ == "__main__":

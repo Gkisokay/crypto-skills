@@ -30,6 +30,9 @@ DEAD = "0x000000000000000000000000000000000000dead"
 CANT = ("Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s were checked, so it "
         "wasn't checked.")
 
+UNREAD = "Pool wash handoff: couldn't read the first 300 s of trades, so it wasn't checked."
+
+
 
 def _address(topic):
     return "0x" + topic[-40:].lower()

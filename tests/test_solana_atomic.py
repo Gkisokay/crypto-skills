@@ -571,7 +571,7 @@ class CheckSolana(unittest.TestCase):
                 mock.patch.object(sc, "launch_txs", return_value=txs), \
                 mock.patch.object(sc, "account_kinds", side_effect=lambda call, ws: {w: kinds.get(w, "program") for w in ws}), \
                 mock.patch.object(sc, "holding", side_effect=lambda call, w, mint: ui(0.005) if w in KINDS else 0.0), \
-                mock.patch.object(sc, "first_funders", return_value=([], 0)), \
+                mock.patch.object(sc, "first_funders", return_value=([], 0, 0)), \
                 mock.patch.object(sc.snipers, "solana_wallet_profiles", return_value={}), \
                 mock.patch.object(sc.solana_traps, "mint_trap_findings", return_value=([], [], [])), \
                 mock.patch.object(sc.solana_liquidity, "apply_solana_checks",

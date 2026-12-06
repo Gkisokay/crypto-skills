@@ -887,7 +887,7 @@ class CheckSolana(unittest.TestCase):
                 mock.patch.object(solana_check, "account_kinds",
                                   side_effect=lambda call, ws: {w: kinds.get(w, "program") for w in ws}), \
                 mock.patch.object(solana_check, "holding", return_value=0.0), \
-                mock.patch.object(solana_check, "first_funders", side_effect=first_funders or (lambda call, ws: ([], 0))), \
+                mock.patch.object(solana_check, "first_funders", side_effect=first_funders or (lambda call, ws: ([], 0, 0))), \
                 mock.patch.object(solana_check.snipers, "solana_wallet_profiles", return_value={}), \
                 mock.patch.object(solana_check.solana_traps, "mint_trap_findings", return_value=([], [], [])), \
                 mock.patch.object(solana_check.solana_liquidity, "apply_solana_checks",
@@ -935,7 +935,7 @@ class CheckSolana(unittest.TestCase):
 
     def test_buyers_first_funded_by_the_seller_fire(self):
         d, seller = self.unpaid_launch()
-        out = self.run_check(d, first_funders=lambda call, ws: ([(seller, w) for w in ws], 0))
+        out = self.run_check(d, first_funders=lambda call, ws: ([(seller, w) for w in ws], 0, 0))
         (line,) = self.handoffs(out)
         # the largest buyer alone fires; the other two are never looked up, so the counts are floors
         self.assertTrue(line.startswith("Paid handoff: at least 1 wallet paid by the seller or sharing a funder with "
@@ -951,7 +951,7 @@ class CheckSolana(unittest.TestCase):
             calls.append(ws)
             if len(calls) > 1:
                 raise RuntimeError("getSignaturesForAddress: rate limited")
-            return [], 0
+            return [], 0, 0
 
         out = self.run_check(d, first_funders=broken)
         self.assertEqual(self.handoffs(out), [])
@@ -975,7 +975,38 @@ class CheckSolana(unittest.TestCase):
         self.assertIn(seller, looked_up)
         (line,) = self.handoffs(out)
         self.assertTrue(line.startswith("Paid handoff: at least 1 wallet paid by the seller"), line)
-        self.assertEqual(real(call, [seller]), ([], 1))
+        self.assertEqual(real(call, [seller]), ([], 0, 1))
+
+    def test_busy_and_unreadable_early_buyers_get_their_own_notes(self):
+        real = solana_check.first_funders
+        first_ws = []
+
+        def call(method, params, **kw):
+            if method == "getSignaturesForAddress":
+                if params[0] == first_ws[0]:
+                    return [{"signature": "busy"}] * 1000
+                return [{"signature": "first:" + params[0]}]
+            return None
+
+        def funders(_, ws):
+            if not first_ws:
+                first_ws.extend(ws)
+            return real(call, ws)
+
+        out = self.run_check(load("solana_pool_wash_launch.json"), first_funders=funders)
+        self.assertGreater(len(first_ws), 1)
+        self.assertIn("1 early buyers aren't fresh wallets (1,000+ past transactions), so their funding wasn't "
+                      "traced.", out["notes"])
+        self.assertIn(f"{len(first_ws) - 1} early buyers' first transactions couldn't be read, so their funding "
+                      "wasn't traced.", out["notes"])
+
+        def payer_call(method, params, **kw):
+            if method == "getSignaturesForAddress":
+                return call(method, params)
+            wallet = params[0].split(":", 1)[1]
+            return None if wallet == first_ws[1] else {"transaction": {"message": {"accountKeys": ["payer"]}}}
+
+        self.assertEqual(real(payer_call, first_ws[:3]), ([("payer", first_ws[2])], 1, 1))
 
     def test_couldnt_check_lines_never_give_a_main_risk(self):
         from unittest import mock

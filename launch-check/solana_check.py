@@ -21,6 +21,7 @@ TX_PAGE = 100        # getTransactionsForAddress returns up to 100 full transact
 MAX_EXTRA_TX_PAGES = 2  # pages past the minimum, in case the RPC returns failed transactions too
 MAX_WALLETS = 60     # early buyers whose funding is traced
 WORKERS = 4          # Helius free allows 10 req/s
+BUSY, UNREAD = "busy", "unread"  # first_funders: 1,000+ transactions; oldest transaction unreadable
 
 # PDA math is inlined so this skill works on its own, with no dependencies
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -372,10 +373,12 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             r["extra_flags"] += handoff_flags(s, bought, handoffs, hand_times, launch_total, holds)
         people_by_size = sorted(people, key=lambda w: bought[w], reverse=True)
         timer.stage("funder_tracing")
-        sends, unresolved = first_funders(call, people_by_size[:MAX_WALLETS])
+        sends, busy_buyers, unread_buyers = first_funders(call, people_by_size[:MAX_WALLETS])
         r["launch"]["funding_method"] = "each early buyer's first transaction (who paid for it)"
-        if unresolved:
-            r["notes"].append(f"{unresolved} early buyers aren't fresh wallets (1,000+ past transactions), so their funding wasn't traced.")
+        if busy_buyers:
+            r["notes"].append(f"{busy_buyers} early buyers aren't fresh wallets (1,000+ past transactions), so their funding wasn't traced.")
+        if unread_buyers:
+            r["notes"].append(f"{unread_buyers} early buyers' first transactions couldn't be read, so their funding wasn't traced.")
         timer.stage("clusters")
         cl = cc.funder_clusters(sends, creator)
         busy = {f: len(call("getSignaturesForAddress", [f, {"limit": 1000}])) >= 1000 for f in cl if f != creator}
@@ -498,10 +501,10 @@ def pool_wash_handoff(call, mint, rows, txs, kinds, supply, creator, sends, read
         if wallet in known:
             return known[wallet]
         try:
-            found, unresolved = first_funders(timed, [wallet])
+            found, busy_count, unread_count = first_funders(timed, [wallet])
         except RuntimeError:
             raise pool_wash.FunderNotFound(wallet)
-        if unresolved:
+        if busy_count or unread_count:
             raise pool_wash.FunderNotFound(wallet)
         return found[0][0] if found else None
 
@@ -543,17 +546,18 @@ def holding(call, wallet, mint):
 
 
 def first_funders(call, wallets):
-    """(payer, wallet) for each fresh wallet's oldest transaction, when someone else paid for it."""
+    """(sends, busy, unread): (payer, wallet) for each fresh wallet's oldest transaction when someone else paid for
+    it; the count of wallets with 1,000+ transactions; the count whose oldest transaction came back unreadable."""
     def one(w):
         page = call("getSignaturesForAddress", [w, {"limit": 1000}])
         if len(page) >= 1000:
-            return None
+            return BUSY
         tx = call("getTransaction", [page[-1]["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
         if not ((tx or {}).get("transaction") or {}).get("message", {}).get("accountKeys"):
-            return None  # an RPC without full history returns null for old transactions
+            return UNREAD  # an RPC without full history returns null for old transactions
         payer = fee_payer(tx)
         return (payer, w) if payer != w else ("", w)
     with ThreadPoolExecutor(WORKERS) as ex:
         res = list(ex.map(one, wallets))
-    sends = [x for x in res if x and x[0]]
-    return sends, sum(1 for x in res if x is None)
+    sends = [x for x in res if isinstance(x, tuple) and x[0]]
+    return sends, res.count(BUSY), res.count(UNREAD)

@@ -1,9 +1,13 @@
 """CREATOR_CLUSTER_SELLING on Solana.
 
 No live Solana positive has been found yet (Dec 6 2026: the $LAUNCH, FOOD and NINU creators paid none of their launch
-buyers), so the positives are synthetic jsonParsed transactions; those three launches and the BRO and SPIN fixtures
-are the real negatives.
+buyers), so the positives are synthetic jsonParsed transactions. The real negatives run recorded Helius replies
+(trimmed to the fields the check reads) through plain_sends, paid_in, _first_funder, account_kinds and wallet_trades:
+FOOD and NINU end to end on the creator side plus NINU's top funder; $LAUNCH only shows that its creator's sends are
+all tips, rent or inside launch calls (live it is too busy to trace, a couldn't-check line). The funders of FOOD and
+the other NINU funders weren't fetched. BRO and SPIN are the older fixtures.
 """
+import gzip
 import hashlib
 import json
 import sys
@@ -512,18 +516,60 @@ class SyntheticLaunches(unittest.TestCase):
 
 
 class RecordedNegatives(unittest.TestCase):
-    def test_launch_food_and_ninu_creators_paid_no_launch_buyer(self):
-        d = json.loads((FIX / "solana_cluster_selling_negatives.json").read_text())
-        for name, coin in d.items():
+    def real(self):
+        with gzip.open(FIX / "solana_cluster_selling_negatives.json.gz", "rt", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_food_and_ninu_run_the_real_path_and_stay_silent(self):
+        # the creators' own window transactions (3 h before launch to 24 h after), the owners of the wallets they
+        # paid, FOOD's first 100 mint transactions and the window of NINU's top-ranked funder, all as Helius sent them
+        d = self.real()
+        expect = {"food": {"paid": 4, "payers": 12, "first_funder_ranked": False},
+                  "ninu": {"paid": 1, "payers": 10, "first_funder_ranked": True}}
+        for name, want in expect.items():
             with self.subTest(name=name):
-                sends = [{"to": to, "value": value, "ts": ts, "block": (slot, 0)}
-                         for to, value, ts, slot in coin["sends"]]
+                coin = d[name]
+                txs, creator, mint = coin["window_txs"], coin["creator"], coin["mint"]
                 lo, hi = coin["t0"] - cs.WINDOW_BEFORE_S, coin["t0"] + cs.WINDOW_AFTER_S
-                funded = cs.funded_recipients(sends, lo, hi, {coin["creator"]}, scs.MIN_LAMPORTS)
-                self.assertFalse(set(funded) & set(coin["buyers"]))
+                payers = scs.paid_in(txs, creator)
+                self.assertEqual(len(payers), want["payers"])  # a fan-in of equal payments, as Proxima advises
+                funded_by = scs._first_funder(lambda m, p, deadline=None: {"data": txs[:1]}, creator)
+                roots = sorted(payers, key=lambda w: (-payers[w], w))[:scs.MAX_EXTRA_ROOTS]
+                self.assertEqual(bool(funded_by) and funded_by[0] in roots, want["first_funder_ranked"])
+                sent = scs.plain_sends(txs, creator, mint)
+                if coin.get("funder_window_txs"):
+                    funder_sends = scs.plain_sends(coin["funder_window_txs"], roots[0], mint)
+                    self.assertEqual({row["to"] for row in funder_sends}, {creator})  # it paid only the creator
+                    sent += funder_sends
+                funded = cs.funded_recipients(sent, lo, hi, {creator, *roots}, scs.MIN_LAMPORTS)
+                funded = {w: b for w, b in funded.items() if not scs._is_program(w)}
+                kinds = sc.account_kinds(
+                    lambda m, p: {"value": [None if coin["owners"][w] is None else {"owner": coin["owners"][w]}
+                                            for w in p[0]]}, sorted(funded))
+                people = {w: b for w, b in funded.items() if kinds[w] == "person"}
+                self.assertEqual(len(people), want["paid"])
+                self.assertFalse(set(people) & set(coin["buyers"]))
+                rows, first = {}, {}
+                for w in people:
+                    rows[w], got = scs.wallet_trades(coin.get("mint_txs") or [], w, mint, coin["t0"])
+                    if got is not None:
+                        first[w] = got
                 trades = cs.TradeStats(set(), 0)
-                found = cs.assess(funded, trades, {}, coin["supply"], set(coin["buyers"]))
+                trades.rows, trades.first_receive = rows, first
+                found = cs.assess(people, trades, {}, coin["supply"], set(coin["buyers"]))
                 self.assertEqual((found["wallets"], found["fires"]), (0, False))
+
+    def test_launch_creator_sends_are_all_tips_rent_or_inside_program_calls(self):
+        # $LAUNCH's creator is a serial deployer (1,000+ transactions in the window, so live it is a couldn't-check
+        # line); on its first 100 window transactions none of 83 System sends is a plain send of 0.003+ SOL: they are
+        # sub-rent payments to new launch accounts, tips, or ride inside launch transactions
+        coin = self.real()["launch"]
+        txs, creator = coin["window_txs"], coin["creator"]
+        raw = [i for t in txs for i in scs._instructions(t) if i.get("programId") == sc.SYSTEM
+               and i["parsed"]["type"] == "transfer" and i["parsed"]["info"].get("source") == creator]
+        self.assertEqual(len(raw), 83)
+        self.assertEqual(scs.plain_sends(txs, creator, coin["mint"]), [])
+        self.assertEqual(len(scs.paid_in(txs, creator)), 13)
 
     def test_bro_and_spin_stay_silent(self):
         for name in ("solana_bro.json", "solana_spin.json"):

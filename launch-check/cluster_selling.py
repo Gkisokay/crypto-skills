@@ -154,7 +154,7 @@ def assess(funded, trades, balances, supply, early_buyers):
         "held": sum(held[w] for w in market) / supply,
         "held_direct": sum(held[w] for w in linked if w not in market) / supply,
         "holding": sum(1 for w in market if held[w] > MIN_HOLD_SHARE * supply),
-        "parked": _parked([v / supply for v in held.values()]),
+        "parked": _parked([held[w] / supply for w in market]),
         "recent": {"sellers": len(recent), "sold": sum(stats[w][5] for w in recent) / supply,
                    "sells": sum(stats[w][4] for w in recent),
                    "last_block": max((s[6] for s in stats.values() if s[6] is not None), default=None)},

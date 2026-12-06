@@ -208,6 +208,16 @@ class Rules(unittest.TestCase):
         self.assertAlmostEqual(found["held_direct"], 0.06)
         self.assertFalse(found["fires"])
 
+    def test_direct_only_holders_arent_counted_as_parked(self):
+        creator = addr(0xC0)
+        team = [addr(0x900 + i) for i in range(10)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for w in team:
+            t.add(1300, creator, w, int(0.0095 * SUPPLY))
+        balances = {w: int(0.0095 * SUPPLY) for w in team}
+        found = cs.assess(dict.fromkeys(team, 100), t, balances, SUPPLY, set())
+        self.assertIsNone(found["parked"])
+
     def test_net_take_with_no_sells_isnt_worded_as_net_of_sells(self):
         _wallets, found = self.case(3, held_each=0.02, bought_each=0.02)
         self.assertTrue(found["fires"])
@@ -248,7 +258,7 @@ class Rules(unittest.TestCase):
             wallets = [addr(0x200 + i) for i in range(len(shares))]
             balances = {w: int(s * SUPPLY) for w, s in zip(wallets, shares)}
             return cs.assess(dict.fromkeys(wallets, 1), cs.TradeStats({self.POOL}, 1000), balances, SUPPLY,
-                             set())["parked"]
+                             set(wallets))["parked"]
 
         got = parked([0.0057 + i * 0.00001 for i in range(10)] + [0.002, 0.012])
         self.assertEqual(got["count"], 10)

@@ -130,7 +130,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   that starts a transaction or more after it is cut short; when the bundle folds into the creation-slot line, that
   line's later buys in the same slot (outside the bundle) aren't shown; it needs Helius
   (transaction order inside the slot), and on other RPCs it is listed under "Couldn't check".
-- **Same-transaction handoff (EVM only; flag ID POOL_WASH_HANDOFF, a historical name):** in the first 300 s after
+- **Same-transaction handoff (flag ID POOL_WASH_HANDOFF, a historical name):** on EVM, in the first 300 s after
   trading opens, a wallet sells into the pool and, in a transaction it sent itself, the pool hands the coin to a
   different plain wallet. Two or more of these handing 3%+ of
   supply, or one of 2%+ to a wallet sharing a funder with the seller or creator, fire. The transaction that seeds the
@@ -140,9 +140,16 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   soon. A funder that can't be found (a wallet swept of its gas, a failed balance search) is said, not read as none;
   holdings that can't be read are left out of the flag. When the full transfer history was too long to replay, the
   window is read again from the mint, capped like any log read: a launch with more transfers than that cap before the
-  window ends says it couldn't read the first 300 s. The Solana version (not in the report yet) reads only
-  transactions that touch the coin, so a seller's payment to a buyer sent in a separate transaction that doesn't
-  (a plain SOL send before the buy) isn't seen.
+  window ends says it couldn't read the first 300 s.
+  On Solana it runs in the first 180 s after trading opens (EVM stays 300 s), on the launch window the check already
+  reads, with the same thresholds and the same "Same-transaction handoff:" line, plus a Solana-only "Paid handoff:"
+  line: a wallet sells 1%+ of supply and other wallets buy within 2 slots, each paid by a transaction the seller
+  signed (0.003 SOL or more, wrapped SOL, the coin, or the pool's quote token; an account's rent alone isn't paying)
+  or sharing a first funder with the seller or creator. Known limits: only transactions that touch the coin are read,
+  so a payment sent in a separate transaction that doesn't (a plain SOL send before the buy) isn't seen; on a busy
+  launch only the first 150 transactions are read, and the lines say how many seconds that covered; funder lookups
+  stop after 40 reads or 20 s, and a buyer with 1,000+ transactions has no traceable first funder, so those say
+  "couldn't check" instead of counting; a funder with 500+ transactions (an exchange, a faucet, a bot) never links.
 - **Creator-linked wallets:** plain wallets the creator or its funder paid at least 0.001 of the native
   coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
   launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL

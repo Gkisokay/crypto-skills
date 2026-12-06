@@ -117,7 +117,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   of supply in the transaction right after the create, with a Jito tip."), or a note does. Known limits: bundles aren't marked on-chain,
   so one is inferred from consecutive indices plus a tip, and a lone sniper that tips on its own right after the
   create looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
-  coin's migration (the curve's coin moving into an AMM pool), so a run tipped only by a sniper after the coin
+  coin's migration (program-owned coin moving into a known pool, or the curve emptying into another program
+  account), so a run tipped only by a sniper after the coin
   migrates isn't counted, and untipped buys signed by several wallets aren't this flag; a second bundle landing right
   after the first (transactions 6 on) isn't added; it needs Helius
   (transaction order inside the slot), and on other RPCs it is listed under "Couldn't check".

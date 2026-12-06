@@ -187,6 +187,23 @@ class Rule(unittest.TestCase):
         self.assertNotIn(FEE, kept)
         self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2, 3]), txs, MINT, KINDS, TOTAL))
 
+    def test_an_unknown_program_owner_buying_isnt_the_migration(self):
+        # an owner missing from kinds (read as a program) buys 2% at +1; the curve doesn't empty, so the run goes on
+        txs = [create(0.0), buy("Unknown111111111111111111111111111111111111", 0.02, 1.0), buy(A, 0.02, 0.98),
+               buy(B, 0.02, 0.96), buy(C, 0.02, 0.94, tip=True)]
+        self.assertFalse(sa.migrates(txs[1], MINT, KINDS))
+        found = sa.detect(rows_for(txs, range(5)), txs, MINT, KINDS, TOTAL)
+        self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
+        self.assertEqual(found["txs"], 5)
+
+    def test_coin_moving_into_a_known_pool_is_the_migration(self):
+        # the curve sends part of its coin to the pool without emptying: a migration only because the pool is known
+        move = tx([(CURVE, "CurveAta", ui(0.9), ui(0.1)), (POOL, "PoolAta", None, ui(0.8))], payer=A)
+        self.assertFalse(sa.migrates(move, MINT, KINDS))
+        self.assertTrue(sa.migrates(move, MINT, KINDS, pools={POOL}))
+        txs = [create(0.0), buy(A, 0.02, 1.0), move, buy(B, 0.02, 0.1), buy(C, 0.02, 0.08, tip=True)]
+        self.assertEqual(len(sa.creation_run(rows_for(txs, range(5)), txs, MINT, KINDS, pools={POOL})), 2)
+
     def test_token_2022_transfer_fee_doesnt_inflate_the_share(self):
         # the curve sends 3% each; a 1% transfer fee is withheld, so each buyer receives 2.97%
         txs = [create(0.0), buy(A, 0.03, 1.0, received=0.0297), buy(B, 0.03, 0.97, received=0.0297),

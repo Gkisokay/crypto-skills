@@ -4,7 +4,7 @@ right after it in the creation slot, when that run pays a Jito tip.
 Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
 on, in the creation slot, with a SOL transfer to a Jito tip account in its first 5 transactions (a bundle's most), is
 read as likely one bundle with the create; only those 5 count. The creator (the create's fee payer) isn't one of the
-wallets: its buy inside the create is reported on its own. The coin's migration (the curve's coin moving into an AMM pool) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+wallets: its buy inside the create is reported on its own. The coin's migration (the curve's coin moving into a known pool, or a program-owned sender emptying into another) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
 pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
 thresholds as the EVM check (atomic_bundle.py).
 """
@@ -72,14 +72,22 @@ def _net(tx, mint):
     return {w: d.get(w, 0.0) - minted.get(w, 0.0) for w in set(d) | set(minted) if w}
 
 
-def migrates(tx, mint, kinds):
-    """True when the coin moves mostly from program-owned accounts to other program-owned accounts (a curve's coin into
-    an AMM pool when it graduates): not a buy, and the end of the creation run."""
+def migrates(tx, mint, kinds, pools=()):
+    """True when the coin moves mostly from program-owned accounts to other program-owned accounts and either goes into a
+    known pool or empties the sender (a curve's coin into an AMM pool when it graduates): not a buy, and the end of the
+    creation run. pools: the coin's known pool owners."""
     net = _net(tx, mint)
     prog_out = sum(-x for w, x in net.items() if kinds.get(w, "program") != "person" and x < 0)
     prog_in = sum(x for w, x in net.items() if kinds.get(w, "program") != "person" and x > 0)
     people_in = sum(x for w, x in net.items() if kinds.get(w, "program") == "person" and x > 0)
-    return prog_out > 0 and prog_in > people_in
+    if not (prog_out > 0 and prog_in > people_in):
+        return False
+    held = collections.Counter()
+    for b in tx["meta"].get("postTokenBalances") or []:
+        if b.get("mint") == mint and b.get("owner"):
+            held[b["owner"]] += float(b["uiTokenAmount"]["amount"])
+    emptied = any(x < 0 and kinds.get(w, "program") != "person" and held[w] == 0 for w, x in net.items())
+    return emptied or any(net.get(p, 0.0) > 0 for p in pools)
 
 
 def run_buys(run, mint, kinds):
@@ -103,7 +111,7 @@ def run_buys(run, mint, kinds):
     return kept
 
 
-def creation_run(rows, txs, mint, kinds):
+def creation_run(rows, txs, mint, kinds, pools=()):
     """The create transaction (rows[0]) and the transactions at the next consecutive indices in its slot, up to the
     coin's migration. rows: signature rows with slot and transactionIndex, in the same order as txs."""
     slot0, i = rows[0]["slot"], rows[0]["transactionIndex"]
@@ -111,16 +119,16 @@ def creation_run(rows, txs, mint, kinds):
         raise ValueError("no transaction index")
     by_index = {r["transactionIndex"]: tx for r, tx in zip(rows, txs) if r["slot"] == slot0}
     run = []
-    while i in by_index and not (run and migrates(by_index[i], mint, kinds)):
+    while i in by_index and not (run and migrates(by_index[i], mint, kinds, pools)):
         run.append(by_index[i])
         i += 1
     return run
 
 
-def detect(rows, txs, mint, kinds, total):
+def detect(rows, txs, mint, kinds, total, pools=()):
     """The bundle in the first BUNDLE_MAX_TXS transactions of the creation run, or None. The creator never counts
     toward the wallets; creator_share is its buy inside the create transaction."""
-    run = creation_run(rows, txs, mint, kinds)[:BUNDLE_MAX_TXS]
+    run = creation_run(rows, txs, mint, kinds, pools)[:BUNDLE_MAX_TXS]
     if not total or not any(tipped(tx) for tx in run):
         return None
     # a bundle pays one tip: buys tipped by different signers are separate bundles (snipers), not the create's
@@ -136,11 +144,11 @@ def detect(rows, txs, mint, kinds, total):
             "creator_share": run_buys(run[:1], mint, kinds).get(creator, 0.0) / total}
 
 
-def tipped_take(rows, txs, mint, kinds, total):
+def tipped_take(rows, txs, mint, kinds, total, pools=()):
     """When the creation run isn't a bundle: the wallets that bought in its tipped transactions, when they took the EVM
     thresholds' total (each 0.25%+, 5%+ in all), or None. An unreadable run is None; check() says it couldn't check."""
     try:
-        run = creation_run(rows, txs, mint, kinds)
+        run = creation_run(rows, txs, mint, kinds, pools)
         positions = [k for k, tx in enumerate(run) if tipped(tx)]
         kept = run_buys([run[k] for k in positions], mint, kinds)
         creator = solana_check.fee_payer(run[0]) if run else None
@@ -180,11 +188,11 @@ def name_take(lines, wallet_sets, take):
     return lines, take_text(take)
 
 
-def check(rows, txs, mint, kinds, total):
+def check(rows, txs, mint, kinds, total, pools=()):
     """(bundle or None, cant_check lines): rows without transaction indices or a malformed creation run is a
     couldn't-check line, and the rest of the report stands."""
     try:
-        return detect(rows, txs, mint, kinds, total), []
+        return detect(rows, txs, mint, kinds, total, pools), []
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         return None, [CANT_CHECK]
 

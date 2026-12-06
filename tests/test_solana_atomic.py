@@ -376,6 +376,16 @@ class CouldntCheck(unittest.TestCase):
                          (None, [sa.CANT_CHECK]))
         self.assertIsNone(sa.tipped_take(rows_for(bundled_launch(), [10, 11, 12, 13]), txs, MINT, KINDS, TOTAL))
 
+    def test_missing_sol_balances_say_so(self):
+        for field in ("preBalances", "postBalances"):
+            for broken in ({field: None}, {}):
+                txs = bundled_launch()
+                meta = {k: v for k, v in txs[0]["meta"].items() if k != field}
+                txs[0]["meta"] = dict(meta, **broken)
+                rows = rows_for(bundled_launch(), [10, 11, 12, 13])
+                self.assertEqual(sa.check(rows, txs, MINT, KINDS, TOTAL), (None, [sa.CANT_CHECK]), (field, broken))
+                self.assertIsNone(sa.tipped_take(rows, txs, MINT, KINDS, TOTAL))
+
     def test_coding_errors_raise(self):
         txs = bundled_launch()
         rows = rows_for(txs, [10, 11, 12, 13])

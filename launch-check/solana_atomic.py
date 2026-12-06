@@ -36,7 +36,9 @@ def _keys(tx):
 def tipped(tx):
     """True when the transaction raised the SOL balance of a Jito tip account."""
     meta = tx["meta"]
-    pre, post = meta["preBalances"], meta["postBalances"]
+    pre, post = meta.get("preBalances"), meta.get("postBalances")
+    if not isinstance(pre, list) or not isinstance(post, list):
+        raise ValueError("missing SOL balances")
     return any(k in TIP_ACCOUNTS and post[i] > pre[i] for i, k in enumerate(_keys(tx)) if i < len(pre) and i < len(post))
 
 

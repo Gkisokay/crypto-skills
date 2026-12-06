@@ -118,7 +118,7 @@ def run_buys(run, mint, kinds):
         for w, x in people.items():
             if x < 0 and w in kept:
                 kept[w] = max(kept[w] + x, 0.0)
-    return kept
+    return collections.Counter({w: v for w, v in kept.items() if v > 0})
 
 
 def creation_run(rows, txs, mint, kinds, pools=()):

@@ -199,6 +199,12 @@ class Rule(unittest.TestCase):
         self.assertAlmostEqual(kept[A], ui(0.09))
         self.assertEqual(sorted(w for w, v in kept.items() if v > 0), [A, B])
 
+    def test_a_wallet_to_wallet_transfer_isnt_a_buy(self):
+        send = tx([(A, "BuyerAAta", ui(0.02), 0.0), (B, "BuyerBAta", None, ui(0.02))], tip=True, payer=A)
+        self.assertNotIn(B, sa.run_buys([send], MINT, KINDS))
+        sell_out = tx([(A, "BuyerAAta", ui(0.02), 0.0), (CURVE, "CurveAta", ui(0.9), ui(0.92))], payer=A)
+        self.assertNotIn(A, sa.run_buys([buy(A, 0.02, 0.92), sell_out], MINT, KINDS))
+
     def test_curve_pool_and_fee_accounts_arent_buyers(self):
         migrate = tx([(CURVE, "CurveAta", ui(0.99), 0.0), (POOL, "PoolAta", None, ui(0.98)), (FEE, "FeeAta", None, ui(0.01))],
                      payer=A)

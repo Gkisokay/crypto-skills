@@ -87,7 +87,7 @@ class RealChain(unittest.TestCase):
         self.assertAlmostEqual(found["handed_share"], 0.2461, places=4)
         self.assertAlmostEqual(found["held_now"], 0.0921, places=4)
         self.assertEqual(pw.flag_text(found),
-                         "Pool wash handoff: 15 sells handed 24.6% of supply to 15 other wallets in the same "
+                         "Same-transaction handoff: 15 sells handed 24.6% of supply to 15 other wallets in the same "
                          "transaction within 17 s of launch; those wallets hold 9.2% now.")
 
     def test_the_flag_maps_to_its_code_and_bundle_tier(self):
@@ -161,14 +161,14 @@ class Rules(unittest.TestCase):
     def test_counts_are_exact_when_every_sell_was_read(self):
         found, _ = run(self.world([0.015, 0.016]))
         self.assertEqual((found["candidates"], found["candidates_read"], found["read_all"]), (2, 2, True))
-        self.assertEqual(pw.flag_text(found), "Pool wash handoff: 2 sells handed 3.1% of supply to 2 other wallets in "
+        self.assertEqual(pw.flag_text(found), "Same-transaction handoff: 2 sells handed 3.1% of supply to 2 other wallets in "
                                               "the same transaction within 2 s of launch; those wallets hold 3.1% now.")
 
     def test_handoffs_in_the_opening_block_say_so(self):
         d = self.world([0.015, 0.016])
         for log in d["logs"]:
             log["blockNumber"] = hex(self.T0)
-        self.assertEqual(pw.flag_text(run(d)[0]), "Pool wash handoff: 2 sells handed 3.1% of supply to 2 other wallets "
+        self.assertEqual(pw.flag_text(run(d)[0]), "Same-transaction handoff: 2 sells handed 3.1% of supply to 2 other wallets "
                                                    "in the same transaction in the opening block; those wallets hold "
                                                    "3.1% now.")
 
@@ -177,7 +177,7 @@ class Rules(unittest.TestCase):
         found, cant = run(self.world([0.02, 0.02] + [0.004] * 60))
         self.assertIsNone(cant)
         self.assertEqual((found["candidates"], found["candidates_read"], found["read_all"]), (62, 50, False))
-        self.assertEqual(pw.flag_text(found), "Pool wash handoff: at least 50 sells handed at least 23.2% of supply to "
+        self.assertEqual(pw.flag_text(found), "Same-transaction handoff: at least 50 sells handed at least 23.2% of supply to "
                                               "at least 50 other wallets in the same transaction within 300 s of "
                                               "launch; those wallets hold at least 23.2% now.")
 
@@ -225,7 +225,7 @@ class Rules(unittest.TestCase):
     def test_a_receiver_whose_code_cant_be_read_is_not_counted_and_said(self):
         d = self.world([0.015, 0.016])
         d["codes"]["0x" + "82" * 20] = None
-        self.assertEqual(run(d), (None, "Pool wash handoff: couldn't read 1 receiving wallet, so it wasn't counted."))
+        self.assertEqual(run(d), (None, "Same-transaction handoff: couldn't read 1 receiving wallet, so it wasn't counted."))
 
     def test_shares_summed_over_relay_loops_never_pass_all_of_supply(self):
         # the same coin passed A -> pool -> B, B -> pool -> C ... counts in every tx it moves through
@@ -239,13 +239,13 @@ class Rules(unittest.TestCase):
         d["codes"]["0x" + "83" * 20] = None
         found, cant = run(d)
         self.assertEqual((found["pairs"], cant), (2, None))
-        self.assertTrue(pw.flag_text(found).startswith("Pool wash handoff: at least 2 sells handed at least 3.1% "),
+        self.assertTrue(pw.flag_text(found).startswith("Same-transaction handoff: at least 2 sells handed at least 3.1% "),
                         pw.flag_text(found))
 
     def test_one_large_unread_receiver_is_said(self):
         d = self.world([0.025])
         d["codes"]["0x" + "81" * 20] = None
-        self.assertEqual(run(d), (None, "Pool wash handoff: couldn't read 1 receiving wallet, so it wasn't counted."))
+        self.assertEqual(run(d), (None, "Same-transaction handoff: couldn't read 1 receiving wallet, so it wasn't counted."))
 
     def test_unread_receivers_that_change_nothing_are_not_said(self):
         d = self.world([0.005])
@@ -255,7 +255,7 @@ class Rules(unittest.TestCase):
     def test_a_sell_whose_sender_cant_be_read_is_not_counted_and_said(self):
         d = self.world([0.015, 0.016])
         d["tx"]["0x" + f"{2:064x}"] = None
-        self.assertEqual(run(d), (None, "Pool wash handoff: couldn't read 1 sell transaction, so it wasn't counted."))
+        self.assertEqual(run(d), (None, "Same-transaction handoff: couldn't read 1 sell transaction, so it wasn't counted."))
 
     def test_empty_and_zero_code_are_plain_wallets(self):
         for code in ("", "0x0"):
@@ -267,7 +267,7 @@ class Rules(unittest.TestCase):
     def test_budget_runs_out_says_so(self):
         found, cant = run(self.world([0.015, 0.016]), call_cap=1)
         self.assertIsNone(found)
-        self.assertEqual(cant, "Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s "
+        self.assertEqual(cant, "Same-transaction handoff: ran out of time or RPC calls before the sells in the first 300 s "
                                "were checked, so it wasn't checked.")
 
     def test_a_fired_flag_stands_when_the_holdings_read_runs_out_of_calls(self):
@@ -281,7 +281,7 @@ class Rules(unittest.TestCase):
         found, cant = run(d)
         self.assertIsNone(cant)
         self.assertEqual((found["pairs"], found["receivers"], found["held_now"]), (50, 100, None))
-        self.assertEqual(pw.flag_text(found), "Pool wash handoff: 50 sells handed 40.0% of supply to 100 other wallets "
+        self.assertEqual(pw.flag_text(found), "Same-transaction handoff: 50 sells handed 40.0% of supply to 100 other wallets "
                                               "in the same transaction within 50 s of launch.")
 
     def test_a_balance_that_cant_be_read_drops_the_holdings_clause(self):
@@ -356,7 +356,7 @@ class Rules(unittest.TestCase):
         # it sent a transaction (gas paid by someone else, or a funding this lookup can't see) and holds nothing now
         found, cant = self.receiver_funded(funded=False, sent={"0x" + "81" * 20: [self.T0 + 1_300]})
         self.assertEqual((found, cant), (None, pw.NOT_FOUND))
-        self.assertEqual(cant, "Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same "
+        self.assertEqual(cant, "Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the same "
                                "transaction, but who funded that wallet couldn't be found, so it wasn't checked.")
 
     def test_a_receiver_paid_inside_a_contract_call_says_so(self):
@@ -407,7 +407,7 @@ class Rules(unittest.TestCase):
         for cap in (pw.CALL_CAP, 5_000):  # whether or not the block scan it falls back to runs out of calls
             found, cant = pw.check(rpc, d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"],
                                    d["t0"], d["block_time"], creator=d["creator"], funder=funder, call_cap=cap)
-            self.assertEqual((found, cant), (None, "Pool wash handoff: a sell handed 2% of supply or more to another "
+            self.assertEqual((found, cant), (None, "Same-transaction handoff: a sell handed 2% of supply or more to another "
                                                    "wallet in the same transaction, but this RPC keeps no balance "
                                                    "history, so who funded that wallet wasn't checked."), cap)
 
@@ -445,20 +445,20 @@ class Wiring(unittest.TestCase):
         for streaming in (True, False):
             reads = []
             report = self.run_check(streaming=streaming, history=self.washed_history(), transfer_reads=reads)
-            text = ("Pool wash handoff: 2 sells handed 4.0% of supply to 2 other wallets in the same transaction "
+            text = ("Same-transaction handoff: 2 sells handed 4.0% of supply to 2 other wallets in the same transaction "
                     "within 3 s of launch; those wallets hold 4.0% now.")  # trading opens with the first wash
             self.assertIn(text, report["flags"], streaming)
             self.assertIn({"code": "POOL_WASH_HANDOFF", "text": text}, report["flag_codes"])
             self.assertEqual(report["launch"]["pool_wash"]["pairs"], 2)
             self.assertIn("pool_wash", report["timings"])
             self.assertEqual(reads, [(self.H.MINT_BLOCK, self.H.HEAD)], streaming)  # the main fetch is reused
-            self.assertFalse([x for x in report["cant_check"] if x.startswith("Pool wash")])
+            self.assertFalse([x for x in report["cant_check"] if x.startswith("Same-transaction handoff")])
 
     def test_the_window_starts_when_trading_opens_not_at_the_mint(self):
         # liquidity goes in 450 s after the mint (150 blocks of 3 s): a window from the mint would end before it
         for streaming in (True, False):
             report = self.run_check(streaming=streaming, history=self.washed_history(opens=150))
-            self.assertIn("Pool wash handoff: 2 sells handed 4.0% of supply to 2 other wallets in the same "
+            self.assertIn("Same-transaction handoff: 2 sells handed 4.0% of supply to 2 other wallets in the same "
                           "transaction within 3 s of launch; those wallets hold 4.0% now.", report["flags"], streaming)
 
     def test_a_trimmed_scan_reads_the_first_300_s_after_trading_opens_itself(self):
@@ -472,7 +472,7 @@ class Wiring(unittest.TestCase):
     def test_a_scan_that_stopped_early_doesnt_know_when_trading_opened_and_says_so(self):
         report = self.run_check(streaming=True, history=self.washed_history(), replay_cap=2)
         self.assertNotIn("pool_wash", report["launch"])
-        self.assertIn("Pool wash handoff: couldn't tell when trading opened, so it wasn't checked.",
+        self.assertIn("Same-transaction handoff: couldn't tell when trading opened, so it wasn't checked.",
                       report["cant_check"])
 
     def test_liquidity_added_with_buys_in_one_transaction_is_not_a_sell(self):
@@ -489,14 +489,14 @@ class Wiring(unittest.TestCase):
             with linked:
                 report = self.run_check(streaming=streaming, history=history)
             self.assertNotIn("pool_wash", report["launch"], streaming)
-            self.assertFalse([x for x in report["flags"] + report["cant_check"] if x.startswith("Pool wash")])
+            self.assertFalse([x for x in report["flags"] + report["cant_check"] if x.startswith("Same-transaction handoff")])
 
     def test_an_ordinary_launch_is_quiet(self):
         for streaming in (True, False):
             report = self.run_check(streaming=streaming)
             self.assertNotIn("pool_wash", report["launch"])
             self.assertNotIn("POOL_WASH_HANDOFF", [c["code"] for c in report["flag_codes"]])
-            self.assertFalse([x for x in report["cant_check"] if x.startswith("Pool wash")])
+            self.assertFalse([x for x in report["cant_check"] if x.startswith("Same-transaction handoff")])
 
     def test_an_rpc_error_is_said_and_the_report_stands(self):
         for streaming in (True, False):
@@ -506,7 +506,7 @@ class Wiring(unittest.TestCase):
                           AttributeError("'list' object has no attribute 'lower'")):
                 with mock.patch.object(cc.pool_wash, "check", side_effect=error):
                     report = self.run_check(streaming=streaming, history=self.washed_history())
-                self.assertIn("Pool wash handoff: couldn't read the first 300 s of trades, so it wasn't checked.",
+                self.assertIn("Same-transaction handoff: couldn't read the first 300 s of trades, so it wasn't checked.",
                               report["cant_check"])
                 self.assertNotIn("pool_wash", report["launch"])
                 self.assertEqual(report["launch"]["early_buyers"], 6)

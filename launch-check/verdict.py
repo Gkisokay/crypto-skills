@@ -22,7 +22,7 @@ RULES = [
          "selling can fail or be blocked"),
     Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:", 3,
          "a crowd of wallets took a large share inside the launch transaction itself"),
-    Rule("POOL_WASH_HANDOFF", r"^pool wash handoff:", 3,
+    Rule("POOL_WASH_HANDOFF", r"^same-transaction handoff:", 3,
          "launch wallets sold into the pool and handed the coin to other wallets in the same transaction"),
     Rule("CREATOR_CLUSTER_SELLING", r"^creator-linked wallets:", 3,
          "wallets paid by the creator's side took or hold a large share"),

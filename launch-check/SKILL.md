@@ -102,14 +102,17 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   later holder snapshots miss them. Only tokens that left a swap source count, so a premine or team allocation doesn't
   fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
-- **Pool wash handoff (EVM only):** in the first 300 s after trading opens, a wallet sells into the pool and, in a
-  transaction it sent itself, the pool hands the coin to a different plain wallet. Two or more of these handing 3%+ of
+- **Same-transaction handoff (EVM only; flag ID POOL_WASH_HANDOFF, a historical name):** in the first 300 s after
+  trading opens, a wallet sells into the pool and, in a transaction it sent itself, the pool hands the coin to a
+  different plain wallet. Two or more of these handing 3%+ of
   supply, or one of 2%+ to a wallet sharing a funder with the seller or creator, fire. The transaction that seeds the
   pool isn't a sell. Known limits: a wash sent through someone else's transaction (a relayer, a smart-account bundle)
   isn't counted; a receiving wallet whose code can't be read isn't counted; on a busy launch the sells are read
   largest first until the outcome is settled, and then the flag says "at least" and gives the 300 s window, not how
   soon. A funder that can't be found (a wallet swept of its gas, a failed balance search) is said, not read as none;
-  holdings that can't be read are left out of the flag.
+  holdings that can't be read are left out of the flag. When the full transfer history was too long to replay, the
+  window is read again from the mint, capped like any log read: a launch with more transfers than that cap before the
+  window ends says it couldn't read the first 300 s.
 - **Creator-linked wallets (EVM only):** plain wallets the creator or its funder paid at least 0.001 of the native
   coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
   launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL

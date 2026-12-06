@@ -30,15 +30,15 @@ CHUNK = 50  # candidates read at a time, largest first
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 ZERO = "0x" + "0" * 40
 DEAD = "0x000000000000000000000000000000000000dead"
-CANT = ("Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s were checked, so it "
-        "wasn't checked.")
+CANT = ("Same-transaction handoff: ran out of time or RPC calls before the sells in the first 300 s were checked, "
+        "so it wasn't checked.")
 
-UNREAD = "Pool wash handoff: couldn't read the first 300 s of trades, so it wasn't checked."
-NO_OPEN = "Pool wash handoff: couldn't tell when trading opened, so it wasn't checked."
-NO_HISTORY = ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same transaction, but "
-              "this RPC keeps no balance history, so who funded that wallet wasn't checked.")
-NOT_FOUND = ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same transaction, but "
-             "who funded that wallet couldn't be found, so it wasn't checked.")
+UNREAD = "Same-transaction handoff: couldn't read the first 300 s of trades, so it wasn't checked."
+NO_OPEN = "Same-transaction handoff: couldn't tell when trading opened, so it wasn't checked."
+NO_HISTORY = ("Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the same transaction, "
+              "but this RPC keeps no balance history, so who funded that wallet wasn't checked.")
+NOT_FOUND = ("Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the same transaction, "
+             "but who funded that wallet couldn't be found, so it wasn't checked.")
 
 
 class NoBalanceHistory(Exception):
@@ -154,7 +154,8 @@ def _unread_line(pairs, loose, unread, supply):
     if not could or not parts:
         return None
     one = unread["receivers"] + unread["senders"] == 1
-    return f"Pool wash handoff: couldn't read {' and '.join(parts)}, so {'it was' if one else 'they were'}n't counted."
+    return (f"Same-transaction handoff: couldn't read {' and '.join(parts)}, so "
+            f"{'it was' if one else 'they were'}n't counted.")
 
 
 def _open(pairs, rest, supply):
@@ -215,8 +216,8 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
             if not large:
                 return None, unread
             if funder is None:
-                return None, ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same "
-                              "transaction, but who funded that wallet wasn't checked.")
+                return None, ("Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the "
+                              "same transaction, but who funded that wallet wasn't checked.")
             seen = []
             try:
                 for p in large:
@@ -253,8 +254,8 @@ def flag_text(found):
     seconds = found["seconds"] if found["read_all"] else WINDOW_S
     when = "in the opening block" if seconds == 0 else f"within {seconds} s of launch"
     funder = "; a receiving wallet shares a funder with the seller or creator" if found["shared_funder"] else ""
-    return (f"Pool wash handoff: {floor}{found['pairs']} {sells} handed {floor}{found['handed_share']:.1%} of supply "
-            f"to {floor}{found['receivers']} other {wallets} in the same transaction {when}"
+    return (f"Same-transaction handoff: {floor}{found['pairs']} {sells} handed {floor}{found['handed_share']:.1%} of "
+            f"supply to {floor}{found['receivers']} other {wallets} in the same transaction {when}"
             f"{funder}{_held(found, floor)}.")
 
 

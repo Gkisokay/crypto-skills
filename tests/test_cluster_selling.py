@@ -280,8 +280,10 @@ class Rules(unittest.TestCase):
         balances[team] = int(0.10 * SUPPLY)
         found = cs.assess(dict.fromkeys(wallets + [team], 1), t, balances, SUPPLY, set())
         self.assertTrue(found["fires"])
+        text = cs.flag_text(found)
+        self.assertTrue(text.startswith(f"{cs.LABEL}: 3 linked wallets "), text)
         self.assertIn("took 6.0% of supply net of their sells and sold 33% of their take; they hold 6.0% now; 1 more "
-                      "linked wallet holds 10.0% it got directly. ", cs.flag_text(found))
+                      "linked wallet holds 10.0% it got directly. ", text)
 
     def test_selling_more_than_they_bought_is_a_share_of_supply(self):
         wallets = [addr(0x800 + i) for i in range(3)]

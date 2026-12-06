@@ -146,6 +146,7 @@ def assess(funded, trades, balances, supply, early_buyers):
     recent = [w for w in linked if stats[w][4]]
     found = {
         "wallets": len(linked),
+        "market_wallets": len(market),
         "paid_after": len(touched) - len(linked),
         "net": sum(max(s[1] - s[3], 0) for s in stats.values()) / supply,
         "bought": sum(s[1] for s in stats.values()) / supply,
@@ -164,7 +165,7 @@ def assess(funded, trades, balances, supply, early_buyers):
                    "last_block": max((s[6] for s in stats.values() if s[6] is not None), default=None)},
         "linked_wallets": sorted(linked),
     }
-    found["fires"] = len(market) >= MIN_WALLETS and max(found["net"], found["held"]) >= MIN_SHARE
+    found["fires"] = found["market_wallets"] >= MIN_WALLETS and max(found["net"], found["held"]) >= MIN_SHARE
     return found
 
 
@@ -188,7 +189,7 @@ def _pct(value, places):
 
 def flag_text(found, last_sell_age_s=None, sell_span_s=None):
     """Measured facts only, and one soft judgment at the end. A selling clause appears only when they sold."""
-    parts = [f"{LABEL}: {_count(found['wallets'], 'linked wallet')} (paid by the creator or its funder before they "
+    parts = [f"{LABEL}: {_count(found['market_wallets'], 'linked wallet')} (paid by the creator or its funder before they "
              "first got the coin)"]
     if found["net"] >= MIN_SHARE:
         parts.append(f" took {_pct(found['net'], 1)} of supply "
@@ -216,7 +217,7 @@ def flag_text(found, last_sell_age_s=None, sell_span_s=None):
                      f"over {_count(recent['sells'], 'sell')}" if recent["sells"] else ". No sells in the last 24 h")
         if last_sell_age_s is not None:
             parts.append(f"; last sell {_age(last_sell_age_s)} ago")
-    crowd = "many" if found["wallets"] >= 10 else "several"
+    crowd = "many" if found["market_wallets"] >= 10 else "several"
     parts.append(f". This looks like one operator spreading supply over {crowd} wallets.")
     return "".join(parts)
 

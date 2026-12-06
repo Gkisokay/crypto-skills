@@ -109,8 +109,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   (bought minus sold, per wallet) is 5%+ of supply between them or who hold 5%+ now; gross buys and sells, one-way
   sellers, any group parked just under 1% each and the last 24 hours of selling are context. A sell routed through an
   aggregator contract in the same transaction is the wallet's sell. Say it looks like one operator, with the numbers;
-  it isn't proof. Known limits: payers with more than 500 transactions, contracts and labeled infrastructure aren't
-  traced; wallets paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one
+  it isn't proof. Known limits: payers with more than 500 transactions, contracts and known routers aren't traced;
+  wallets paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one
   hop further out are missed; a linked wallet adding or removing pool liquidity counts as a sell or buy; a team that
   only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
   the same; a dust transfer sent before the payment makes a wallet look paid after it had the coin (zero-amount

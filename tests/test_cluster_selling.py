@@ -417,12 +417,6 @@ class Wiring(unittest.TestCase):
         self.assertEqual(result["flag_codes"][result["flags"].index("Creator-linked wallets: 3 wallets test.")]["code"],
                          "CREATOR_CLUSTER_SELLING")
 
-    def test_check_passes_the_replay_sources_and_recent_block_to_finish(self):
-        import inspect
-        source = inspect.getsource(cc._check)
-        self.assertTrue("trade_sources=trade_sources" in source)
-        self.assertTrue("recent_from_block=recent_from_block" in source)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1523,6 +1523,43 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertIsNone(holder_calls[0][0])
         self.assertIsNone(holder_calls[0][1])
 
+    def test_cluster_trades_match_streaming_on_the_full_history_path(self):
+        import cluster_selling
+        import contract_traps
+
+        manager, router = cc.V4_POOL_MANAGERS["base"], contract_traps.ROUTER_BY_CHAIN["base"]
+        from_pool, from_manager, from_router, from_creator, from_funder = ("0x" + f"{v:02x}" * 20
+                                                                           for v in range(0xe1, 0xe6))
+        rows = [(cc.ZERO, self.CREATOR, 1_000, self.MINT_BLOCK), (self.CREATOR, self.POOL, 600, self.MINT_BLOCK + 1),
+                (self.CREATOR, manager, 100, self.MINT_BLOCK + 2), (self.CREATOR, router, 100, self.MINT_BLOCK + 3),
+                (self.POOL, from_pool, 10, self.MINT_BLOCK + 10), (manager, from_manager, 20, self.MINT_BLOCK + 11),
+                (router, from_router, 30, self.MINT_BLOCK + 12), (self.CREATOR, from_creator, 40, self.MINT_BLOCK + 13),
+                (self.CREATOR, self.FUNDER, 50, self.MINT_BLOCK + 14),
+                (self.FUNDER, from_funder, 50, self.MINT_BLOCK + 15),
+                (from_pool, self.POOL, 4, 190_000)]
+        history = [self.transfer(frm, to, raw, block, "0x" + f"{60 + i:064x}")
+                   for i, (frm, to, raw, block) in enumerate(rows)]
+        seen = {}
+
+        def stage(cc_, rpc, r, head, supply_raw, balances, trades, clock=None):
+            seen[streaming] = trades
+            r["cluster_selling"] = {"cant_check": [], "notes": []}
+            return r["cluster_selling"]
+
+        with mock.patch.object(cluster_selling, "add_evm_cluster_selling", side_effect=stage):
+            for streaming in (True, False):
+                self.run_check(0, streaming=streaming, history=history)
+        streamed, full = seen[True], seen[False]
+        self.assertEqual(full.recent_from_block, self.HEAD - 86_400 // 3)
+        self.assertEqual(full.recent_from_block, streamed.recent_from_block)
+        self.assertEqual(full.sources, streamed.sources)
+        self.assertEqual(full.rows, streamed.rows)
+        self.assertEqual(full.rows[from_pool], [1, 10, 1, 4, 1, 4, 190_000])
+        self.assertEqual(full.rows[from_manager][:2], [1, 20])
+        self.assertEqual(full.rows[from_router][:2], [1, 30])
+        for wallet in (from_creator, from_funder, self.FUNDER):
+            self.assertNotIn(wallet, full.rows)
+
     def test_recent_retention_uses_current_not_launch_era_block_time(self):
         seen = []
         original = cc.TransferReplay

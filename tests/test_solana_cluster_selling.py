@@ -90,6 +90,19 @@ class Chain:
                         balances=[(wallet, ata(wallet), held, held + amount),
                                   (pool, "pool-vault", pool_held, pool_held - amount)])
 
+    def fund_and_buy(self, ts, payer, wallet, lamports, amount):
+        """One transaction: the payer sends the wallet SOL and the wallet, co-signing, buys amount from the curve."""
+        held, pool_held = self.holdings.get(wallet, 0.0), self.holdings.get(CURVE, SUPPLY)
+        self.holdings[wallet], self.holdings[CURVE] = held + amount, pool_held - amount
+        tx = self._tx(ts, SLOT0 + ts - T0, payer, [
+            {"programId": sc.SYSTEM, "program": "system",
+             "parsed": {"type": "transfer", "info": {"source": payer, "destination": wallet, "lamports": lamports}}},
+            {"programId": PUMP_PROGRAM, "data": "x"}],
+            keys=[wallet], balances=[(wallet, ata(wallet), held, held + amount),
+                                     (CURVE, "pool-vault", pool_held, pool_held - amount)])
+        tx["transaction"]["message"]["accountKeys"][1]["signer"] = True
+        return tx
+
     def send_coin(self, ts, src, dst, amount):
         a, b = self.holdings.get(src, 0.0), self.holdings.get(dst, 0.0)
         self.holdings[src], self.holdings[dst] = a - amount, b + amount
@@ -192,6 +205,25 @@ class SyntheticLaunches(unittest.TestCase):
         # pump.fun creator rewards, fees, tips inside swaps and migrations all ride on another program's call
         chain = Chain()
         farm(chain, extra_program=PUMP_PROGRAM)
+        _r, result, _ = run(chain)
+        self.assertEqual((result["funded"], result["fires"]), (0, False))
+
+    def test_funding_and_buying_in_one_transaction_fires(self):
+        chain = Chain()
+        chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        for kid in KIDS:
+            chain.fund_and_buy(T0, FUNDER, kid, 40_000_000, 30_000_000.0)
+        _r, result, _ = run(chain)
+        self.assertEqual((result["funded"], result["wallets"], result["fires"]), (4, 4, True))
+
+    def test_a_co_signer_paid_inside_a_program_call_that_buys_nothing_isnt_funding(self):
+        # like a create transaction that pays a co-signer: SOL moves inside a pump call, but the receiver buys nothing
+        chain = Chain()
+        chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        for kid in KIDS:
+            tx = chain.fund_and_buy(T0 - 200, FUNDER, kid, 40_000_000, 0.0)
+            tx["meta"]["preTokenBalances"], tx["meta"]["postTokenBalances"] = [], []
+            chain.trade(T0, kid, 30_000_000.0)
         _r, result, _ = run(chain)
         self.assertEqual((result["funded"], result["fires"]), (0, False))
 

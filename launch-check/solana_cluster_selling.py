@@ -5,8 +5,8 @@ Trace: the creator and its funder (the payer of the creator's first transaction)
 MAX_ROOT_WINDOW_TXS transactions inside the window is not traced: serial deployers are busy for life, so the cap counts
 the window, not the wallet's whole history. A send counts when it is a System-program transfer of MIN_LAMPORTS or more
 from the root, in a transaction that calls nothing but the System, Compute Budget and Memo programs (so pump.fun
-creator rewards, fees, tips inside swaps and migrations drop out), to an on-curve wallet that is empty or
-System-owned. Each paid wallet's trades come from the history of its associated token account for the mint, counted by
+creator rewards, fees, tips inside swaps and migrations drop out) or in which the receiver co-signs and buys the coin
+(fund-and-buy in one transaction), to an on-curve wallet that is empty or System-owned. Each paid wallet's trades come from the history of its associated token account for the mint, counted by
 owner: a buy is the wallet gaining coin while an off-curve owner (a curve, pool or route) loses it; a sell is the
 reverse. Every read is charged against a CREDIT_CAP-credit Helius budget; when it runs out the check says so.
 """
@@ -79,20 +79,41 @@ def _is_program(address):
         return False
 
 
-def plain_sends(txs, root):
-    """SOL the root sent in plain transfer transactions: rows of to, value (lamports), ts and block ((slot, index))."""
+def _signers(tx):
+    keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
+    return {k.get("pubkey") for k in keys if isinstance(k, dict) and k.get("signer")}
+
+
+def _buys(deltas, wallet):
+    """The wallet gained coin while an off-curve owner (a curve, pool or route) lost some."""
+    return deltas.get(wallet, 0.0) > 0 and any(v < 0 for o, v in deltas.items() if o != wallet and _is_program(o))
+
+
+def plain_sends(txs, root, mint=None):
+    """SOL the root sent: rows of to, value (lamports), ts and block ((slot, index)). A transfer counts in a
+    transaction that calls only plain programs, or, in one that calls others, when its receiver signs that transaction
+    and buys the coin in it (fund-and-buy in one go; pump.fun rewards and fees have no such receiver)."""
     rows = []
     for tx in txs:
         instructions = _instructions(tx)
-        if any(i.get("programId") not in PLAIN_PROGRAMS for i in instructions):
-            continue
+        plain = all(i.get("programId") in PLAIN_PROGRAMS for i in instructions)
+        signers = deltas = None
         for i in instructions:
             parsed = i.get("parsed") if isinstance(i.get("parsed"), dict) else {}
             info = parsed.get("info") or {}
-            if (i.get("programId") == solana_check.SYSTEM and parsed.get("type") in ("transfer", "transferWithSeed")
-                    and info.get("source") == root and info.get("destination")):
-                rows.append({"to": info["destination"], "value": int(info.get("lamports") or 0),
-                             "ts": tx.get("blockTime") or 0, "block": _key(tx, -1)})
+            to = info.get("destination")
+            if not (i.get("programId") == solana_check.SYSTEM and parsed.get("type") == "transfer"
+                    and info.get("source") == root and to):
+                continue
+            if not plain:
+                if mint is None:
+                    continue
+                if signers is None:
+                    signers, deltas = _signers(tx), solana_check.owner_deltas(tx, mint)
+                if to not in signers or not _buys(deltas, to):
+                    continue
+            rows.append({"to": to, "value": int(info.get("lamports") or 0),
+                         "ts": tx.get("blockTime") or 0, "block": _key(tx, -1)})
     return rows
 
 
@@ -105,14 +126,13 @@ def wallet_trades(txs, wallet, mint, recent_from_ts):
         x = d.get(wallet, 0.0)
         if not x:
             continue
-        pools = [v for o, v in d.items() if o != wallet and _is_program(o)]
         ts = tx.get("blockTime") or 0
         if x > 0:
             first = first or _key(tx, LAST_INDEX)
-            if any(v < 0 for v in pools):
+            if _buys(d, wallet):
                 row[0] += 1
                 row[1] += x
-        elif any(v > 0 for v in pools):
+        elif any(v > 0 for o, v in d.items() if o != wallet and _is_program(o)):
             row[2] += 1
             row[3] += -x
             if ts >= recent_from_ts:
@@ -227,7 +247,7 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
                                        f"launch and 24 h after (over {MAX_ROOT_WINDOW_TXS}), so its sends weren't "
                                        "traced.")
                 continue
-            sent += plain_sends(txs, root)
+            sent += plain_sends(txs, root, mint)
             traced += 1
         if not traced:
             result["cant_check"].append(cluster_selling.NO_ROOT)

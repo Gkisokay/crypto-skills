@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import atomic_bundle
 import copycat
 import holder_patterns
 import snipers
@@ -747,6 +748,26 @@ def wallet_kind(code):
     if code.startswith("0xef0100"):
         return "person (7702)"
     return "contract"
+
+
+def atomic_launch_bundle(rpc, token, tx_hash, mint_tx, supply_raw, sources):
+    """ATOMIC_LAUNCH_BUNDLE read from the mint transaction's receipt (see atomic_bundle.py), or None. sources: known swap
+    sources; any address that logged a pool trade in the receipt is one too."""
+    logs = (rpc.call("eth_getTransactionReceipt", [tx_hash]) or {}).get("logs") or []
+    trades = set(POOL_TRADE) | {SWAP_V4}
+    sources = set(sources) | {l["address"].lower() for l in logs if (l.get("topics") or [None])[0] in trades}
+    held = sorted(atomic_bundle.large_receipts(token, logs, supply_raw, sources))
+    if len(held) < atomic_bundle.MIN_RECIPIENTS:
+        return None
+    kinds = {}
+    for a, code in zip(held, rpc.batch([("eth_getCode", [a, "latest"]) for a in held])):
+        kind = wallet_kind(code)
+        kinds[a] = kind if kind != "contract" else (len(code) - 2) // 2
+    found = atomic_bundle.detect(token, logs, mint_tx, kinds, supply_raw, sources)
+    if found:
+        now = rpc.batch([("eth_call", [{"to": token, "data": "0x70a08231" + word(a)}, "latest"]) for a in found["wallets"]])
+        found["held_now"] = sum(int(v or "0x0", 16) for v in now) / supply_raw
+    return found
 
 
 def real_fdv(price, total_supply, burned):
@@ -1855,7 +1876,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     try:
         dec = int(rpc.eth_call(addr, "0x313ce567"), 16)
         unit = 10 ** dec
-        total = int(rpc.eth_call(addr, "0x18160ddd"), 16) / unit
+        total_raw = int(rpc.eth_call(addr, "0x18160ddd"), 16)
+        total = total_raw / unit
     except (ValueError, Reverted):  # "0x" or a revert: there is no token contract at this address on this chain
         raise SystemExit(f"{addr} isn't a token contract on {chain}. Check the address and the chain.")
     if total <= 0:
@@ -1945,6 +1967,21 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     creator = mint_tx["from"].lower()
     r["launch"] = {"block": t0, "ts": t0_ts, "creator": creator, "block_time_s": round(bt, 3)}
     r["creator"] = creator
+    import contract_traps
+    # a buy is the coin leaving one of its pools, the v4 PoolManager or a known router; airdrops and wallet-to-wallet
+    # sends (and Transfer events a token emits from any address it likes) aren't
+    swap_from = set((m or {}).get("pairs") or []) | {a for a in (V4_POOL_MANAGERS.get(chain),
+                                                                 contract_traps.ROUTER_BY_CHAIN.get(chain)) if a}
+    launch_cant = []
+    try:
+        atomic = atomic_launch_bundle(rpc, addr, mint["transactionHash"], mint_tx, total_raw, swap_from)
+    # an RPC failure or a malformed receipt: the rest of the report still stands
+    except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        atomic = None
+        launch_cant.append("Atomic launch bundle: couldn't read the launch transaction, so it wasn't checked.")
+    if atomic:
+        r["launch"]["atomic_bundle"] = atomic
+        r.setdefault("extra_flags", []).append(atomic_bundle.flag_text(atomic))
     if automatic_old_age is not None:
         r["notes"].append(f"This coin is {automatic_old_age} days old. The launch, creator, funder and holder checks ran "
                           f"automatically because the coin is {automatic_old_age} days old; this takes minutes. The liquidity "
@@ -1957,11 +1994,6 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     if prestarted_out is not None:
         prestarted_out.append(prestarted)
     win = int(LAUNCH_WINDOW_S / bt)
-    import contract_traps
-    # a buy is the coin leaving one of its pools, the v4 PoolManager or a known router; airdrops and wallet-to-wallet
-    # sends (and Transfer events a token emits from any address it likes) aren't
-    swap_from = set((m or {}).get("pairs") or []) | {a for a in (V4_POOL_MANAGERS.get(chain),
-                                                                 contract_traps.ROUTER_BY_CHAIN.get(chain)) if a}
     timer.stage("transfer_log_fetch")
     streaming = getattr(type(rpc).logs, "__qualname__", "") == "Rpc.logs"
     transfer_replay = None
@@ -2150,7 +2182,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
                  lp_history=not old, timer=timer, launch_ts=t0_ts, run_creator_history=True,
                  run_serial=serial, deep=deep, early_callback=early_callback, prestarted=prestarted,
                  post_early_stage=funder_and_creator_context, replay_state=transfer_replay)
-    out["cant_check"] += [x for x in buyers_cant if x not in out["cant_check"]]
+    out["cant_check"] += [x for x in launch_cant + buyers_cant if x not in out["cant_check"]]
     return out
 
 

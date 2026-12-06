@@ -2122,6 +2122,8 @@ class AnyAge(unittest.TestCase):
                     return hex(t.HEAD)
                 if method == "eth_getTransactionByHash":
                     return {"from": t.MAKER}
+                if method == "eth_getTransactionReceipt":
+                    return {"logs": []}
                 raise AssertionError((method, params))
 
             def block_ts(self, n):
@@ -2594,6 +2596,8 @@ class SwapSourcedBuyers(unittest.TestCase):
                     return hex(t.HEAD)
                 if method == "eth_getTransactionByHash":
                     return {"from": t.MAKER}
+                if method == "eth_getTransactionReceipt":
+                    return {"logs": []}
                 raise AssertionError((method, params))
 
             def block_ts(self, n):

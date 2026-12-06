@@ -1,7 +1,8 @@
 """Block-by-time searches probe a fixed grid of blocks, so two runs minutes apart hit the same cached blocks.
 
 Each search keeps its old answer and its old window (no probe below its lower bound or past the head); only the
-probe blocks change: they are midpoints of a power-of-two-aligned bracket instead of midpoints of [lo, head].
+probe blocks change: they are midpoints of a power-of-two-aligned bracket instead of midpoints of [lo, head]. That
+holds while block timestamps never decrease (a missing block read as time 0 made either answer arbitrary).
 """
 import random
 import time
@@ -19,7 +20,7 @@ BT = 2.0
 
 
 def chain_ts(block):
-    return 1_000_000 + int(block * BT) - (block % 3 == 0)  # rising, uneven, with ties
+    return 1_000_000 + int(block // 3 * 3 * BT) + (block % 7 == 0)  # never falls; runs of equal timestamps
 
 
 def old_first_at_or_after(target, head, head_ts):
@@ -95,6 +96,14 @@ class SameAnswers(unittest.TestCase):
             others = [target - rnd.randint(0, 86_400) for _ in range(3)]
             self.assertEqual(serial_many([target] + others, head)[0],
                              {t: old_first_at_or_after(t, head, chain_ts(head)) for t in [target] + others})
+
+
+    def test_edges(self):
+        for head in (0, 1, 2, 1_000, 1_001):
+            for target in (chain_ts(head) + 10 ** 6, chain_ts(head), chain_ts(0) - 10 ** 6):  # floor == head included
+                ts = chain_ts(head)
+                self.assertEqual(serial_one(target, head)[0], old_first_at_or_after(target, head, ts), (head, target))
+                self.assertEqual(dump_one(target, head)[0], old_last_at_or_before(target, head, ts), (head, target))
 
 
 class FixedGrid(unittest.TestCase):

@@ -248,30 +248,30 @@ class Rule(unittest.TestCase):
 
 
 class Wording(unittest.TestCase):
-    def found(self, wallets=(CREATOR, A, B, C), held_now=0.01):
+    def found(self, wallets=(A, B, C), held_now=0.01):
         return {"recipients": len(wallets), "share": 0.07, "txs": 4, "wallets": sorted(wallets), "held_now": held_now}
 
-    SAME_SLOT = "Likely bundle: 4 wallets took 7.0% in the launch block; of the 4 profiled, 0 look like sniper bots (1,000+ txs) and 4 are fresh wallets made for this launch."
+    SAME_SLOT = "Likely bundle: 3 wallets took 7.0% in the launch block; of the 3 profiled, 0 look like sniper bots (1,000+ txs) and 3 are fresh wallets made for this launch."
 
     def test_flag_text_is_measured(self):
         text = sa.flag_text(self.found())
-        self.assertEqual(text, "Atomic launch bundle: 4 wallets took 7.0% of supply in the create transaction and the 3 "
+        self.assertEqual(text, "Atomic launch bundle: 3 wallets took 7.0% of supply in the create transaction and the 3 "
                                "right after it, in the creation slot, with a Jito tip; they hold 1.0% now.")
         self.assertEqual(verdict.flag_codes([text])[0]["code"], "ATOMIC_LAUNCH_BUNDLE")
 
     def test_same_wallets_fold_into_one_atomic_line(self):
-        suffix = " Of the 4 profiled, 0 are sniper bots (1,000+ txs) and 4 are fresh wallets made for this launch."
-        lines = sa.report_lines(self.found(), [CREATOR, A, B, C], self.SAME_SLOT, suffix)
+        suffix = " Of the 3 profiled, 0 are sniper bots (1,000+ txs) and 3 are fresh wallets made for this launch."
+        lines = sa.report_lines(self.found(), [A, B, C], self.SAME_SLOT, suffix)
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith("Atomic launch bundle: 4 wallets took 7.0%"), lines)
+        self.assertTrue(lines[0].startswith("Atomic launch bundle: 3 wallets took 7.0%"), lines)
         self.assertTrue(lines[0].endswith(suffix), lines)
         self.assertEqual([c["code"] for c in verdict.flag_codes(lines)], ["ATOMIC_LAUNCH_BUNDLE"])
 
     def test_same_slot_covering_more_wallets_keeps_both_without_repeating_numbers(self):
         same = "Likely bundle: 6 wallets took 12.0% in the launch block; of the 6 profiled, 0 look like sniper bots (1,000+ txs) and 6 are fresh wallets made for this launch."
-        lines = sa.report_lines(self.found(), [CREATOR, A, B, C, D, "Other"], same, "")
+        lines = sa.report_lines(self.found(), [A, B, C, D, "Other", "Other2"], same, "")
         self.assertEqual(lines[1], same)
-        self.assertEqual(lines[0], "Atomic launch bundle: 4 of the creation-slot buyers took 7.0% of supply in the create "
+        self.assertEqual(lines[0], "Atomic launch bundle: 3 of the creation-slot buyers took 7.0% of supply in the create "
                                    "transaction and the 3 right after it, with a Jito tip; they hold 1.0% now.")
         self.assertNotIn("12.0%", lines[0])
         self.assertNotIn(" 6 ", lines[0])
@@ -284,8 +284,8 @@ class Wording(unittest.TestCase):
         self.assertEqual(verdict.primary_flag(lines)["code"], "ATOMIC_LAUNCH_BUNDLE")
 
     def test_mostly_sniper_same_slot_line_is_never_folded_away(self):
-        same = "Snipers: 4 wallets took 7.0% in the launch block; 3 of the 4 profiled are sniper bots (1,000+ txs)."
-        suffix = " They are mostly sniper bots: 3 of the 4 profiled have 1,000+ txs."
+        same = "Snipers: 3 wallets took 7.0% in the launch block; 2 of the 3 profiled are sniper bots (1,000+ txs)."
+        suffix = " They are mostly sniper bots: 2 of the 3 profiled have 1,000+ txs."
         lines = sa.report_lines(self.found(), self.found()["wallets"], same, suffix)
         self.assertEqual(lines, [sa.flag_text(self.found()), same])
         self.assertEqual([c["code"] for c in verdict.flag_codes(lines)], ["ATOMIC_LAUNCH_BUNDLE", "SNIPER_CLUSTER"])
@@ -313,9 +313,9 @@ class Wording(unittest.TestCase):
                          f"Main risk: a crowd of wallets took a large share inside the launch transaction itself ({evm})")
 
     def test_creator_clause_only_when_the_creator_took_a_share(self):
-        text = sa.flag_text(dict(self.found(wallets=(A, B, C)), creator_share=0.05, held_now=None))
+        text = sa.flag_text(dict(self.found(), creator_share=0.05, held_now=None))
         self.assertTrue(text.endswith("with a Jito tip. The creator took 5.0% in the bundle."), text)
-        self.assertNotIn("creator", sa.flag_text(dict(self.found(wallets=(A, B, C)), creator_share=0.0001)))
+        self.assertNotIn("creator", sa.flag_text(dict(self.found(), creator_share=0.0001)))
 
     def test_unknown_holdings_drop_the_hold_clause(self):
         self.assertNotIn("hold", sa.flag_text(self.found(held_now=None)))

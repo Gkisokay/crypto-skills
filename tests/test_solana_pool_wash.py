@@ -393,6 +393,12 @@ class SameTransaction(unittest.TestCase):
                        ("S1", "S2", "R1", "R2"))
         self.assertEqual((found["handoffs"], found["seconds"]), (2, 180))
 
+    def test_a_fire_after_the_opening_slot_in_the_first_second_says_within_1_s(self):
+        found, _ = run([create(), handoff(101, 5, "S1", 2.0, "R1"), handoff(102, 2, "S2", 1.5, "R2")],
+                       ("S1", "S2", "R1", "R2"))
+        self.assertEqual((found["seconds"], found["opening_slot"]), (0, False))
+        self.assertIn(" within 1 s of launch", spw.flag_text(found))
+
     def test_after_the_window_is_not_counted(self):
         late = handoff(1000, 2, "S2", 1.5, "R2", t=181)
         self.assertEqual(run([create(), handoff(103, 5, "S1", 2.0, "R1"), late], ("S1", "S2", "R1", "R2"),

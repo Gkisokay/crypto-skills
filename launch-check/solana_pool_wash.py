@@ -560,7 +560,7 @@ def _found_near(s, cands, supply, start, complete, holding, budget):
 
 
 def _when(found):
-    return "in the opening slot" if found["opening_slot"] else f"within {found['seconds']} s of launch"
+    return "in the opening slot" if found["opening_slot"] else f"within {max(found['seconds'], 1)} s of launch"
 
 
 def _held_text(found, floor):

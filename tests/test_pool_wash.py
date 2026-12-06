@@ -1,0 +1,151 @@
+"""POOL_WASH_HANDOFF: in one sell transaction in the first 300 s, the seller sells the coin into a pool and the pool
+also sends the coin to another wallet.
+
+Fixtures are real chain reads from Dec 6 2026: Troy (Elysium, 15 handoffs by 4 launch wallets), POCKET (a clean
+Elysium launch), and two ordinary Base trades where a pool or a hook sends the coin to someone other than the seller in
+the same transaction: a Zora hook paying fee recipients while a smart account sells ZORA, and an Aerodrome pool paying
+its fee contract while a wallet sells AERO.
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
+import pool_wash as pw  # noqa: E402
+
+FIX = Path(__file__).parent / "fixtures"
+TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+
+def fixture(name):
+    return json.loads((FIX / f"pool_wash_{name}.json").read_text())
+
+
+class FakeRpc:
+    def __init__(self, d):
+        self.d = d
+
+    def _one(self, method, params):
+        if method == "eth_getTransactionByHash":
+            return self.d["tx"][params[0]]
+        if method == "eth_getCode":
+            return self.d["codes"][params[0]]
+        if method == "eth_call":
+            return self.d["balances"].get("0x" + params[0]["data"][-40:], "0x0")
+        raise AssertionError(method)
+
+    def call(self, method, params, deadline=None):
+        return self._one(method, params)
+
+    def batch(self, calls, deadline=None):
+        return [self._one(m, p) for m, p in calls]
+
+
+def run(d, **kwargs):
+    return pw.check(FakeRpc(d), d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"], d["t0"],
+                    d["block_time"], creator=d["creator"], funder=lambda rpc, w: d["funders"].get(w), **kwargs)
+
+
+def candidates(d):
+    return pw.candidates(d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["t0"], d["block_time"])
+
+
+class RealChain(unittest.TestCase):
+    def test_troy_fires_with_fifteen_handoffs(self):
+        found, cant = run(fixture("troy"))
+        self.assertIsNone(cant)
+        self.assertEqual((found["pairs"], found["receivers"], found["seconds"]), (15, 15, 17))
+        self.assertAlmostEqual(found["sold_share"], 0.2611, places=4)
+        self.assertAlmostEqual(found["handed_share"], 0.2461, places=4)
+        self.assertAlmostEqual(found["held_now"], 0.0921, places=4)
+        self.assertEqual(pw.flag_text(found),
+                         "Pool wash handoff: 15 sells handed 24.6% of supply to 15 other wallets in the same transaction "
+                         "within 17 s of launch; those wallets hold 9.2% now.")
+
+    def test_pocket_clean_launch_never_fires(self):
+        self.assertEqual(run(fixture("pocket")), (None, None))
+
+    def test_hook_paying_fee_recipients_while_a_smart_account_sells(self):
+        # the shape is there (a net seller into the pool, the coin out of the pool to a plain wallet), but the seller
+        # is a smart account inside an ERC-4337 bundle, not the transaction's sender
+        d = fixture("zora_hook")
+        self.assertEqual(len(candidates(d)), 1)
+        self.assertEqual(pw.confirmed_pairs(FakeRpc(d), candidates(d)), [])
+
+    def test_pool_paying_its_fee_contract_while_a_wallet_sells(self):
+        d = fixture("aero_fees")  # the seller is the sender here; the coin out of the pool goes to a contract
+        self.assertEqual(len(candidates(d)), 1)
+        self.assertEqual(pw.confirmed_pairs(FakeRpc(d), candidates(d)), [])
+
+
+class Rules(unittest.TestCase):
+    TOKEN = "0x" + "70" * 20
+    POOL = "0x" + "e1" * 20
+    CREATOR = "0x" + "71" * 20
+    FUNDER = "0x" + "72" * 20
+    SUPPLY = 10 ** 27
+    T0 = 1000
+
+    def topic(self, address):
+        return "0x" + "0" * 24 + address[2:]
+
+    def sell(self, n, seller, receiver, sold, handed, block=None):
+        h = "0x" + f"{n:064x}"
+        block = hex(block or self.T0 + n)
+        logs = [{"address": self.TOKEN, "topics": [TRANSFER, self.topic(a), self.topic(b)], "data": hex(raw),
+                 "blockNumber": block, "transactionHash": h, "logIndex": hex(i)}
+                for i, (a, b, raw) in enumerate([(seller, self.POOL, sold), (self.POOL, receiver, handed)])]
+        return h, logs
+
+    def world(self, shares, funders=None):
+        d = {"token": self.TOKEN, "targets": [self.POOL], "supply": self.SUPPLY, "t0": self.T0, "block_time": 1.0,
+             "creator": self.CREATOR, "launch_tx": "0x" + "ff" * 32, "logs": [], "tx": {}, "codes": {}, "balances": {},
+             "funders": funders or {}}
+        for n, share in enumerate(shares, 1):
+            seller, receiver = "0x" + f"{0x10 + n:02x}" * 20, "0x" + f"{0x80 + n:02x}" * 20
+            h, logs = self.sell(n, seller, receiver, int(share * 1.06 * self.SUPPLY), int(share * self.SUPPLY))
+            d["logs"] += logs
+            d["tx"][h] = {"from": seller, "to": seller}
+            d["codes"].update({seller: "0x", receiver: "0x"})
+            d["balances"][receiver] = hex(int(share * self.SUPPLY))
+        return d
+
+    def test_one_large_handoff_without_a_shared_funder_does_not_fire(self):
+        d = self.world([0.025], {"0x" + "81" * 20: "0x" + "99" * 20, self.CREATOR: self.FUNDER})
+        self.assertEqual(run(d), (None, None))
+
+    def test_one_large_handoff_to_a_wallet_sharing_the_creators_funder_fires(self):
+        d = self.world([0.025], {"0x" + "81" * 20: self.FUNDER, self.CREATOR: self.FUNDER})
+        found, cant = run(d)
+        self.assertIsNone(cant)
+        self.assertEqual((found["pairs"], found["shared_funder"]), (1, True))
+        self.assertIn("shares a funder with the seller or creator", pw.flag_text(found))
+
+    def test_two_small_handoffs_under_three_percent_do_not_fire(self):
+        self.assertEqual(run(self.world([0.012, 0.012])), (None, None))
+
+    def test_two_handoffs_over_three_percent_fire(self):
+        found, _ = run(self.world([0.015, 0.016]))
+        self.assertEqual((found["pairs"], found["receivers"]), (2, 2))
+
+    def test_the_launch_transaction_is_not_a_handoff(self):
+        d = self.world([0.02, 0.02])
+        d["launch_tx"] = d["logs"][0]["transactionHash"]
+        self.assertEqual(len(candidates(d)), 1)
+
+    def test_after_the_window_is_not_counted(self):
+        d = self.world([0.02])
+        h, logs = self.sell(9, "0x" + "19" * 20, "0x" + "89" * 20, 10 ** 26, 10 ** 26, block=self.T0 + 301)
+        d["logs"] += logs
+        self.assertEqual(len(candidates(d)), 1)
+
+    def test_budget_runs_out_says_so(self):
+        found, cant = run(self.world([0.015, 0.016]), call_cap=1)
+        self.assertIsNone(found)
+        self.assertEqual(cant, "Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s "
+                               "were checked, so it wasn't checked.")
+
+
+if __name__ == "__main__":
+    unittest.main()

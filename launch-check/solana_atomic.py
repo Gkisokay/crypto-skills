@@ -2,8 +2,9 @@
 right after it in the creation slot, when that run pays a Jito tip.
 
 Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
-on, in the creation slot, with a SOL transfer to a Jito tip account somewhere in it, is read as likely one bundle with
-the create. The coin's migration (the curve's coin moving into an AMM pool) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+on, in the creation slot, with a SOL transfer to a Jito tip account in its first 5 transactions (a bundle's most), is
+read as likely one bundle with the create; only those 5 count. The creator (the create's fee payer) isn't one of the
+wallets: its buy inside the create is reported on its own. The coin's migration (the curve's coin moving into an AMM pool) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
 pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
 thresholds as the EVM check (atomic_bundle.py).
 """
@@ -23,6 +24,7 @@ TIP_ACCOUNTS = frozenset({
     "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
 })
+BUNDLE_MAX_TXS = 5  # Jito bundles hold at most 5 transactions
 CANT_CHECK = ("Atomic launch bundle: couldn't read the order of the creation slot's transactions, so it wasn't checked.")
 
 
@@ -115,16 +117,19 @@ def creation_run(rows, txs, mint, kinds):
 
 
 def detect(rows, txs, mint, kinds, total):
-    """The bundle in the creation run, or None."""
-    run = creation_run(rows, txs, mint, kinds)
+    """The bundle in the first BUNDLE_MAX_TXS transactions of the creation run, or None. The creator never counts
+    toward the wallets; creator_share is its buy inside the create transaction."""
+    run = creation_run(rows, txs, mint, kinds)[:BUNDLE_MAX_TXS]
     if not total or not any(tipped(tx) for tx in run):
         return None
+    creator = solana_check.fee_payer(run[0])
     kept = run_buys(run, mint, kinds)
-    held = {w: v for w, v in kept.items() if v >= atomic_bundle.MIN_SHARE * total}
+    held = {w: v for w, v in kept.items() if w != creator and v >= atomic_bundle.MIN_SHARE * total}
     share = sum(held.values()) / total
     if len(held) < atomic_bundle.MIN_RECIPIENTS or share < atomic_bundle.MIN_TOTAL:
         return None
-    return {"recipients": len(held), "share": share, "txs": len(run), "wallets": sorted(held), "held_now": None}
+    return {"recipients": len(held), "share": share, "txs": len(run), "wallets": sorted(held), "held_now": None,
+            "creator_share": run_buys(run[:1], mint, kinds).get(creator, 0.0) / total}
 
 
 def tipped_take(rows, txs, mint, kinds, total):
@@ -134,17 +139,21 @@ def tipped_take(rows, txs, mint, kinds, total):
         run = creation_run(rows, txs, mint, kinds)
         positions = [k for k, tx in enumerate(run) if tipped(tx)]
         kept = run_buys([run[k] for k in positions], mint, kinds)
+        creator = solana_check.fee_payer(run[0]) if run else None
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         return None
     held = {w: v for w, v in kept.items() if total and v >= atomic_bundle.MIN_SHARE * total}
     if not held or sum(held.values()) < atomic_bundle.MIN_TOTAL * total:
         return None
-    return {"wallets": sorted(held), "share": sum(held.values()) / total, "positions": positions}
+    return {"wallets": sorted(held), "share": sum(held.values()) / total, "positions": positions,
+            "by_creator": sorted(held) == [creator]}
 
 
 def take_text(take):
     n, pos = len(take["wallets"]), take["positions"]
-    who = "1 wallet" if n == 1 else f"{n} wallets"
+    if take.get("by_creator") and pos == [0]:
+        return f"The creator took {take['share']:.1%} of supply inside the create transaction, with a Jito tip."
+    who = "The creator" if take.get("by_creator") else "1 wallet" if n == 1 else f"{n} wallets"
     if len(pos) > 1:
         where = f"{len(pos)} tipped transactions from the create on"
     elif pos[0] == 0:
@@ -183,11 +192,13 @@ def _where(found):
 
 def flag_text(found, of_same_slot=False):
     held = f"; they hold {found['held_now']:.1%} now" if found.get("held_now") is not None else ""
+    dev = found.get("creator_share") or 0.0
+    dev = f" The creator bought {dev:.1%} inside the create transaction." if dev >= atomic_bundle.MIN_SHARE else ""
     if of_same_slot:
         return (f"Atomic launch bundle: {found['recipients']} of the creation-slot buyers took {found['share']:.1%} of "
-                f"supply in {_where(found)}, with a Jito tip{held}.")
+                f"supply in {_where(found)}, with a Jito tip{held}.{dev}")
     return (f"Atomic launch bundle: {found['recipients']} wallets took {found['share']:.1%} of supply in {_where(found)}, "
-            f"in the creation slot, with a Jito tip{held}.")
+            f"in the creation slot, with a Jito tip{held}.{dev}")
 
 
 def report_lines(found, same_slot, same_slot_line, suffix):

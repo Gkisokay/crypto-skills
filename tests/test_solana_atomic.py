@@ -71,10 +71,10 @@ def rows_for(txs, indices, slots=None):
              "transactionIndex": idx, "blockTime": t["blockTime"], "err": None} for i, (t, idx) in enumerate(zip(txs, indices))]
 
 
-def create(creator_buy=0.01):
+def create(creator_buy=0.01, tip=False):
     """pump.fun-style create: the whole supply is minted to the curve, which sells creator_buy to the creator."""
     return tx([(CURVE, "CurveAta", None, ui(1 - creator_buy)), (CREATOR, "CreatorAta", None, ui(creator_buy))],
-              mint_to=[("CurveAta", ui(1.0))], payer=CREATOR)
+              mint_to=[("CurveAta", ui(1.0))], payer=CREATOR, tip=tip)
 
 
 def buy(who, share, curve_before, tip=False, acct=None, slot=SLOT, received=None):
@@ -93,10 +93,45 @@ class Rule(unittest.TestCase):
         txs = bundled_launch()
         found = sa.detect(rows_for(txs, [10, 11, 12, 13]), txs, MINT, KINDS, TOTAL)
         self.assertIsNotNone(found)
-        self.assertEqual(found["recipients"], 4)
-        self.assertEqual(sorted(found["wallets"]), sorted([CREATOR, A, B, C]))
-        self.assertAlmostEqual(found["share"], 0.07)
+        self.assertEqual(found["recipients"], 3)
+        self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
+        self.assertAlmostEqual(found["share"], 0.06)
+        self.assertAlmostEqual(found["creator_share"], 0.01)
         self.assertEqual(found["txs"], 4)
+
+    def test_the_creators_buy_in_the_create_doesnt_count_toward_the_wallets(self):
+        # a tipped create with a 5% dev buy, then untipped 0.5% buys by A and B
+        txs = [create(0.05, tip=True), buy(A, 0.005, 0.95), buy(B, 0.005, 0.945)]
+        self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2]), txs, MINT, KINDS, TOTAL))
+
+    def test_bro_shape_doesnt_fire(self):
+        # BRO on mainnet: a tipped create with the creator's 17.88% dev buy, then one untipped two-signer transaction
+        # at the next index buying 3.76% and 2.83%
+        pair = tx([(A, "BuyerAAta", None, ui(0.0376)), (B, "BuyerBAta", None, ui(0.0283)),
+                   (CURVE, "CurveAta", ui(0.8212), ui(0.8212 - 0.0659))], payer=A)
+        txs = [create(0.1788, tip=True), pair]
+        self.assertIsNone(sa.detect(rows_for(txs, [20, 21]), txs, MINT, KINDS, TOTAL))
+        take = sa.tipped_take(rows_for(txs, [20, 21]), txs, MINT, KINDS, TOTAL)
+        self.assertEqual(take["wallets"], [CREATOR])
+        self.assertEqual(sa.take_text(take),
+                         "The creator took 17.9% of supply inside the create transaction, with a Jito tip.")
+
+    def test_a_tip_after_the_first_five_transactions_isnt_the_creates_bundle(self):
+        # untipped create, 2% buys by A, B, C, small buys at +4 and +5, then a sniper's self-tipped 0.1% at +6
+        txs = [create(0.0), buy(A, 0.02, 1.0), buy(B, 0.02, 0.98), buy(C, 0.02, 0.96), buy(D, 0.001, 0.94),
+               buy(D, 0.001, 0.939, acct="AtaD2"), buy("Sniper1111111111111111111111111111111111111", 0.001, 0.938, tip=True)]
+        kinds = dict(KINDS, Sniper1111111111111111111111111111111111111="person")
+        self.assertIsNone(sa.detect(rows_for(txs, range(7)), txs, MINT, kinds, TOTAL))
+
+    def test_only_the_first_five_transactions_count(self):
+        # tip in the 5th; a large buy at +5 is outside a 5-transaction bundle
+        txs = [create(0.0), buy(A, 0.02, 1.0), buy(B, 0.02, 0.98), buy(C, 0.02, 0.96, tip=True), buy(D, 0.001, 0.94),
+               buy("Late111111111111111111111111111111111111111", 0.3, 0.939)]
+        kinds = dict(KINDS, Late111111111111111111111111111111111111111="person")
+        found = sa.detect(rows_for(txs, range(6)), txs, MINT, kinds, TOTAL)
+        self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
+        self.assertAlmostEqual(found["share"], 0.06)
+        self.assertEqual(found["txs"], 5)
 
     def test_same_buys_without_a_tip_dont_fire(self):
         txs = bundled_launch(tip_last=False)
@@ -166,11 +201,11 @@ class Rule(unittest.TestCase):
         self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2, 3]), txs, MINT, KINDS, TOTAL))
 
     def test_a_sale_inside_the_run_lowers_what_is_kept(self):
-        sell = tx([(A, "BuyerAAta", ui(0.02), 0.0), (CURVE, "CurveAta", ui(0.93), ui(0.95))], payer=A)
-        txs = bundled_launch() + [sell]
+        sell = tx([(A, "BuyerAAta", ui(0.04), ui(0.02)), (CURVE, "CurveAta", ui(0.92), ui(0.94))], payer=A)
+        txs = [create(0.0), buy(A, 0.04, 1.0), buy(B, 0.02, 0.96), buy(C, 0.02, 0.94, tip=True), sell]
         found = sa.detect(rows_for(txs, [10, 11, 12, 13, 14]), txs, MINT, KINDS, TOTAL)
-        self.assertEqual(sorted(found["wallets"]), sorted([CREATOR, B, C]))
-        self.assertAlmostEqual(found["share"], 0.05)
+        self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
+        self.assertAlmostEqual(found["share"], 0.06)
 
     def test_tip_accounts_are_the_eight_jito_accounts(self):
         self.assertEqual(len(sa.TIP_ACCOUNTS), 8)
@@ -222,7 +257,7 @@ class Wording(unittest.TestCase):
 
     def test_verdict_describes_the_solana_run_and_leaves_evm_alone(self):
         import atomic_bundle
-        solana = "a crowd of wallets took a large share in the create transaction and the ones right after it"
+        solana = "a crowd of wallets took a large share in the create transaction and any bundled right after it"
         for text in (sa.flag_text(self.found()), sa.flag_text(self.found(), of_same_slot=True)):
             primary = verdict.primary_flag([text])
             self.assertEqual((primary["code"], primary["severity"]), ("ATOMIC_LAUNCH_BUNDLE", 3))
@@ -233,6 +268,11 @@ class Wording(unittest.TestCase):
         self.assertEqual(primary["code"], "ATOMIC_LAUNCH_BUNDLE")
         self.assertEqual(primary["verdict"],
                          f"Main risk: a crowd of wallets took a large share inside the launch transaction itself ({evm})")
+
+    def test_creator_clause_only_when_the_creator_took_a_share(self):
+        text = sa.flag_text(dict(self.found(wallets=(A, B, C)), creator_share=0.05, held_now=None))
+        self.assertTrue(text.endswith("with a Jito tip. The creator bought 5.0% inside the create transaction."), text)
+        self.assertNotIn("creator", sa.flag_text(dict(self.found(wallets=(A, B, C)), creator_share=0.0001)))
 
     def test_unknown_holdings_drop_the_hold_clause(self):
         self.assertNotIn("hold", sa.flag_text(self.found(held_now=None)))
@@ -265,7 +305,8 @@ class ExistingFixtures(unittest.TestCase):
     """BRO, SPIN and ANTITRUMP carry no transaction indices, so every creation-slot transaction is treated as
     consecutive in fixture order: the widest run the data allows. They carry no parsed instructions either, so a buy
     inside the create transaction (minted to the curve, sold to the creator) can't be told from a mint-to-creator and
-    isn't counted. None of them fires on this data."""
+    isn't counted. These test reading old fixtures without indices or instructions, not real behaviour: BRO's real
+    on-chain shape is Rule.test_bro_shape_doesnt_fire."""
 
     def run_fixture(self, name):
         d = json.loads((FIX / f"solana_{name}.json").read_text())
@@ -275,7 +316,7 @@ class ExistingFixtures(unittest.TestCase):
         total = sc.launch_supply(d["supply_ui"], txs, d["mint"], kinds)
         return sa.detect(rows, txs, d["mint"], kinds, total), sa.creation_run(rows, txs, d["mint"], kinds)
 
-    def test_bro_doesnt_fire(self):
+    def test_bro_fixture_without_indices_or_instructions_doesnt_fire(self):
         found, run = self.run_fixture("bro")
         self.assertIsNone(found)
         self.assertEqual(len(run), 2)
@@ -439,13 +480,16 @@ class CheckSolana(unittest.TestCase):
         self.assertEqual(out["launch"]["atomic_bundle"]["recipients"], 3)
         self.assertNotIn(sa.CANT_CHECK, out["cant_check"])
 
-    def test_creator_buy_in_the_create_gives_both_lines(self):
+    def test_creator_buy_in_the_create_gives_one_line_with_the_creator_apart(self):
+        # the same 3 wallets bought in the creation slot: one atomic line, the creator's 1.0% a separate clause
         txs = bundled_launch()
         out = self.run_check(txs, rows_for(txs, [7, 8, 9, 10]))
-        self.assertEqual(len(self.lines(out, "Likely bundle: 3 wallets took 6.0% in the launch block")), 1)
+        self.assertEqual(self.lines(out, "Likely bundle:"), [])
         self.assertEqual(self.lines(out, "Atomic launch bundle:"), [
-            "Atomic launch bundle: 4 wallets took 7.0% of supply in the create transaction and the 3 right after it, in "
-            "the creation slot, with a Jito tip; they hold 2.0% now."])
+            "Atomic launch bundle: 3 wallets took 6.0% of supply in the create transaction and the 3 right after it, in "
+            "the creation slot, with a Jito tip; they hold 1.5% now. The creator bought 1.0% inside the create "
+            "transaction."])
+        self.assertEqual(sum("6.0%" in f for f in out["extra_flags"]), 1, out["extra_flags"])
         self.assertTrue(out["verdict"].startswith("Main risk: a crowd of wallets"), out["verdict"])
 
     def test_unreadable_run_is_a_cant_check_line_and_the_rest_stands(self):

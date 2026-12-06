@@ -65,7 +65,34 @@ def _page(method, reply):
     data = reply.get("data") or []
     if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
         raise BadReply(method)
+    for tx in data:
+        _check_tx(method, tx)
     return data, reply.get("paginationToken")
+
+
+def _check_tx(method, tx):
+    """meta, when present, is an object; its innerInstructions a list of objects whose instructions are a list."""
+    meta = tx.get("meta")
+    if meta is None:
+        return
+    inner = meta.get("innerInstructions") if isinstance(meta, dict) else ()
+    if inner is None:
+        return
+    if not isinstance(inner, list) or any(
+            not isinstance(x, dict) or not isinstance(x.get("instructions") or [], list) for x in inner):
+        raise BadReply(method)
+
+
+def _checked_accounts(call):
+    """call, with each getMultipleAccounts reply checked: {"value": [object or null per address asked]}."""
+    def checked(method, params):
+        reply = call(method, params)
+        value = reply.get("value") if isinstance(reply, dict) else None
+        if (not isinstance(value, list) or len(value) != len(params[0])
+                or any(a is not None and not isinstance(a, dict) for a in value)):
+            raise BadReply(method)
+        return reply
+    return checked
 
 
 def _rows(method, reply):
@@ -261,6 +288,8 @@ def _token_account_txs(call, account):
             tx = call("getTransaction", [s["signature"], opts])
             if tx is not None and not isinstance(tx, dict):
                 raise BadReply("getTransaction")
+            if tx:
+                _check_tx("getTransaction", tx)
             out += [tx] if tx else []
         return out, False
     out, token = [], None
@@ -346,7 +375,7 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
         roots = {creator, *roots}
         paid = {w: b for w, b in cluster_selling.funded_recipients(sent, lo, hi, roots, MIN_LAMPORTS).items()
                 if w != mint and not _is_program(w)}
-        kinds = solana_check.account_kinds(budget, sorted(paid))
+        kinds = solana_check.account_kinds(_checked_accounts(budget), sorted(paid))
         people = {w: b for w, b in paid.items() if kinds.get(w) == "person"}
         result["funded"] = len(people)
         mint_ata = solana_check.b58decode(mint)

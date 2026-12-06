@@ -458,6 +458,27 @@ class SyntheticLaunches(unittest.TestCase):
                     f"Creator-linked wallets: couldn't finish the creator/funder trace (a {bad_method} reply had an "
                     "unexpected shape), so the linked count is a floor."])
 
+    def test_malformed_inner_instructions_or_account_items_are_a_cant_check_line(self):
+        cases = {"getTransactionsForAddress": lambda chain: chain.txs[0]["meta"].update(innerInstructions=["x"]),
+                 "getMultipleAccounts": lambda chain: None}
+        for bad_method, spoil in cases.items():
+            with self.subTest(method=bad_method):
+                chain = Chain()
+                farm(chain)
+                spoil(chain)
+
+                class Odd(FakeCall):
+                    def __call__(self, method, params, deadline=None):
+                        reply = super().__call__(method, params, deadline)
+                        if method == "getMultipleAccounts" and bad_method == method:
+                            reply["value"][0] = "not an account"
+                        return reply
+
+                result = scs.add_solana_cluster_selling(Odd(chain), URL, report(), MINT, TOKEN, SUPPLY, now=NOW)
+                self.assertEqual(result["cant_check"], [
+                    f"Creator-linked wallets: couldn't finish the creator/funder trace (a {bad_method} reply had an "
+                    "unexpected shape), so the linked count is a floor."])
+
     def test_no_helius_no_creator_or_no_launch_say_so(self):
         chain = Chain()
         _r, result, call = run(chain, url="https://api.mainnet-beta.solana.com")

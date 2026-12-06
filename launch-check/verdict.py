@@ -11,9 +11,9 @@ class Rule:
 
 
 # Ordered rows: add one row for each new flag family.
-# Severity order (1 highest): liquidity pulled/can pull; honeypot/sell blocked; atomic launch bundles, creator-linked
-# wallets, snipers, BUNDLE, SERIAL_NET, CREATOR_FEES_TO_FUNDERS, SELF_SEED, BUSY_CLUSTER, insider dumps, wallet farms;
-# taxes/mint/freeze; rest.
+# Severity order (1 highest): liquidity pulled/can pull; honeypot/sell blocked; atomic launch bundles, pool wash
+# handoffs, creator-linked wallets, snipers, BUNDLE, SERIAL_NET, CREATOR_FEES_TO_FUNDERS, SELF_SEED, BUSY_CLUSTER,
+# insider dumps, wallet farms; taxes/mint/freeze; rest.
 RULES = [
     Rule("LP_PULLED", r"^liquidity pulled\b", 1, "liquidity was pulled from a pool"),
     Rule("LP_CAN_PULL", r"^liquidity can be pulled\b", 1, "one wallet can remove most pool liquidity"),
@@ -22,6 +22,8 @@ RULES = [
          "selling can fail or be blocked"),
     Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:", 3,
          "a crowd of wallets took a large share inside the launch transaction itself"),
+    Rule("POOL_WASH_HANDOFF", r"^same-transaction handoff:", 3,
+         "launch wallets sold into the pool and handed the coin to other wallets in the same transaction"),
     Rule("CREATOR_CLUSTER_SELLING", r"^creator-linked wallets:", 3,
          "wallets paid by the creator's side took or hold a large share"),
     Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),

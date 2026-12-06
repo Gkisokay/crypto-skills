@@ -33,6 +33,7 @@ import atomic_bundle
 import cluster_selling
 import copycat
 import holder_patterns
+import pool_wash
 import snipers
 import verdict
 
@@ -2061,6 +2062,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         else:
             start, log_pool = first_sale(all_logs, creator, addr) or (None, None)
     fallback_to_t0 = start is None
+    never_sold = fallback_to_t0 and complete
     if fallback_to_t0:  # too many transfers to replay: fall back to the minutes after the mint
         start = t0
         all_logs, complete = None, False
@@ -2142,6 +2144,28 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
             peak_held = max(peak_held, live)
         r["launch"]["early_bought_share"] = peak_held / total if total else 0
     r["launch"]["early_buyer_wallets"] = sorted(people)
+    timer.stage("pool_wash")
+    wash_end = min(start + int(pool_wash.WINDOW_S / bt), head)
+    try:
+        if fallback_to_t0:
+            wash, wash_cant = None, None if never_sold else pool_wash.NO_OPEN
+        else:
+            if complete and all_logs is not None and not (transfer_replay is not None and transfer_replay.trimmed):
+                wash_logs, wash_read = all_logs, True
+            else:
+                wash_logs, wash_read = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, wash_end, cap=MAX_LOGS)
+            wash, wash_cant = (pool_wash.check(rpc, addr, wash_logs, swap_from, mint["transactionHash"], total_raw,
+                                               start, bt, creator=creator,
+                                               funder=pool_wash_funder(t0, wash_end, head, bt),
+                                               seed_tx=pool_wash.first_pool_tx(wash_logs, swap_from))
+                               if wash_read else (None, pool_wash.UNREAD))
+    except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+        wash, wash_cant = None, pool_wash.UNREAD
+    if wash:
+        r["launch"]["pool_wash"] = wash
+        r.setdefault("extra_flags", []).append(pool_wash.flag_text(wash))
+    if wash_cant:
+        launch_cant.append(wash_cant)
     timer.stage("bundles")
     if people:
         open_ts = t0_ts if start == t0 else r["launch"]["first_buy_ts"]
@@ -2399,6 +2423,61 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
     if sends:
         return {"funder": sends[0][0], "how": "native transfer", "block": None}
     return None
+
+
+def pool_wash_funder(t0, end, head, bt):
+    """funder(rpc, wallet, receiver=False) for pool_wash.check: the wallet's first native funder or None, searched up
+    to end, or up to head for a receiving wallet (a waiting wallet is often funded later). first_funder reads a lookup
+    that ran out of budget, found nothing on an RPC without old balances, whose balance search failed, or whose wallet
+    was funded before the lookback or inside a contract call, as no funder; this raises instead, so the check says it
+    wasn't checked.
+
+    The balance search assumes the wallet still holds native coin at the end of its range. When it holds none there,
+    only a wallet that never sent a transaction is unfunded (native coin leaves a wallet only by a transaction it
+    signed or authorized); one that sent some is searched again up to the block before its last one, when it last
+    held coin for gas, and if that finds nothing either, its funder couldn't be found."""
+    lo0 = max(t0 - int(FUNDING_LOOKBACK_DAYS * 86400 / bt), 1)
+
+    def lookup(rpc, wallet, stop):
+        """(funder or None, whether it held no native coin at stop)."""
+        scratch = {"launch": {}, "notes": []}
+        sends, _ = first_funders(rpc, [wallet], t0, stop, bt, scratch, budget_s=pool_wash.SECONDS)
+        detail = scratch["launch"].get("funding_details", {}).get(wallet)
+        hit = detail["funder"] if detail else (sends[0][0] if sends else None)
+        if hit is None and getattr(rpc, "_funding_balance_pruned", False):
+            raise pool_wash.NoBalanceHistory(wallet)
+        if hit is None and (rpc.state["capped"] or MONO() >= rpc.deadline):
+            raise TimeoutError("pool wash funder lookups ran out of budget")
+        if hit is None and not scratch["launch"]["funding_method"].startswith("first-funded block"):
+            raise pool_wash.FunderNotFound(wallet)  # the balance search failed and the block scan found nothing
+        empty = bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
+        if hit is None and not empty:  # funded before the lookback, or inside a contract call it can't attribute
+            raise pool_wash.FunderNotFound(wallet)
+        return hit, empty
+
+    def nonce(rpc, wallet, block):
+        return int(rpc.call("eth_getTransactionCount", [wallet, hex(block)]), 16)
+
+    def funder(rpc, wallet, receiver=False):
+        stop = head if receiver else end
+        hit, empty = lookup(rpc, wallet, stop)
+        if hit or not empty:
+            return hit
+        sent = nonce(rpc, wallet, stop)
+        if not sent:
+            return None
+        lo, hi = lo0, stop  # the block of its last transaction: the first where its nonce is already sent
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if nonce(rpc, wallet, mid) >= sent:
+                hi = mid
+            else:
+                lo = mid + 1
+        hit = lookup(rpc, wallet, lo - 1)[0] if lo > lo0 else None
+        if hit is None:
+            raise pool_wash.FunderNotFound(wallet)
+        return hit
+    return funder
 
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,

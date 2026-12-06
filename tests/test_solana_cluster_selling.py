@@ -118,9 +118,11 @@ class FakeCall:
     def __init__(self, chain):
         self.chain = chain
         self.counts = {}
+        self.deadlines = set()
 
-    def __call__(self, method, params):
+    def __call__(self, method, params, deadline=None):
         self.counts[method] = self.counts.get(method, 0) + 1
+        self.deadlines.add(deadline)
         if method == "getTransactionsForAddress":
             address, opts = params
             span = (opts.get("filters") or {}).get("blockTime") or {}
@@ -347,15 +349,38 @@ class SyntheticLaunches(unittest.TestCase):
         _r, result, _ = run(chain, clock=lambda: next(ticks))
         self.assertIn(scs.OUT_OF_TIME, result["cant_check"])
 
+    def test_every_read_carries_the_trace_deadline(self):
+        chain = Chain()
+        farm(chain)
+        _r, _result, call = run(chain, clock=lambda: 1000.0)
+        self.assertEqual(call.deadlines, {1000.0 + scs.TRACE_SECONDS})
+
+    def test_a_request_timeout_before_the_deadline_isnt_time_running_out(self):
+        import socket
+        for error in (TimeoutError("read timed out"), socket.timeout("timed out")):
+            with self.subTest(error=type(error).__name__):
+                chain = Chain()
+                farm(chain)
+
+                class Slow(FakeCall):
+                    def __call__(self, method, params, deadline=None):
+                        if method == "getMultipleAccounts":
+                            raise error
+                        return super().__call__(method, params, deadline)
+
+                result = scs.add_solana_cluster_selling(Slow(chain), URL, report(), MINT, TOKEN, SUPPLY, now=NOW,
+                                                        clock=lambda: 0.0)
+                self.assertEqual(result["cant_check"], [scs.REQUEST_TIMED_OUT])
+
     def test_an_rpc_error_is_a_cant_check_line(self):
         chain = Chain()
         farm(chain)
 
         class Broken(FakeCall):
-            def __call__(self, method, params):
+            def __call__(self, method, params, deadline=None):
                 if method == "getMultipleAccounts":
                     raise RuntimeError("boom")
-                return super().__call__(method, params)
+                return super().__call__(method, params, deadline)
 
         r = report()
         result = scs.add_solana_cluster_selling(Broken(chain), URL, r, MINT, TOKEN, SUPPLY, now=NOW)
@@ -478,7 +503,9 @@ class Wiring(unittest.TestCase):
             def __init__(self, *args, **kwargs):
                 pass
 
-            def call(self, method, params):
+            def call(self, method, params, deadline=None):
+                if deadline is not None:
+                    seen["deadline"] = deadline
                 if method == "getAccountInfo":
                     return {"value": {"owner": TOKEN, "data": {"parsed": {"info": {"supply": "1000", "decimals": 0}}}}}
                 if method == "getTransaction":
@@ -491,6 +518,7 @@ class Wiring(unittest.TestCase):
 
         def stage(call, url, r, mint, token_program, supply, **kwargs):
             seen.update(url=url, mint=mint, token_program=token_program, supply=supply, creator=r.get("creator"))
+            call("getTokenAccountsByOwner", [creator, {"mint": mint}, {"encoding": "jsonParsed"}], deadline=12.5)
             r["extra_flags"].append("Creator-linked wallets: 3 linked wallets (test).")
             r["cluster_selling"] = {"notes": ["cluster note"], "cant_check": ["cluster cant"]}
             return r["cluster_selling"]
@@ -511,7 +539,7 @@ class Wiring(unittest.TestCase):
             out = sc.check_solana(cc, MINT, None)
 
         self.assertEqual(seen, {"url": URL, "mint": MINT, "token_program": TOKEN, "supply": 1000.0,
-                                "creator": creator})
+                                "creator": creator, "deadline": 12.5})
         self.assertIn("cluster note", out["notes"])
         self.assertIn("cluster cant", out["cant_check"])
         self.assertIn("CREATOR_CLUSTER_SELLING", [x["code"] for x in out["flag_codes"]])

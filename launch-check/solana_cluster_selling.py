@@ -12,6 +12,7 @@ come from the history of its associated token account for the mint, counted by o
 coin while an off-curve owner (a curve, pool or route) loses it; a sell is the reverse. Every read is charged against
 a CREDIT_CAP-credit Helius budget; when it runs out the check says so.
 """
+import socket
 import time
 
 import cluster_selling
@@ -39,6 +40,8 @@ NO_HELIUS = f"{LABEL}: couldn't check: tracing the creator's sends on Solana nee
 OUT_OF_CREDITS = (f"{LABEL}: couldn't finish: the {CREDIT_CAP}-credit Helius budget for this check ran out, so the "
                   "linked count is a floor.")
 OUT_OF_TIME = f"{LABEL}: couldn't finish the creator/funder trace (time ran out), so the linked count is a floor."
+REQUEST_TIMED_OUT = (f"{LABEL}: couldn't finish the creator/funder trace (an RPC request timed out before the "
+                     f"{TRACE_SECONDS} s limit), so the linked count is a floor.")
 
 
 class OutOfCredits(RuntimeError):
@@ -58,7 +61,7 @@ class Budget:
             raise TimeoutError(method)
         self.credits += cost
         self.calls += 1
-        return self._call(method, params)
+        return self._call(method, params, deadline=self.deadline)
 
 
 def _instructions(tx):
@@ -305,9 +308,9 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
     except OutOfCredits:
         result["capped"] = True
         result["cant_check"].append(OUT_OF_CREDITS)
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):  # socket.timeout isn't TimeoutError on Python 3.9
         result["capped"] = True
-        result["cant_check"].append(OUT_OF_TIME)
+        result["cant_check"].append(OUT_OF_TIME if clock() >= budget.deadline else REQUEST_TIMED_OUT)
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
         result["cant_check"].append(f"{LABEL}: couldn't finish the creator/funder trace ({type(error).__name__}).")
     trades = cluster_selling.TradeStats(set(), 0)

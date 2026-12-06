@@ -257,13 +257,14 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
     rpc = cc.Rpc(rpc_url(), 0, WORKERS, 1, rps=None if os.environ.get("RPC_SOLANA") else 9)  # Helius free: 10 req/s
     wallet_pages = {}
 
-    def call(method, params):
+    def call(method, params, deadline=None):
+        kwargs = {} if deadline is None else {"deadline": deadline}
         # sniper profiling, funder tracing and the wallet-farm sample read the same 1,000-signature page per wallet
         if method == "getSignaturesForAddress" and params[1:] == [{"limit": 1000}]:
             if params[0] not in wallet_pages:
-                wallet_pages[params[0]] = rpc.call(method, params)
+                wallet_pages[params[0]] = rpc.call(method, params, **kwargs)
             return wallet_pages[params[0]]
-        return rpc.call(method, params)
+        return rpc.call(method, params, **kwargs)
 
     r = {"address": mint, "chain": "solana", "market": m, "notes": [], "extra_flags": [],
          "timings": timings if timings is not None else {}}

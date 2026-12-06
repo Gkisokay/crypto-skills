@@ -466,6 +466,17 @@ class DistinctTransactions(unittest.TestCase):
         txs = [create(), paid_sell(110, 4, "S", 1.5, ["B1"]), buy(110, 5, "B1", 2.5)]
         self.assertEqual(run(txs, ("S", "B1"), funder=lambda w: {"B1": "Hub", "S": "Hub"}.get(w)), (None, []))
 
+    def test_two_sellers_in_one_transaction_split_what_entered_the_pool(self):
+        # S1 and S2 each lose 6% but only 6% enters the pool (S2's is burned): 3% each, not 6% each
+        burn = {"program": "spl-token", "parsed": {"type": "burnChecked", "info": {
+            "account": acct("S2"), "mint": MINT, "tokenAmount": {"amount": str(round(pct(6) * 10 ** DEC)),
+                                                                 "decimals": DEC, "uiAmount": pct(6)}}}}
+        both = tx(110, 4, ["S1", "S2"], {("Pool", MINT, 0): (pct(50), pct(56)), ("S1", MINT, 0): (pct(6), 0.0),
+                                         ("S2", MINT, 0): (pct(6), 0.0)},
+                  [swap([xfer("S1", "Pool", pct(6))]), burn])
+        found, _ = run([create(), both, buy(111, 0, "B1", 2.5)], ("S1", "S2", "B1"), funder={"B1": "S1"}.get)
+        self.assertAlmostEqual(found["sold_share"], 0.03)
+
     def test_only_sells_of_1_percent_or_more_anchor(self):
         for share, fires in ((0.9, False), (1.0, True)):
             txs = [create()]

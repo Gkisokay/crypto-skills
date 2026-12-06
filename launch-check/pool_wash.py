@@ -27,8 +27,8 @@ CALL_CAP = 200
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 ZERO = "0x" + "0" * 40
 DEAD = "0x000000000000000000000000000000000000dead"
-CANT = ("Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s were checked, so it wasn't "
-        "checked.")
+CANT = ("Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s were checked, so it "
+        "wasn't checked.")
 
 
 def _address(topic):

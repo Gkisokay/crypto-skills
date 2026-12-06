@@ -60,8 +60,8 @@ class RealChain(unittest.TestCase):
         self.assertAlmostEqual(found["handed_share"], 0.2461, places=4)
         self.assertAlmostEqual(found["held_now"], 0.0921, places=4)
         self.assertEqual(pw.flag_text(found),
-                         "Pool wash handoff: 15 sells handed 24.6% of supply to 15 other wallets in the same transaction "
-                         "within 17 s of launch; those wallets hold 9.2% now.")
+                         "Pool wash handoff: 15 sells handed 24.6% of supply to 15 other wallets in the same "
+                         "transaction within 17 s of launch; those wallets hold 9.2% now.")
 
     def test_pocket_clean_launch_never_fires(self):
         self.assertEqual(run(fixture("pocket")), (None, None))

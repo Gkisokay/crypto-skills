@@ -247,9 +247,10 @@ def flag_text(found):
     sells = "sell" if found["pairs"] == 1 else "sells"
     wallets = "wallet" if found["receivers"] == 1 else "wallets"
     seconds = found["seconds"] if found["read_all"] else WINDOW_S
+    when = "in the opening block" if seconds == 0 else f"within {seconds} s of launch"
     funder = "; a receiving wallet shares a funder with the seller or creator" if found["shared_funder"] else ""
     return (f"Pool wash handoff: {floor}{found['pairs']} {sells} handed {floor}{found['handed_share']:.1%} of supply "
-            f"to {floor}{found['receivers']} other {wallets} in the same transaction within {seconds} s of launch"
+            f"to {floor}{found['receivers']} other {wallets} in the same transaction {when}"
             f"{funder}{_held(found, floor)}.")
 
 

@@ -164,6 +164,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(pw.flag_text(found), "Pool wash handoff: 2 sells handed 3.1% of supply to 2 other wallets in "
                                               "the same transaction within 2 s of launch; those wallets hold 3.1% now.")
 
+    def test_handoffs_in_the_opening_block_say_so(self):
+        d = self.world([0.015, 0.016])
+        for log in d["logs"]:
+            log["blockNumber"] = hex(self.T0)
+        self.assertEqual(pw.flag_text(run(d)[0]), "Pool wash handoff: 2 sells handed 3.1% of supply to 2 other wallets "
+                                                   "in the same transaction in the opening block; those wallets hold "
+                                                   "3.1% now.")
+
     def test_counts_are_floors_when_reading_stopped_early(self):
         # 62 handoffs handing 28.0% in 62 s; it fires on the first 50 read, so the rest are never read
         found, cant = run(self.world([0.02, 0.02] + [0.004] * 60))

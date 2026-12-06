@@ -205,7 +205,10 @@ def _maybe_same_tx(it, kinds):
 
 
 def _at_or_before(a, b):
-    """True when a is b or ran before it, False when after, None when their order in the slot isn't known."""
+    """True when a is b or ran before it, False when after, None when their order isn't known (a slot or, in one slot,
+    an index missing)."""
+    if a is not b and None in (a["slot"], b["slot"]):
+        return None
     if a is b or a["slot"] != b["slot"]:
         return a is b or a["slot"] < b["slot"]
     if a["index"] is None or b["index"] is None:
@@ -386,11 +389,11 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
         seller, sold, handed = _same_tx(it, kinds)
         if seller:
             out["pairs"].append({"item": it, "seller": seller, "sold": sold, "receivers": handed})
-    buys = [it for it in items if it["n"] not in skip and it["buys"]]
+    buys = [it for it in items if it["n"] not in skip and it["buys"] and it["slot"] is not None]
     links, nearby = {}, {}
     rank = {True: 2, None: 1, False: 0}
     for it in window:
-        for seller, sold in it["sells"].items():
+        for seller, sold in it["sells"].items() if it["slot"] is not None else ():
             if sold < min_sell:
                 continue
             for b in buys:

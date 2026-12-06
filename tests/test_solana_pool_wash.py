@@ -653,6 +653,20 @@ class DistinctTransactions(unittest.TestCase):
                          (None, ["Same-transaction handoff: couldn't read 2 transactions in full, so they weren't "
                                  "counted.", "Paid handoff: couldn't read 1 transaction in full, so it wasn't counted."]))
 
+    def test_a_transaction_without_a_slot_is_skipped_as_a_sell_or_buy_and_unordered_as_a_payment(self):
+        stray = buy(110, 9, "B3", 2.0)
+        del stray["slot"]
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2", "B3"]), buy(110, 5, "B1", 2.0),
+               buy(111, 0, "B2", 1.5), stray]
+        found, lines = run(txs, ("S", "B1", "B2", "B3"))
+        self.assertEqual((found["handoffs"], lines), (2, []))
+        pay = tx(105, 0, ["S"], {("S", MINT, 0): (pct(5), pct(5))}, [sol("S", "B1"), sol("S", "B2")])
+        del pay["slot"]
+        txs = [create(), pay, sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None),
+                         (None, ["Paid handoff: couldn't tell the order of 2 transactions in their slot, so they "
+                                 "weren't counted."]))
+
     def test_indices_from_signature_rows_order_the_slot(self):
         txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(110, 6, "B2", 1.5)]
         rows = [{"slot": t["slot"], "transactionIndex": t.pop("transactionIndex")} for t in txs]

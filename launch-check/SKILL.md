@@ -156,20 +156,22 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   transfers are ignored); a pool missing from the pair list isn't counted; a buy that reaches a wallet through an
   intermediary contract isn't credited to it. A cut-short trace, an RPC without archive nonce history, an unreadable
   payer or paid wallet, or a launch with no traceable creator or funder says so.
-  **On Solana** the same rule and wording run on SOL: the creator and its funder (the payer of the creator's first
-  transaction) are traced from 48 hours before launch to 24 hours after; a send counts when it is a plain SOL
-  transfer of 0.003 SOL or more (above a token account's rent) in a transaction that calls nothing but the System,
-  Compute Budget and Memo programs, to an on-curve wallet that is empty or System-owned, so pump.fun creator rewards
-  and fees, tips inside swaps, migrations and program-owned accounts drop out. A payer with more than 500
-  transactions inside that window isn't traced (serial deployers are busy for life, so only the window counts). Each
-  paid wallet's trades come from its token account for the coin, counted by owner. It needs a Helius RPC and stops at
-  600 Helius credits a check; a spent budget or time limit says the count is a floor. No live Solana positive has
-  been found yet (Dec 2026: the creators of three Proxima-tagged launches paid none of their launch buyers), so it is
-  tested on synthetic launches. Solana limits: funding through an exchange or Proxima's "CEX Funding" isn't seen;
-  wallets funded more than 48 hours before launch are missed (Proxima advises funding 24 hours or more ahead); a
-  creator paid by many wallets at once has one of them picked as "the funder"; SOL sent through any other program
-  (a multisend) isn't counted; coin held outside a wallet's associated token account isn't read; a drip seller's
-  history is read to 300 transactions, so its later sells are cut short.
+  **On Solana** the same rule and wording run on SOL: the creator and up to 3 wallets that paid it SOL (plain
+  transfers of 0.003 SOL or more inside the window, plus the one that paid it in its first transaction), most-paid
+  first, are traced from 48 hours before launch to 24 hours after; a send counts when it is a plain SOL transfer of
+  0.003 SOL or more (above a token account's rent) in a transaction that calls nothing but the System, Compute Budget
+  and Memo programs, or one in which the receiver co-signs and buys the coin, to an on-curve wallet that is empty or
+  System-owned, so pump.fun creator rewards and fees, tips inside swaps, migrations and program-owned accounts drop
+  out. A payer with more than 500 transactions inside that window isn't traced (serial deployers are busy for life, so
+  only the window counts); a busy creator is a couldn't-check line. Each paid wallet's trades come from its token
+  account for the coin, counted by owner. It needs a Helius RPC and stops at 600 Helius credits a check; a spent
+  budget or time limit says the count is a floor. No live Solana positive has been found yet (Dec 2026: the creators
+  of three Proxima-tagged launches paid none of their launch buyers), so it is tested on synthetic launches. Solana
+  limits: funding through an exchange or Proxima's "CEX Funding" isn't seen; wallets funded more than 48 hours before
+  launch are missed (Proxima advises funding 24 hours or more ahead); of a creator paid by many wallets at once only
+  the 3 that paid most are traced; SOL sent through any other program (a multisend) isn't counted; coin held outside a
+  wallet's associated token account isn't read; a drip seller's history is read to 300 transactions, so its later
+  sells are cut short.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

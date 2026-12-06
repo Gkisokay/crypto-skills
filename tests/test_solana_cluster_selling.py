@@ -306,8 +306,8 @@ class SyntheticLaunches(unittest.TestCase):
             chain.pay(T0 - 3600 + i, FUNDER, person(f"busy{i}"), 1_000)
         _r, result, call = run(chain)
         self.assertFalse(result["fires"])
-        self.assertIn("the funder has 504 transactions between 48 h before launch and 24 h after (over 500), so its "
-                      "sends weren't traced.", " ".join(result["notes"]))
+        self.assertIn("a wallet that paid the creator has 504 transactions between 48 h before launch and 24 h after "
+                      "(over 500), so its sends weren't traced.", " ".join(result["notes"]))
         self.assertLessEqual(result["credits"], 60)
 
     def test_a_busy_creator_is_a_cant_check_line_even_when_the_funder_was_traced(self):
@@ -385,6 +385,38 @@ class SyntheticLaunches(unittest.TestCase):
         self.assertIn("Creator-linked wallets: the creator's funder is unknown, so only the creator was traced.",
                       result["notes"])
         self.assertTrue(result["fires"])
+
+    def fan_in(self, payer_of_kids):
+        """Five wallets fund the creator inside the window, the first with the least; one of them pays the kids."""
+        chain = Chain()
+        payers = [person(f"fan{i}") for i in range(5)]
+        for payer, lamports in zip(payers, (50_000_000, 500_000_000, 300_000_000, 200_000_000, 100_000_000)):
+            chain.pay(T0 - 3000, payer, CREATOR, lamports)
+        for kid in KIDS:
+            chain.pay(T0 - 200, payers[payer_of_kids], kid, 40_000_000)
+            chain.trade(T0, kid, 30_000_000.0)
+        return run(chain)
+
+    def test_a_fan_in_traces_the_most_paid_senders(self):
+        _r, result, _ = self.fan_in(2)
+        self.assertTrue(result["fires"], result)
+        self.assertLessEqual(result["credits"], scs.CREDIT_CAP)
+
+    def test_a_fan_in_traces_at_most_three_senders(self):
+        _r, result, _ = self.fan_in(4)
+        self.assertEqual((result["funded"], result["fires"]), (0, False))
+
+    def test_a_fee_payer_that_sent_no_sol_isnt_the_funder(self):
+        chain = Chain()
+        stranger = person("stranger")
+        chain._tx(T0 - 86400, T0 - 86400, stranger, [{"programId": PUMP_PROGRAM, "data": "x"}], keys=[CREATOR])
+        for kid in KIDS:
+            chain.pay(T0 - 200, stranger, kid, 40_000_000)
+            chain.trade(T0, kid, 30_000_000.0)
+        _r, result, _ = run(chain)
+        self.assertIn("Creator-linked wallets: the creator's funder is unknown, so only the creator was traced.",
+                      result["notes"])
+        self.assertEqual((result["funded"], result["fires"]), (0, False))
 
     def test_trades_are_counted_by_owner(self):
         chain = Chain()

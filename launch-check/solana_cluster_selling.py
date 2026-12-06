@@ -1,14 +1,16 @@
 """CREATOR_CLUSTER_SELLING on Solana: wallets the creator or its funder paid SOL around launch that bought, hold or
 sold the coin. Same rule and wording as the EVM check (cluster_selling.assess and flag_text); only the data differs.
 
-Trace: the creator and its funder (the payer of the creator's first transaction). A root with more than
+Trace: the creator and up to MAX_EXTRA_ROOTS wallets that paid it SOL, most-paid first: those that sent it plain
+transfers inside the window and the one that paid it in its first transaction. A root with more than
 MAX_ROOT_WINDOW_TXS transactions inside the window is not traced: serial deployers are busy for life, so the cap counts
 the window, not the wallet's whole history. A send counts when it is a System-program transfer of MIN_LAMPORTS or more
 from the root, in a transaction that calls nothing but the System, Compute Budget and Memo programs (so pump.fun
 creator rewards, fees, tips inside swaps and migrations drop out) or in which the receiver co-signs and buys the coin
 (fund-and-buy in one transaction), to an on-curve wallet that is empty or System-owned. Each paid wallet's trades
-come from the history of its associated token account for the mint, counted by owner: a buy is the wallet gaining coin while an off-curve owner (a curve, pool or route) loses it; a sell is the
-reverse. Every read is charged against a CREDIT_CAP-credit Helius budget; when it runs out the check says so.
+come from the history of its associated token account for the mint, counted by owner: a buy is the wallet gaining
+coin while an off-curve owner (a curve, pool or route) loses it; a sell is the reverse. Every read is charged against
+a CREDIT_CAP-credit Helius budget; when it runs out the check says so.
 """
 import time
 
@@ -18,6 +20,7 @@ import solana_check
 
 MIN_LAMPORTS = 3_000_000  # 0.003 SOL, above a token account's rent (0.00203928 SOL): account-opening payments drop out
 MAX_ROOT_WINDOW_TXS = 500
+MAX_EXTRA_ROOTS = 3  # wallets that paid the creator, most-paid first; Proxima-style creators are paid by 10+ at once
 CREDIT_CAP = 600
 TRACE_SECONDS = 120
 SINGLE_READS_MAX = 10  # a token account with this many transactions or fewer is read one transaction at a time
@@ -143,6 +146,7 @@ def wallet_trades(txs, wallet, mint, recent_from_ts):
 
 
 def _first_funder(call, creator):
+    """(wallet, lamports) of the System transfer that paid the creator in its first transaction, or None."""
     page = call("getTransactionsForAddress", [creator, {
         "transactionDetails": "full", "sortOrder": "asc", "limit": 1, "encoding": "jsonParsed",
         "maxSupportedTransactionVersion": 1, "filters": {"status": "succeeded"}}]) or {}
@@ -151,10 +155,29 @@ def _first_funder(call, creator):
         return None
     for i in _instructions(data[0]):
         info = (i.get("parsed") or {}).get("info") or {} if isinstance(i.get("parsed"), dict) else {}
-        if i.get("programId") == solana_check.SYSTEM and info.get("destination") == creator and info.get("source"):
-            return info["source"] if info["source"] != creator else None
-    payer = solana_check.fee_payer(data[0])
-    return payer if payer != creator else None
+        source = info.get("source")
+        if (i.get("programId") == solana_check.SYSTEM and info.get("destination") == creator and source
+                and source != creator and not _is_program(source)):
+            return source, int(info.get("lamports") or 0)
+    return None
+
+
+def paid_in(txs, wallet):
+    """Wallet -> lamports it sent `wallet` in plain System transfers of MIN_LAMPORTS or more."""
+    out = {}
+    for tx in txs:
+        instructions = _instructions(tx)
+        if any(i.get("programId") not in PLAIN_PROGRAMS for i in instructions):
+            continue
+        for i in instructions:
+            parsed = i.get("parsed") if isinstance(i.get("parsed"), dict) else {}
+            info = parsed.get("info") or {}
+            source, lamports = info.get("source"), int(info.get("lamports") or 0)
+            if (i.get("programId") == solana_check.SYSTEM and parsed.get("type") == "transfer"
+                    and info.get("destination") == wallet and source and source != wallet
+                    and lamports >= MIN_LAMPORTS and not _is_program(source)):
+                out[source] = out.get(source, 0) + lamports
+    return out
 
 
 def _window_txs(call, root, lo, hi):
@@ -201,6 +224,11 @@ def _token_account_txs(call, account):
     return out, True
 
 
+def _busy(count):
+    more = "+" if count >= 1000 else ""
+    return f"{count:,}{more} transactions between 48 h before launch and 24 h after (over {MAX_ROOT_WINDOW_TXS})"
+
+
 def _count(n, noun):
     return f"{n:,} {noun}{'' if n == 1 else 's'}"
 
@@ -231,31 +259,32 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
     people, rows, first, balances = {}, {}, {}, {}
     cut_short = 0
     try:
-        funder = _first_funder(budget, creator)
-        if funder and _is_program(funder):
-            funder = None
-        if not funder:
+        funded_by = _first_funder(budget, creator)
+        sent, traced, payers = [], 0, {}
+        txs, count = _window_txs(budget, creator, lo, hi)
+        if txs is None:
+            result["cant_check"].append(f"{LABEL}: couldn't check: the creator's own sends weren't traced: "
+                                        f"{_busy(count)}.")
+        else:
+            sent += plain_sends(txs, creator, mint)
+            traced += 1
+            payers = paid_in(txs, creator)
+        if funded_by:
+            payers.setdefault(*funded_by)
+        roots = sorted(payers, key=lambda w: (-payers[w], w))[:MAX_EXTRA_ROOTS]
+        if not roots:
             result["notes"].append(f"{LABEL}: the creator's funder is unknown, so only the creator was traced.")
-        sent, traced = [], 0
-        for root, who in ((funder, "funder"), (creator, "creator")):
-            if not root:
-                continue
+        for root in roots:
             txs, count = _window_txs(budget, root, lo, hi)
             if txs is None:
-                more = "+" if count >= 1000 else ""
-                span = (f"{count:,}{more} transactions between 48 h before launch and 24 h after "
-                        f"(over {MAX_ROOT_WINDOW_TXS})")
-                if who == "creator":
-                    result["cant_check"].append(f"{LABEL}: couldn't check: the creator's own sends weren't traced: "
-                                                f"{span}.")
-                else:
-                    result["notes"].append(f"{LABEL}: the {who} has {span}, so its sends weren't traced.")
+                result["notes"].append(f"{LABEL}: a wallet that paid the creator has {_busy(count)}, so its sends "
+                                       "weren't traced.")
                 continue
             sent += plain_sends(txs, root, mint)
             traced += 1
         if not traced and not result["cant_check"]:
             result["cant_check"].append(cluster_selling.NO_ROOT)
-        roots = {creator} | ({funder} if funder else set())
+        roots = {creator, *roots}
         paid = {w: b for w, b in cluster_selling.funded_recipients(sent, lo, hi, roots, MIN_LAMPORTS).items()
                 if w != mint and not _is_program(w)}
         kinds = solana_check.account_kinds(budget, sorted(paid))

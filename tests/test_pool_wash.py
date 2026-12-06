@@ -154,6 +154,21 @@ class Rules(unittest.TestCase):
         self.assertEqual((found["pairs"], found["shared_funder"]), (1, True))
         self.assertIn("shares a funder with the seller or creator", pw.flag_text(found))
 
+    def test_counts_are_exact_when_every_sell_was_read(self):
+        found, _ = run(self.world([0.015, 0.016]))
+        self.assertEqual((found["candidates"], found["candidates_read"], found["read_all"]), (2, 2, True))
+        self.assertEqual(pw.flag_text(found), "Pool wash handoff: 2 sells handed 3.1% of supply to 2 other wallets in "
+                                              "the same transaction within 2 s of launch; those wallets hold 3.1% now.")
+
+    def test_counts_are_floors_when_reading_stopped_early(self):
+        # 62 handoffs handing 28.0% in 62 s; it fires on the first 50 read, so the rest are never read
+        found, cant = run(self.world([0.02, 0.02] + [0.004] * 60))
+        self.assertIsNone(cant)
+        self.assertEqual((found["candidates"], found["candidates_read"], found["read_all"]), (62, 50, False))
+        self.assertEqual(pw.flag_text(found), "Pool wash handoff: at least 50 sells handed at least 23.2% of supply to "
+                                              "at least 50 other wallets in the same transaction within 300 s of "
+                                              "launch; those wallets hold at least 23.2% now.")
+
     def test_two_small_handoffs_under_three_percent_do_not_fire(self):
         self.assertEqual(run(self.world([0.012, 0.012])), (None, None))
 

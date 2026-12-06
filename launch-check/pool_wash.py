@@ -11,8 +11,8 @@ receiver is an address that ends it with more of the coin, received from a pool 
 transaction is a handoff when the seller is the transaction's sender and a receiver is a person (a plain or EIP-7702
 wallet) other than the seller. It fires with MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one
 handoff of MIN_SINGLE or more whose receiver was first funded by the seller, the creator, or the first funder of
-either. Transactions are read largest handoff first, CHUNK at a time, until the rest can't change whether it fires,
-so on a busy launch the counts in the flag cover the transactions read by then.
+either. Transactions are read largest handoff first, CHUNK at a time, until the rest can't change whether it fires;
+when some were never read, the flag's counts and shares are floors and it doesn't say how soon they came.
 """
 import collections
 import math
@@ -209,16 +209,19 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
     except TimeoutError:
         return None, CANT
     return {"pairs": len(pairs), "receivers": len(wallets), "sold_share": sum(p["sold"] for p in pairs) / supply,
+            "candidates": len(found), "candidates_read": min(read, len(found)), "read_all": read >= len(found),
             "handed_share": handed / supply, "seconds": math.ceil(max(p["block"] - t0 for p in pairs) * block_time),
             "held_now": sum(int(v or "0x0", 16) for v in now) / supply, "shared_funder": shared,
             "wallets": wallets, "calls": state["calls"]}, None
 
 
 def flag_text(found):
+    floor = "" if found["read_all"] else "at least "
     sells = "sell" if found["pairs"] == 1 else "sells"
     wallets = "wallet" if found["receivers"] == 1 else "wallets"
+    seconds = found["seconds"] if found["read_all"] else WINDOW_S
     funder = "; a receiving wallet shares a funder with the seller or creator" if found["shared_funder"] else ""
-    return (f"Pool wash handoff: {found['pairs']} {sells} handed {found['handed_share']:.1%} of supply to "
-            f"{found['receivers']} other {wallets} in the same transaction within {found['seconds']} s of launch"
+    return (f"Pool wash handoff: {floor}{found['pairs']} {sells} handed {floor}{found['handed_share']:.1%} of supply "
+            f"to {floor}{found['receivers']} other {wallets} in the same transaction within {seconds} s of launch"
             f"{funder}; {'that wallet holds' if found['receivers'] == 1 else 'those wallets hold'} "
-            f"{found['held_now']:.1%} now.")
+            f"{floor}{found['held_now']:.1%} now.")

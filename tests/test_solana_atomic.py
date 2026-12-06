@@ -109,7 +109,7 @@ class Rule(unittest.TestCase):
         found = sa.detect(rows_for(txs, range(5)), txs, MINT, KINDS, TOTAL)
         self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
         self.assertAlmostEqual(found["creator_share"], 0.03)
-        self.assertTrue(sa.flag_text(found).endswith(" The creator took 3.0% in the bundle."), sa.flag_text(found))
+        self.assertTrue(sa.flag_text(found).endswith(" The creator took 3.0% in the tipped run."), sa.flag_text(found))
 
     def test_bro_shape_doesnt_fire(self):
         # BRO on mainnet: a tipped create with the creator's 17.88% dev buy, then one untipped two-signer transaction
@@ -346,7 +346,7 @@ class Wording(unittest.TestCase):
 
     def test_creator_clause_only_when_the_creator_took_a_share(self):
         text = sa.flag_text(dict(self.found(), creator_share=0.05, held_now=None))
-        self.assertTrue(text.endswith("with a Jito tip. The creator took 5.0% in the bundle."), text)
+        self.assertTrue(text.endswith("with a Jito tip. The creator took 5.0% in the tipped run."), text)
         self.assertNotIn("creator", sa.flag_text(dict(self.found(), creator_share=0.0001)))
 
     def test_unknown_holdings_drop_the_hold_clause(self):
@@ -566,7 +566,7 @@ class CheckSolana(unittest.TestCase):
         self.assertEqual(self.lines(out, "Likely bundle:"), [])
         self.assertEqual(self.lines(out, "Atomic launch bundle:"), [
             "Atomic launch bundle: 3 wallets took 6.0% of supply in the create transaction and the 3 right after it, in "
-            "the creation slot, with a Jito tip; they hold 1.5% now. The creator took 1.0% in the bundle."])
+            "the creation slot, with a Jito tip; they hold 1.5% now. The creator took 1.0% in the tipped run."])
         self.assertEqual(sum("6.0%" in f for f in out["extra_flags"]), 1, out["extra_flags"])
         self.assertTrue(out["verdict"].startswith("Main risk: a crowd of wallets"), out["verdict"])
 

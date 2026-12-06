@@ -4,7 +4,7 @@ right after it in the creation slot, when that run pays a Jito tip.
 Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
 on, in the creation slot, with a SOL transfer to a Jito tip account in its first 5 transactions (a bundle's most), is
 read as likely one bundle with the create; only those 5 count. The creator (the create's fee payer) isn't one of the
-wallets: what it buys in the bundle is reported on its own. The coin's migration (the curve's coin moving into a known pool, or the curve it launched on emptying into another program account) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+wallets: what it buys in the tipped run is reported on its own. The coin's migration (the curve's coin moving into a known pool, or the curve it launched on emptying into another program account) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
 pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
 thresholds as the EVM check (atomic_bundle.py).
 """
@@ -219,7 +219,7 @@ def _where(found):
 def flag_text(found, of_same_slot=False):
     held = f"; they hold {found['held_now']:.1%} now" if found.get("held_now") is not None else ""
     dev = found.get("creator_share") or 0.0
-    dev = f" The creator took {dev:.1%} in the bundle." if dev >= atomic_bundle.MIN_SHARE else ""
+    dev = f" The creator took {dev:.1%} in the tipped run." if dev >= atomic_bundle.MIN_SHARE else ""
     if of_same_slot:
         return (f"Atomic launch bundle: {found['recipients']} of the creation-slot buyers took {found['share']:.1%} of "
                 f"supply in {_where(found)}, with a Jito tip{held}.{dev}")

@@ -109,7 +109,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   account); coin minted straight to the creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+
   wallets of 0.25%+ each, 5%+ in all, not counting the creator (the create's fee payer); the creator's buys of 0.25%+
   in those 5 transactions (inside the create or after it) are added as their own sentence ("The creator took 17.9% in
-  the bundle."), and a
+  the tipped run."), and a
   tipped creator buy of 5%+ inside the create that isn't part of a bundle is a note ("The creator took 17.9% of supply
   inside the create transaction, with a Jito tip."), since the early-buyer lines don't count that buy.
   When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line (unless that

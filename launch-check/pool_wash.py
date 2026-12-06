@@ -256,11 +256,11 @@ def flag_text(found):
     funder = "; a receiving wallet shares a funder with the seller or creator" if found["shared_funder"] else ""
     return (f"Same-transaction handoff: {floor}{found['pairs']} {sells} handed {floor}{found['handed_share']:.1%} of "
             f"supply to {floor}{found['receivers']} other {wallets} in the same transaction {when}"
-            f"{funder}{_held(found, floor)}.")
+            f"{funder}{_held(found)}.")
 
 
-def _held(found, floor):
+def _held(found):
     if found["held_now"] is None:
         return ""
     return (f"; {'that wallet holds' if found['receivers'] == 1 else 'those wallets hold'} "
-            f"{floor}{found['held_now']:.1%} now")
+            f"{found['held_now']:.1%} now")

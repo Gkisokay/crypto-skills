@@ -102,6 +102,15 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   later holder snapshots miss them. Only tokens that left a swap source count, so a premine or team allocation doesn't
   fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
+  **On Solana** it reads the create transaction and the coin's transactions at the next consecutive transaction
+  indices in the creation slot, when that run pays a Jito tip (a SOL transfer to one of Jito's 8 tip accounts). Buys
+  are coin leaving the curve or a pool, counted per owner wallet (not per token account); coin minted straight to the
+  creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+ wallets of 0.25%+ each, 5%+ in all.
+  When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line; otherwise the
+  atomic line comes first and doesn't repeat the other line's numbers. Known limits: bundles aren't marked on-chain,
+  so one is inferred from consecutive indices plus a tip, and a sniper that tips on its own right after the create
+  looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; it needs Helius
+  (transaction order inside the slot), and on other RPCs it is listed under "Couldn't check".
 - **Same-transaction handoff (EVM only; flag ID POOL_WASH_HANDOFF, a historical name):** in the first 300 s after
   trading opens, a wallet sells into the pool and, in a transaction it sent itself, the pool hands the coin to a
   different plain wallet. Two or more of these handing 3%+ of

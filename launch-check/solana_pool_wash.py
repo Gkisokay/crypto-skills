@@ -10,11 +10,13 @@ come from the parsed token instructions (outer and inner), per owner, so a route
 accounts isn't a handoff, and what a receiver got is capped at its balance change, so a Token-2022 fee withheld on the
 way doesn't count.
 
-Distinct transactions (Solana only): the seller sells into the curve or a pool, and other people buy from it in their
-own transactions within SLOTS slots of the sell, summed over the buyers. A buy counts when a transaction the seller
-signed, at or before the buy, paid that buyer: SOL, any token, or the rent of an account the buyer owns. That payment
-is usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is the seller, the
-creator or the first funder of either counts too.
+Distinct transactions (Solana only): the seller sells MIN_SELL of supply or more into the curve or a pool, and other
+people buy from it in their own transactions within SLOTS slots of the sell, summed over the buyers. A buy counts when
+a launch-window transaction the seller signed, at or before the buy, paid that buyer: SOL, any token, or the rent of an
+account the buyer owns. Only transactions touching the coin are read, so a payment sent in one that doesn't (a plain
+SOL send before the buy) isn't seen. The payment is usually inside the sell transaction itself, so it costs no reads.
+A buyer whose first funder is the seller, the creator or the first funder of either counts too, unless that funder is
+busy (BUSY_SIGS signatures or more).
 
 Same thresholds as the EVM check: MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one of MIN_SINGLE or
 more to a wallet sharing a funder with the seller or creator. The data is the launch window solana_check already reads;
@@ -497,8 +499,9 @@ def flag_text(found):
     sold = f"{'sell' if found['sells'] == 1 else 'sells'} of {found['sold_share']:.1%}"
     bought = f"{floor}{found['receivers']} {wallets}"
     if found["paid_all"]:
+        where = "" if found["from_sell_tx"] else " in this coin"
         who = (f"the seller's own transaction{'' if found['from_sell_tx'] else 's'}" if one
-               else f"{found['sellers']} sellers' own transactions")
+               else f"{found['sellers']} sellers' own transactions") + where
         head = (f"{who} paid {bought} that bought {floor}{found['handed_share']:.1%} of supply within {SLOTS} slots of "
                 f"{'its' if one else 'their'} {sold}")
     else:

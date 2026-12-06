@@ -140,7 +140,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   soon. A funder that can't be found (a wallet swept of its gas, a failed balance search) is said, not read as none;
   holdings that can't be read are left out of the flag. When the full transfer history was too long to replay, the
   window is read again from the mint, capped like any log read: a launch with more transfers than that cap before the
-  window ends says it couldn't read the first 300 s.
+  window ends says it couldn't read the first 300 s. The Solana version (not in the report yet) reads only
+  transactions that touch the coin, so a seller's payment to a buyer sent in a separate transaction that doesn't
+  (a plain SOL send before the buy) isn't seen.
 - **Creator-linked wallets:** plain wallets the creator or its funder paid at least 0.001 of the native
   coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
   launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL

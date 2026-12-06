@@ -2,8 +2,9 @@
 
 Two shapes. Same transaction (the EVM rule): the seller signs, its coin goes into the curve or pool, and the curve or
 pool hands coin to another wallet in that transaction. Distinct transactions (Solana only): the seller sells, and other
-wallets buy from the curve or pool in their own transactions within 2 slots, each paid by a transaction the seller
-signed at or before its buy (or sharing a first funder with the seller or creator).
+wallets buy from the curve or pool in their own transactions within 2 slots of a 1%+ sell, each paid by a transaction
+touching the coin that the seller signed at or before its buy (or sharing a first funder that isn't busy with the
+seller or creator).
 
 $LAUNCH is real chain data (Dec 6 2026, a Raydium LaunchLab coin): the 30% wallet sold it all two slots after the
 create, and its sell transaction paid the three wallets that bought 29.15% at the next three indices; four slots later
@@ -435,10 +436,11 @@ class DistinctTransactions(unittest.TestCase):
         self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None), (None, []))
 
     def test_an_earlier_transaction_the_seller_signed_links(self):
-        pay = tx(105, 0, ["S"], {}, [sol("S", "B1"), sol("S", "B2")])
+        # only transactions touching the coin are read, so the text says where the payments were seen
+        pay = tx(105, 0, ["S"], {("S", MINT, 0): (pct(5), pct(5))}, [sol("S", "B1"), sol("S", "B2")])
         txs = [create(), pay, sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
         found, _ = run(txs, ("S", "B1", "B2"))
-        self.assertIn("the seller's own transactions paid 2 wallets", spw.flag_text(found))
+        self.assertIn("the seller's own transactions in this coin paid 2 wallets", spw.flag_text(found))
 
     def test_a_payment_from_someone_else_does_not_link(self):
         other = tx(110, 3, ["X"], {}, [sol("X", "B1"), xfer("X", "B2", 40.0, mint=QUOTE)] + rent("X", "B2"))

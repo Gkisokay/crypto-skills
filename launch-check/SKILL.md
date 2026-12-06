@@ -102,6 +102,11 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   later holder snapshots miss them. Only tokens that left a swap source count, so a premine or team allocation doesn't
   fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
+- **Pool wash handoff (EVM only):** in the first 300 s, a wallet sells into the pool and, in a transaction it sent
+  itself, the pool hands the coin to a different plain wallet. Two or more of these handing 3%+ of supply, or one of
+  2%+ to a wallet sharing a funder with the seller or creator, fire. Known limits: a wash sent through someone else's
+  transaction (a relayer, a smart-account bundle) isn't counted; a receiving wallet whose code can't be read isn't
+  counted.
 - **Creator-linked wallets (EVM only):** plain wallets the creator or its funder paid at least 0.001 of the native
   coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
   launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL

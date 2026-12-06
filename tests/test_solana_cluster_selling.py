@@ -510,6 +510,35 @@ class SyntheticLaunches(unittest.TestCase):
         _r, result, _ = run(chain)
         self.assertEqual((result["funded"], result["fires"]), (0, False))
 
+    def first_funder_and_fan_in(self, payer_of_kids):
+        """FUNDER pays the creator 1 SOL in its first transaction; three others pay it more before launch."""
+        chain = Chain()
+        chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        payers = [person(f"big{i}") for i in range(3)]
+        for payer, lamports in zip(payers, (4_000_000_000, 3_000_000_000, 2_000_000_000)):
+            chain.pay(T0 - 3000, payer, CREATOR, lamports)
+        payer = FUNDER if payer_of_kids is None else payers[payer_of_kids]
+        for kid in KIDS:
+            chain.pay(T0 - 200, payer, kid, 40_000_000)
+            chain.trade(T0, kid, 30_000_000.0)
+        return run(chain)
+
+    def test_the_first_funder_is_traced_even_when_others_paid_more(self):
+        _r, result, _ = self.first_funder_and_fan_in(None)
+        self.assertTrue(result["fires"], result)
+
+    def test_the_first_funder_leaves_the_top_paid_senders_traced(self):
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                _r, result, _ = self.first_funder_and_fan_in(rank)
+                self.assertTrue(result["fires"], result)
+
+    def test_the_first_funder_ranks_by_the_most_it_paid(self):
+        funded_by = (FUNDER, 5_000_000_000)
+        payers = {FUNDER: 10_000_000, KIDS[0]: 3_000_000_000, KIDS[1]: 2_000_000_000, KIDS[2]: 1_000_000_000}
+        self.assertEqual(scs.pick_roots(payers, funded_by), [FUNDER, KIDS[0], KIDS[1]])
+        self.assertEqual(scs.pick_roots(payers, None), [KIDS[0], KIDS[1], KIDS[2]])
+
     def test_a_fan_in_traces_at_most_three_senders(self):
         _r, result, _ = self.fan_in(4)
         self.assertEqual((result["funded"], result["fires"]), (0, False))
@@ -545,18 +574,19 @@ class RecordedNegatives(unittest.TestCase):
         # the creators' own window transactions (3 h before launch to 24 h after), the owners of the wallets they
         # paid, FOOD's first 100 mint transactions and the window of NINU's top-ranked funder, all as Helius sent them
         d = self.real()
-        expect = {"food": {"paid": 4, "payers": 12, "first_funder_ranked": False},
-                  "ninu": {"paid": 1, "payers": 10, "first_funder_ranked": True}}
+        expect = {"food": {"paid": 4, "payers": 11, "first_funder": False},
+                  "ninu": {"paid": 1, "payers": 10, "first_funder": True}}
         for name, want in expect.items():
             with self.subTest(name=name):
                 coin = d[name]
                 txs, creator, mint = coin["window_txs"], coin["creator"], coin["mint"]
                 lo, hi = coin["t0"] - cs.WINDOW_BEFORE_S, coin["t0"] + cs.WINDOW_AFTER_S
-                payers = scs.paid_in(txs, creator)
+                payers = scs.paid_in([t for t in txs if t["blockTime"] <= coin["t0"]], creator)
                 self.assertEqual(len(payers), want["payers"])  # a fan-in of equal payments, as Proxima advises
                 funded_by = scs._first_funder(lambda m, p, deadline=None: {"data": txs[:1]}, creator)
-                roots = sorted(payers, key=lambda w: (-payers[w], w))[:scs.MAX_EXTRA_ROOTS]
-                self.assertEqual(bool(funded_by) and funded_by[0] in roots, want["first_funder_ranked"])
+                roots = scs.pick_roots(payers, funded_by)
+                self.assertEqual(bool(funded_by), want["first_funder"])
+                self.assertTrue(not funded_by or funded_by[0] in roots)
                 sent = scs.plain_sends(txs, creator, mint)
                 if coin.get("funder_window_txs"):
                     funder_sends = scs.plain_sends(coin["funder_window_txs"], roots[0], mint)

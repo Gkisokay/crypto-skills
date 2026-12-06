@@ -2,15 +2,16 @@
 sold the coin. Same rule and wording as the EVM check (cluster_selling.assess and flag_text); only the data differs.
 
 Trace: the creator and up to MAX_EXTRA_ROOTS wallets that paid it SOL, most-paid first: those that sent it plain
-transfers inside the window up to launch (a later payer is a tip, donor or client, not its side) and the one that
-paid it in its first transaction. A root with more than MAX_ROOT_WINDOW_TXS transactions inside the window is not
-traced: serial deployers are busy for life, so the cap counts the window, not the wallet's whole history. A send counts when it is a System-program transfer of MIN_LAMPORTS or more
-from the root, in a transaction that calls nothing but the System, Compute Budget and Memo programs (so pump.fun
-creator rewards, fees, tips inside swaps and migrations drop out) or in which the receiver co-signs and buys the coin
-(fund-and-buy in one transaction), to an on-curve wallet that is empty or System-owned. Each paid wallet's trades
-come from the history of its associated token account for the mint, counted by owner: a buy is the wallet gaining
-coin while an off-curve owner (a curve, pool or route) loses it; a sell is the reverse. Every read is charged against
-a CREDIT_CAP-credit Helius budget; when it runs out the check says so.
+transfers inside the window up to launch (a later payer is a tip, donor or client, not its side) and the one that paid
+it in its first transaction, which is always traced. A root with more than MAX_ROOT_WINDOW_TXS transactions inside the
+window is not traced: serial deployers are busy for life, so the cap counts the window, not the wallet's whole
+history. A send counts when it is a System-program transfer of MIN_LAMPORTS or more from the root, in a transaction
+that calls nothing but the System, Compute Budget and Memo programs (so pump.fun creator rewards, fees, tips inside
+swaps and migrations drop out) or in which the receiver co-signs and buys the coin (fund-and-buy in one transaction),
+to an on-curve wallet that is empty or System-owned. Each paid wallet's trades come from the history of its associated
+token account for the mint, counted by owner: a buy is the wallet gaining coin while an off-curve owner (a curve, pool
+or route) loses it; a sell is the reverse. Every read is charged against a CREDIT_CAP-credit Helius budget; when it
+runs out the check says so.
 """
 import socket
 import time
@@ -213,6 +214,18 @@ def paid_in(txs, wallet):
     return out
 
 
+def pick_roots(payers, funded_by):
+    """Up to MAX_EXTRA_ROOTS wallets that paid the creator, most-paid first, the first-transaction funder always among
+    them, ranked by the most it paid (in that first transaction or before launch)."""
+    amounts = dict(payers)
+    if funded_by:
+        amounts[funded_by[0]] = max(amounts.get(funded_by[0], 0), funded_by[1])
+    ranked = sorted(amounts, key=lambda w: (-amounts[w], w))
+    if not funded_by or funded_by[0] in ranked[:MAX_EXTRA_ROOTS]:
+        return ranked[:MAX_EXTRA_ROOTS]
+    return ranked[:MAX_EXTRA_ROOTS - 1] + [funded_by[0]]
+
+
 def _window_txs(call, root, lo, hi):
     """The root's transactions between lo and hi (None when there are more than MAX_ROOT_WINDOW_TXS) and how many
     there are."""
@@ -316,9 +329,7 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
             sent += plain_sends(txs, creator, mint)
             traced += 1
             payers = paid_in([tx for tx in txs if (tx.get("blockTime") or 0) <= t0], creator)
-        if funded_by:
-            payers.setdefault(*funded_by)
-        roots = sorted(payers, key=lambda w: (-payers[w], w))[:MAX_EXTRA_ROOTS]
+        roots = pick_roots(payers, funded_by)
         if not roots and traced:
             result["notes"].append(f"{LABEL}: the creator's funder is unknown, so only the creator was traced.")
         for root in roots:

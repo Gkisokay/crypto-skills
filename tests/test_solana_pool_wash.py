@@ -142,6 +142,8 @@ def kinds(*people):
 
 def run(txs, people, **kw):
     kw.setdefault("read_until", T0 + spw.WINDOW_S)
+    if kw.get("funder") is not None:
+        kw.setdefault("busy", lambda wallet: False)
     return spw.check(txs, MINT, kinds(*people), SUPPLY, creator="Creator", **kw)
 
 
@@ -295,6 +297,17 @@ class SameTransaction(unittest.TestCase):
         found, lines = run(txs, ("S1", "R1"), funder=lambda w: {"R1": "Elsewhere"}.get(w))
         self.assertEqual((found, lines), (None, []))
 
+    def test_a_busy_shared_funder_never_links(self):
+        # the receiver and the creator were both first funded by a hub with 500+ signatures (an exchange, a bot)
+        txs = [create(), handoff(103, 5, "S1", 2.5, "R1")]
+        funders = {"R1": "Hub", "Creator": "Hub"}.get
+        self.assertEqual(run(txs, ("S1", "R1"), funder=funders, busy=lambda w: w == "Hub"), (None, []))
+        self.assertTrue(run(txs, ("S1", "R1"), funder=funders, busy=lambda w: False)[0]["shared_funder"])
+
+    def test_a_funder_lookup_needs_a_busy_check(self):
+        with self.assertRaises(TypeError):
+            spw.check([create()], MINT, kinds(), SUPPLY, funder=lambda w: None)
+
     def test_a_funder_that_cant_be_found_says_so(self):
         def funder(wallet):
             raise pool_wash.FunderNotFound(wallet)
@@ -438,6 +451,12 @@ class DistinctTransactions(unittest.TestCase):
         found, _ = run(txs, ("S", "B1"), funder=lambda w: {"B1": "Hub", "S": "Hub"}.get(w))
         self.assertTrue(found["shared_funder"])
 
+    def test_buyers_sharing_a_busy_funder_with_the_seller_do_not_fire(self):
+        txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 1.9), buy(111, 0, "B2", 1.5)]
+        funders = {"S": "Hub", "B1": "Hub", "B2": "Hub"}.get
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=funders, busy=lambda w: w == "Hub"), (None, []))
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=funders)[0]["handoffs"], 2)
+
     def test_buyers_sharing_a_funder_with_the_seller_fire_without_a_payment(self):
         txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 1.6), buy(111, 0, "B2", 1.5)]
         found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: {"B1": "S", "B2": "S"}.get(w))
@@ -475,7 +494,7 @@ class ExistingSolanaFixtures(unittest.TestCase):
         kinds = {o: k if solana_check.on_curve(solana_check.b58decode(o)) else "program"
                  for o, k in d["owner_kinds"].items()}
         return spw.check(d["txs"], d["mint"], kinds, d["supply_ui"], read_until=d["txs"][0]["blockTime"] + 300,
-                         funder=funder)
+                         funder=funder, busy=funder and (lambda w: False))
 
     def test_none_fires(self):
         for name in ("solana_bro.json", "solana_spin.json", "solana_antitrump.json"):

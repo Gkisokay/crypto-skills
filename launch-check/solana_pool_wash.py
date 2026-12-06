@@ -30,6 +30,7 @@ WINDOW_S = 180  # launch_check.LAUNCH_WINDOW_S, the window solana_check reads (p
 SLOTS = 2
 SECONDS = pool_wash.SECONDS
 READ_CAP = 40
+BUSY_SIGS = 500
 TOKEN_PROGRAMS = ("spl-token", "spl-token-2022")
 TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
 INIT_ACCOUNT = ("initializeAccount", "initializeAccount2", "initializeAccount3")
@@ -337,12 +338,36 @@ def scan(txs, mint, kinds, rows=None):
     return out
 
 
-def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, holding=None, read_until=None,
+def _shared_funder(find, is_busy, c, creator):
+    """True when a receiver's first funder is the seller, the creator or the first funder of either, and that funder
+    isn't busy; None when not, but a funder that could have matched couldn't be found."""
+    missing = []
+
+    def first(wallet):
+        try:
+            return find(wallet)
+        except pool_wash.FunderNotFound:
+            missing.append(wallet)
+            return None
+
+    linked = {c["seller"], creator} - {None}
+    linked |= {first(a) for a in list(linked)} - {None}
+    for wallet in c["receivers"]:
+        f = first(wallet)
+        if f in linked and not is_busy(f):
+            return True
+    return None if missing else False
+
+
+def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=None, holding=None, read_until=None,
           seconds=SECONDS, read_cap=READ_CAP, clock=time.monotonic):
     """(found or None, couldn't-check lines). supply: the launch denominator (solana_check.launch_supply).
     funder(wallet) -> its first funder or None, raising pool_wash.FunderNotFound when it can't be found;
-    holding(wallet) -> the coin it holds now (ui). read_until: the time up to which the launch window was read in
+    busy(wallet) -> True when it has BUSY_SIGS signatures or more (an exchange, a faucet, a bot), required with funder:
+    a busy funder never links; holding(wallet) -> the coin it holds now (ui). read_until: the time up to which the launch window was read in
     full; earlier than WINDOW_S after trading opened makes the counts floors."""
+    if funder is not None and busy is None:
+        raise TypeError("funder needs busy: a busy funder must never link")
     s = scan(txs, mint, kinds, rows)
     if not supply or s["open"] is None:
         return None, []
@@ -351,15 +376,20 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, holdin
     start = s["open"]["time"]
     complete = read_until is None or read_until >= start + WINDOW_S
     budget = _Budget(seconds, read_cap, clock)
-    cache = {}
+    cache, busy_cache = {}, {}
 
-    def first_funder(_rpc, wallet, receiver=False):
+    def first_funder(wallet):
         if wallet not in cache:
             cache[wallet] = budget(funder, wallet)
         return cache[wallet]
 
+    def is_busy(wallet):
+        if wallet not in busy_cache:
+            busy_cache[wallet] = budget(busy, wallet)
+        return busy_cache[wallet]
+
     def shared(c):
-        return pool_wash._shared_funder(None, first_funder, c, creator)
+        return _shared_funder(first_funder, is_busy, c, creator)
 
     same = [{"seller": p["seller"], "receivers": p["receivers"], "amount": sum(p["receivers"].values()), "base": True,
              "shared": "unchecked", "pair": p} for p in s["pairs"]]

@@ -498,6 +498,18 @@ class SyntheticLaunches(unittest.TestCase):
         self.assertTrue(result["fires"], result)
         self.assertLessEqual(result["credits"], scs.CREDIT_CAP)
 
+    def test_a_wallet_that_pays_the_creator_after_launch_isnt_its_funder(self):
+        # a tip, donation or promo fee after launch: the payer's own pre-funded snipers aren't the creator's side
+        chain = Chain()
+        whale = person("whale")
+        chain.trade(T0 - 86400, CREATOR, 1.0)  # its first transaction is its own
+        for kid in KIDS:
+            chain.pay(T0 - 600, whale, kid, 40_000_000)
+            chain.trade(T0, kid, 30_000_000.0)
+        chain.pay(T0 + 7200, whale, CREATOR, 100_000_000)
+        _r, result, _ = run(chain)
+        self.assertEqual((result["funded"], result["fires"]), (0, False))
+
     def test_a_fan_in_traces_at_most_three_senders(self):
         _r, result, _ = self.fan_in(4)
         self.assertEqual((result["funded"], result["fires"]), (0, False))

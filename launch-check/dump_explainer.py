@@ -4,6 +4,7 @@ import http.client
 import time
 import urllib.parse
 
+import block_grid
 import creator_network
 
 
@@ -410,15 +411,18 @@ def _block_timestamp(budget, block):
 def _block_at(budget, timestamp, head, head_ts, block_time):
     if timestamp >= head_ts:
         return head
-    lo = max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
-    hi = head
+    floor = max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
+    # probes sit on block_grid's fixed grid; one below the floor counts as at or before the timestamp and one past the
+    # head as after it, without a call
+    lo, hi = block_grid.bracket(floor, head)
     while lo < hi:
         middle = (lo + hi + 1) // 2
-        if _block_timestamp(budget, middle) <= timestamp:
+        if middle < floor or (middle < head and _block_timestamp(budget, middle) <= timestamp) or (
+                middle == head and head_ts <= timestamp):  # the head isn't probed: a lagging node can return null
             lo = middle
         else:
             hi = middle - 1
-    return lo
+    return min(max(lo, floor), head)
 
 
 def _v4_coin_side(token, currency_quote, raw_ratio, listed, unit, quote_unit):

@@ -8,6 +8,8 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import block_grid
+
 
 SERIAL_MIN = 3
 SERIAL_MAX_NEW_CREATORS = 150
@@ -334,27 +336,25 @@ def _block_times(rpc, blocks, stop):
 
 
 def _block_at(rpc, target, head, head_ts, block_time_s, stop):
-    lo = max(min(int(head - (head_ts - target) / block_time_s * 1.5) - 1000, head), 0)
-    hi = head
-    while lo < hi:
-        middle = (lo + hi) // 2
-        if _block_times(rpc, [middle], stop)[middle] < target:
-            lo = middle + 1
-        else:
-            hi = middle
-    return lo
+    return _blocks_at(rpc, [target], head, head_ts, block_time_s, stop)[target]
 
 
 def _blocks_at(rpc, targets, head, head_ts, block_time_s, stop):
-    states = {
-        target: [max(min(int(head - (head_ts - target) / block_time_s * 1.5) - 1000, head), 0), head]
-        for target in set(targets)
-    }
-    block_times = {}
+    """First block at or after each target time, searched in [floor, head]. Probes sit on block_grid's fixed grid; one
+    below the floor counts as before the target and one past the head as after it, without a call."""
+    floors = {target: max(min(int(head - (head_ts - target) / block_time_s * 1.5) - 1000, head), 0)
+              for target in set(targets)}
+    states = {target: list(block_grid.bracket(floor, head)) for target, floor in floors.items()}
+    block_times = {head: head_ts}  # never probed: a lagging node can return null for the head
+
+    def before(target, block):
+        return block < floors[target] or (block <= head and block_times[block] < target)
+
     while any(lo < hi for lo, hi in states.values()):
         _remaining(stop)
-        middles = {(lo + hi) // 2 for lo, hi in states.values() if lo < hi}
-        missing = [block for block in middles if block not in block_times]
+        needed = {(lo + hi) // 2 for target, (lo, hi) in states.items()
+                  if lo < hi and floors[target] <= (lo + hi) // 2 <= head}
+        missing = [block for block in needed if block not in block_times]
         if missing:
             block_times.update(_block_times(rpc, missing, stop))
         for target, bounds in states.items():
@@ -362,11 +362,11 @@ def _blocks_at(rpc, targets, head, head_ts, block_time_s, stop):
             if lo >= hi:
                 continue
             middle = (lo + hi) // 2
-            if block_times[middle] < target:
+            if before(target, middle):
                 bounds[0] = middle + 1
             else:
                 bounds[1] = middle
-    return {target: bounds[0] for target, bounds in states.items()}
+    return {target: min(max(bounds[0], floors[target]), head) for target, bounds in states.items()}
 
 
 def _number(value):

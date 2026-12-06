@@ -535,6 +535,14 @@ class CheckSolana(unittest.TestCase):
         self.assertEqual(sum("6.0%" in f for f in out["extra_flags"]), 1, out["extra_flags"])
         self.assertTrue(out["verdict"].startswith("Main risk: a crowd of wallets"), out["verdict"])
 
+    def test_a_tipped_creator_dev_buy_is_a_note(self):
+        # early-buyer lines never count the buy inside the create, so no line covers the creator: it lands in notes
+        txs = [create(0.06, tip=True), buy(A, 0.005, 0.94)]
+        out = self.run_check(txs, rows_for(txs, [3, 4]))
+        sentence = "The creator took 6.0% of supply inside the create transaction, with a Jito tip."
+        self.assertIn(sentence, out["notes"])
+        self.assertFalse(any(sentence in f for f in out["extra_flags"]), out["extra_flags"])
+
     def test_unreadable_run_is_a_cant_check_line_and_the_rest_stands(self):
         txs = bundled_launch()
         rows = [{"signature": f"s{i}", "slot": SLOT, "blockTime": 1_800_000_000, "err": None} for i in range(len(txs))]

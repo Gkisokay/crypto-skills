@@ -110,7 +110,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   wallets of 0.25%+ each, 5%+ in all, not counting the creator (the create's fee payer); the creator's buys of 0.25%+
   in those 5 transactions (inside the create or after it) are added as their own sentence ("The creator took 17.9% in
   the bundle."), and a
-  tipped creator buy that isn't part of a bundle is named as the creator's.
+  tipped creator buy of 5%+ inside the create that isn't part of a bundle is a note ("The creator took 17.9% of supply
+  inside the create transaction, with a Jito tip."), since the early-buyer lines don't count that buy.
   When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line (unless that
   line says the wallets are mostly sniper bots, which always stays its own line); otherwise the
   atomic line comes first and doesn't repeat the other line's numbers. When the run's tipped buys are fewer than 3

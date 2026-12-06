@@ -332,6 +332,14 @@ class SameTransaction(unittest.TestCase):
         self.assertEqual(run(txs, ("S1", "R1"), funder=funders, busy=lambda w: w == "Hub"), (None, []))
         self.assertTrue(run(txs, ("S1", "R1"), funder=funders, busy=lambda w: False)[0]["shared_funder"])
 
+    def test_a_wallet_first_funded_by_the_seller_or_creator_itself_links_even_when_busy(self):
+        txs = [create(), handoff(103, 5, "S1", 2.5, "R1")]
+        for funder in ("S1", "Creator"):
+            found, lines = run(txs, ("S1", "R1"), funder={"R1": funder}.get, busy=lambda w: True)
+            self.assertTrue(found and found["shared_funder"], funder)
+        paid = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.5)]
+        self.assertIsNotNone(run(paid, ("S", "B1"), funder={"B1": "S"}.get, busy=lambda w: True)[0])
+
     def test_a_funder_lookup_needs_a_busy_check(self):
         with self.assertRaises(TypeError):
             spw.check([create()], MINT, kinds(), SUPPLY, funder=lambda w: None)

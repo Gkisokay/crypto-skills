@@ -18,7 +18,8 @@ more, sent, wrapped, or in an account opened for or closed to the buyer, or any 
 pool trades it against. Opening an account for the buyer (its rent alone) isn't paying it. Only transactions touching
 the coin are read, so a payment sent in one that doesn't (a plain SOL send before the buy) isn't seen. The payment is
 usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is the seller, the creator
-or the first funder of either counts too, unless that funder is busy (BUSY_SIGS signatures or more).
+or the first funder of either counts too, unless that funder is a first funder that is busy (BUSY_SIGS signatures or
+more); the seller or creator itself counts even when busy.
 
 Same thresholds as the EVM check: MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one of MIN_SINGLE or
 more to a wallet sharing a funder with the seller or creator. The data is the launch window solana_check already reads;
@@ -410,8 +411,8 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
 
 
 def _shared_funder(find, is_busy, c, creator):
-    """True when a receiver's first funder is the seller, the creator or the first funder of either, and that funder
-    isn't busy; None when not, but a funder that could have matched couldn't be found."""
+    """True when a receiver's first funder is the seller or the creator, or the first funder of either that isn't busy;
+    None when not, but a funder that could have matched couldn't be found."""
     missing = []
 
     def first(wallet):
@@ -421,11 +422,11 @@ def _shared_funder(find, is_busy, c, creator):
             missing.append(wallet)
             return None
 
-    linked = {c["seller"], creator} - {None}
-    linked |= {first(a) for a in list(linked)} - {None}
+    direct = {c["seller"], creator} - {None}
+    linked = direct | {first(a) for a in direct} - {None}
     for wallet in c["receivers"]:
         f = first(wallet)
-        if f in linked and not is_busy(f):
+        if f in direct or f in linked and not is_busy(f):
             return True
     return None if missing else False
 

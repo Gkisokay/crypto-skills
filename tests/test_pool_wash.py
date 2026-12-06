@@ -71,12 +71,12 @@ class RealChain(unittest.TestCase):
         # is a smart account inside an ERC-4337 bundle, not the transaction's sender
         d = fixture("zora_hook")
         self.assertEqual(len(candidates(d)), 1)
-        self.assertEqual(pw.confirmed_pairs(FakeRpc(d), candidates(d)), [])
+        self.assertEqual(pw.confirmed_pairs(FakeRpc(d), candidates(d))[0], [])
 
     def test_pool_paying_its_fee_contract_while_a_wallet_sells(self):
         d = fixture("aero_fees")  # the seller is the sender here; the coin out of the pool goes to a contract
         self.assertEqual(len(candidates(d)), 1)
-        self.assertEqual(pw.confirmed_pairs(FakeRpc(d), candidates(d)), [])
+        self.assertEqual(pw.confirmed_pairs(FakeRpc(d), candidates(d))[0], [])
 
 
 class Rules(unittest.TestCase):
@@ -139,6 +139,39 @@ class Rules(unittest.TestCase):
         h, logs = self.sell(9, "0x" + "19" * 20, "0x" + "89" * 20, 10 ** 26, 10 ** 26, block=self.T0 + 301)
         d["logs"] += logs
         self.assertEqual(len(candidates(d)), 1)
+
+    def test_a_receiver_whose_code_cant_be_read_is_not_counted_and_said(self):
+        d = self.world([0.015, 0.016])
+        d["codes"]["0x" + "82" * 20] = None
+        self.assertEqual(run(d), (None, "Pool wash handoff: couldn't read 1 receiving wallet, so it wasn't counted."))
+
+    def test_unread_receivers_are_not_said_when_it_fires_anyway(self):
+        d = self.world([0.015, 0.016, 0.017])
+        d["codes"]["0x" + "83" * 20] = None
+        found, cant = run(d)
+        self.assertEqual((found["pairs"], cant), (2, None))
+
+    def test_one_large_unread_receiver_is_said(self):
+        d = self.world([0.025])
+        d["codes"]["0x" + "81" * 20] = None
+        self.assertEqual(run(d), (None, "Pool wash handoff: couldn't read 1 receiving wallet, so it wasn't counted."))
+
+    def test_unread_receivers_that_change_nothing_are_not_said(self):
+        d = self.world([0.005])
+        d["codes"]["0x" + "81" * 20] = None
+        self.assertEqual(run(d), (None, None))
+
+    def test_a_sell_whose_sender_cant_be_read_is_not_counted_and_said(self):
+        d = self.world([0.015, 0.016])
+        d["tx"]["0x" + f"{2:064x}"] = None
+        self.assertEqual(run(d), (None, "Pool wash handoff: couldn't read 1 sell transaction, so it wasn't counted."))
+
+    def test_empty_and_zero_code_are_plain_wallets(self):
+        for code in ("", "0x0"):
+            d = self.world([0.015, 0.016])
+            d["codes"]["0x" + "82" * 20] = code
+            found, cant = run(d)
+            self.assertEqual((found["pairs"], cant), (2, None), code)
 
     def test_budget_runs_out_says_so(self):
         found, cant = run(self.world([0.015, 0.016]), call_cap=1)

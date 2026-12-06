@@ -86,25 +86,44 @@ def candidates(token, logs, targets, launch_tx, t0, block_time):
 
 
 def _person(code):
-    return code in (None, "0x") or code.startswith("0xef0100")
+    return code is not None and (code in ("", "0x", "0x0") or code.lower().startswith("0xef0100"))
 
 
 def confirmed_pairs(rpc, found):
-    """The candidates sold by the transaction's own sender and handed to people: [{"tx", "block", "seller", "sold",
-    "receivers"}]. A seller who isn't the sender is a smart account in a bundle, a solver's or relayer's customer."""
-    senders = [(tx or {}).get("from", "").lower()
-               for tx in rpc.batch([("eth_getTransactionByHash", [c["tx"]]) for c in found])]
-    found = [(c, sender) for c, sender in zip(found, senders) if sender in c["sellers"]]
-    receivers = sorted({a for c, sender in found for a in c["receivers"] if a != sender})
-    codes = rpc.batch([("eth_getCode", [a, "latest"]) for a in receivers]) if receivers else []
-    people = {a for a, code in zip(receivers, codes) if _person(code)}
-    pairs = []
+    """(pairs, loose, unread). pairs: the candidates sold by the transaction's own sender and handed to people, [{"tx",
+    "block", "seller", "sold", "receivers"}]. loose: what each pair would hand ({tx: raw}) if every wallet and sender
+    that couldn't be read counted. unread: {"receivers", "senders"}, how many of those there were. A seller who isn't
+    the sender is a smart account in a bundle, a solver's or relayer's customer."""
+    txs = rpc.batch([("eth_getTransactionByHash", [c["tx"]]) for c in found])
+    senders = [None if tx is None else tx["from"].lower() for tx in txs]
+    found = [(c, sender) for c, sender in zip(found, senders) if sender is None or sender in c["sellers"]]
+    receivers = sorted({a for c, _sender in found for a in c["receivers"]})
+    codes = dict(zip(receivers, rpc.batch([("eth_getCode", [a, "latest"]) for a in receivers]) if receivers else []))
+    unread = {"receivers": len({a for c, sender in found if sender for a in c["receivers"] if codes[a] is None}),
+              "senders": sum(sender is None for sender in senders)}
+    pairs, loose = [], {}
     for c, sender in found:
-        handed = {a: v for a, v in c["receivers"].items() if a in people}
-        if handed:
+        handed = {a: v for a, v in c["receivers"].items() if _person(codes[a])}
+        maybe = sum(v for a, v in c["receivers"].items() if codes[a] is None or _person(codes[a]))
+        if maybe:
+            loose[c["tx"]] = maybe
+        if sender and handed:
             pairs.append({"tx": c["tx"], "block": c["block"], "seller": sender, "sold": c["sellers"][sender],
                           "receivers": handed})
-    return pairs
+    return pairs, loose, unread
+
+
+def _unread_line(pairs, loose, unread, supply):
+    """The couldn't-check line when counting the wallets and senders that couldn't be read could make it fire."""
+    strict = {p["tx"]: sum(p["receivers"].values()) for p in pairs}
+    could = (len(loose) >= MIN_PAIRS and sum(loose.values()) >= MIN_TOTAL * supply
+             or any(v >= MIN_SINGLE * supply > strict.get(tx, 0) for tx, v in loose.items()))
+    parts = [f"{n} {what}{'' if n == 1 else 's'}" for what, n in (("receiving wallet", unread["receivers"]),
+                                                                   ("sell transaction", unread["senders"])) if n]
+    if not could or not parts:
+        return None
+    one = unread["receivers"] + unread["senders"] == 1
+    return f"Pool wash handoff: couldn't read {' and '.join(parts)}, so {'it was' if one else 'they were'}n't counted."
 
 
 def _shared_funder(rpc, funder, pair, creator):
@@ -123,19 +142,20 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
     state = {"calls": 0, "capped": False}
     budget = creator_network.BudgetRpc(rpc, clock() + seconds, call_cap, state, clock=clock)
     try:
-        pairs = confirmed_pairs(budget, found)
+        pairs, loose, unread = confirmed_pairs(budget, found)
+        unread = _unread_line(pairs, loose, unread, supply)
         handed = sum(sum(p["receivers"].values()) for p in pairs)
         shared = False
         if not (len(pairs) >= MIN_PAIRS and handed >= MIN_TOTAL * supply):
             large = [p for p in pairs if sum(p["receivers"].values()) >= MIN_SINGLE * supply]
             if not large:
-                return None, None
+                return None, unread
             if funder is None:
                 return None, ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same "
                               "transaction, but who funded that wallet wasn't checked.")
             shared = any(_shared_funder(budget, funder, p, (creator or "").lower() or None) for p in large)
             if not shared:
-                return None, None
+                return None, unread
         wallets = sorted({a for p in pairs for a in p["receivers"]})
         now = budget.batch([("eth_call", [{"to": token, "data": "0x70a08231" + "0" * 24 + a[2:]}, "latest"])
                             for a in wallets])

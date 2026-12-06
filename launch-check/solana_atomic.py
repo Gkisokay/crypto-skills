@@ -136,9 +136,10 @@ def flag_text(found, of_same_slot=False):
 
 
 def report_lines(found, same_slot, same_slot_line, suffix):
-    """The lines for the atomic bundle and the same-slot buyer flag. Same wallets: one atomic line carrying the same-slot
-    line's wallet profile (suffix). The bundle a part of the same-slot buyers: both, the atomic line without the
-    same-slot numbers. Otherwise each line as it is."""
+    """The lines for the atomic bundle and the same-slot buyer flag; the atomic line comes first, so it leads the verdict
+    over a same-severity same-slot line. Same wallets: one atomic line carrying the same-slot line's wallet profile
+    (suffix). The bundle a part of the same-slot buyers: both, the atomic line without the same-slot numbers. Otherwise
+    each line as it is."""
     if not found:
         return [same_slot_line] if same_slot_line else []
     if not same_slot_line:
@@ -147,5 +148,5 @@ def report_lines(found, same_slot, same_slot_line, suffix):
     if wallets == same:
         return [flag_text(found) + suffix]
     if wallets < same:
-        return [same_slot_line, flag_text(found, of_same_slot=True)]
-    return [same_slot_line, flag_text(found)]
+        return [flag_text(found, of_same_slot=True), same_slot_line]
+    return [flag_text(found), same_slot_line]

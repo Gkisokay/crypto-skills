@@ -300,7 +300,7 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
 
     creator, txs, groups, bought = None, [], [], {}
     sol_checks = {"flags": [], "notes": [], "cant_check": []}
-    creator_cant = []
+    creator_cant, atomic_cant = [], []
     if sigs:
         first = call("getTransaction", [sigs[0]["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
         creator = fee_payer(first)
@@ -320,6 +320,8 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
         for p in pools:
             kinds[p] = "program"
         launch_total = launch_supply(total, txs, mint, kinds)
+        import solana_atomic
+        atomic, atomic_cant = solana_atomic.check(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total)
         bought, slot_of, first_ts, handoffs, hand_times, peak_held = early_flows(txs, mint, kinds, t0)
         people = [w for w in sorted({w for w in owners if kinds.get(w) == "person"}) if bought.get(w, 0) > 0]
         r["launch"]["early_buyers"] = len(people)
@@ -333,20 +335,26 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
         if capped:
             r["notes"].append(f"Sniper/fresh profiling ran on the top {snipers.MAX_PROFILED_WALLETS} of {len(people)} early wallets by size.")
         same_slot = [w for w in people if slot_of[w] == slot0]
-        if len(same_slot) >= 3:
-            r["extra_flags"].append(snipers.same_block_take_flag(same_slot, t0, buys, launch_total, profiles))
+        same_slot_line = (snipers.same_block_take_flag(same_slot, t0, buys, launch_total, profiles)
+                          if len(same_slot) >= 3 else "")
         groups = cc.bundle_groups(t0, buys, launch_total, peak_held)
         groups = snipers.relabel_bundle_groups(groups, t0, buys, launch_total, profiles, held=peak_held)
         fan = [s for s in sorted(handoffs) if handoff_flags(s, bought, handoffs, hand_times, launch_total, None)]
         holds = {}
         try:
-            need = {x for g in groups for x in g["wallets"]}
+            need = {x for g in groups for x in g["wallets"]} | set((atomic or {}).get("wallets") or [])
             for s in fan:
                 need.update(w for w, a in handoffs.get(s, {}).items() if a > 0 and bought.get(w, 0.0) <= 0)
             for w in need:
                 holds[w] = holding(call, w, mint)
         except RuntimeError:
             holds = None
+        if atomic:
+            if holds is not None:
+                atomic["held_now"] = sum(holds.get(w, 0.0) for w in atomic["wallets"]) / launch_total
+            r["launch"]["atomic_bundle"] = atomic
+        r["extra_flags"] += solana_atomic.report_lines(atomic, same_slot, same_slot_line,
+                                                       snipers.sniper_suffix(same_slot, profiles, t0))
         if groups:
             suffix = snipers.sniper_suffix(people, profiles, t0)
             r["extra_flags"] += [x + suffix if snipers.EARLY_TAKERS_RE.search(x) else x
@@ -438,6 +446,7 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
         "Only the first 3 minutes after creation are read (up to 150 transactions), so a busy launch is only partly covered.",
     ] + sol_checks["cant_check"] + hp_cant + ([m["copycat_cant_check"]] if m and m.get("copycat_cant_check") else [])
     r["cant_check"].extend(trap_cant_check)
+    r["cant_check"] += atomic_cant
     r["cant_check"] += [x for x in creator_cant if x not in r["cant_check"]]
     creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
     r["cant_check"] += [x for x in creator_network_cant if x not in r["cant_check"]]

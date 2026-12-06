@@ -9,6 +9,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import solana_atomic as sa  # noqa: E402
@@ -199,16 +200,18 @@ class Wording(unittest.TestCase):
     def test_same_slot_covering_more_wallets_keeps_both_without_repeating_numbers(self):
         same = "Likely bundle: 6 wallets took 12.0% in the launch block; of the 6 profiled, 0 look like sniper bots (1,000+ txs) and 6 are fresh wallets made for this launch."
         lines = sa.report_lines(self.found(), [CREATOR, A, B, C, D, "Other"], same, "")
-        self.assertEqual(lines[0], same)
-        self.assertEqual(lines[1], "Atomic launch bundle: 4 of the creation-slot buyers took 7.0% of supply in the create "
+        self.assertEqual(lines[1], same)
+        self.assertEqual(lines[0], "Atomic launch bundle: 4 of the creation-slot buyers took 7.0% of supply in the create "
                                    "transaction and the 3 right after it, with a Jito tip; they hold 1.0% now.")
-        self.assertNotIn("12.0%", lines[1])
-        self.assertNotIn(" 6 ", lines[1])
+        self.assertNotIn("12.0%", lines[0])
+        self.assertNotIn(" 6 ", lines[0])
+        self.assertEqual(verdict.primary_flag(lines)["code"], "ATOMIC_LAUNCH_BUNDLE")
 
     def test_different_wallets_keep_both_full_lines(self):
         same = "Likely bundle: 3 wallets took 9.0% in the launch block; of the 3 profiled, 0 look like sniper bots (1,000+ txs) and 3 are fresh wallets made for this launch."
         lines = sa.report_lines(self.found(), [A, B, D], same, "")
-        self.assertEqual(lines, [same, sa.flag_text(self.found())])
+        self.assertEqual(lines, [sa.flag_text(self.found()), same])
+        self.assertEqual(verdict.primary_flag(lines)["code"], "ATOMIC_LAUNCH_BUNDLE")
 
     def test_no_same_slot_line_leaves_the_atomic_line_alone(self):
         self.assertEqual(sa.report_lines(self.found(), [], "", ""), [sa.flag_text(self.found())])
@@ -272,6 +275,84 @@ class ExistingFixtures(unittest.TestCase):
         found, run = self.run_fixture("antitrump")
         self.assertIsNone(found)
         self.assertEqual(len(run), 1)
+
+
+class CheckSolana(unittest.TestCase):
+    """check_solana end to end with the RPC and the other stages stubbed: the atomic line lands in the report, folds with
+    the same-slot buyer line, and a run it can't read is a couldn't-check line with the rest of the report intact."""
+
+    def run_check(self, txs, rows):
+        import creator
+        import creator_network
+        import dump_explainer
+        import launch_check as cc
+
+        class Rpc:
+            url = "https://mainnet.helius-rpc.com/?api-key=test"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def call(self, method, params):
+                if method == "getAccountInfo":
+                    return {"value": {"data": {"parsed": {"info": {"supply": str(int(TOTAL * 10 ** DEC)), "decimals": DEC}}}}}
+                if method == "getTransaction":
+                    return txs[0]
+                if method in ("getTokenLargestAccounts", "getMultipleAccounts"):
+                    return {"value": []}
+                if method == "getSignaturesForAddress":
+                    return []
+                raise AssertionError((method, params))
+
+        kinds = dict(KINDS)
+        with mock.patch.object(cc, "Rpc", Rpc), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(sc, "launch_sigs", return_value=(rows, False)), \
+                mock.patch.object(sc, "launch_txs", return_value=txs), \
+                mock.patch.object(sc, "account_kinds", side_effect=lambda call, ws: {w: kinds.get(w, "program") for w in ws}), \
+                mock.patch.object(sc, "holding", side_effect=lambda call, w, mint: ui(0.005) if w in KINDS else 0.0), \
+                mock.patch.object(sc, "first_funders", return_value=([], 0)), \
+                mock.patch.object(sc.snipers, "solana_wallet_profiles", return_value={}), \
+                mock.patch.object(sc.solana_traps, "mint_trap_findings", return_value=([], [], [])), \
+                mock.patch.object(sc.solana_liquidity, "apply_solana_checks",
+                                  return_value={"flags": [], "notes": [], "cant_check": []}), \
+                mock.patch.object(sc.holder_patterns, "solana_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(creator, "add_solana_creator_checks", return_value=[]), \
+                mock.patch.object(creator_network, "add_solana_creator_network"), \
+                mock.patch.object(dump_explainer, "add_solana_dump_explainer"):
+            return sc.check_solana(cc, MINT, None)
+
+    def lines(self, out, start):
+        return [f for f in out["extra_flags"] if f.startswith(start)]
+
+    def test_same_wallets_give_one_atomic_line(self):
+        txs = [create(0.0), buy(A, 0.02, 1.0), buy(B, 0.02, 0.98), buy(C, 0.02, 0.96, tip=True)]
+        out = self.run_check(txs, rows_for(txs, [7, 8, 9, 10]))
+        self.assertEqual(self.lines(out, "Likely bundle:"), [])
+        self.assertEqual(self.lines(out, "Atomic launch bundle:"), [
+            "Atomic launch bundle: 3 wallets took 6.0% of supply in the create transaction and the 3 right after it, in "
+            "the creation slot, with a Jito tip; they hold 1.5% now."])
+        self.assertIn("ATOMIC_LAUNCH_BUNDLE", [c["code"] for c in out["flag_codes"]])
+        self.assertEqual(out["launch"]["atomic_bundle"]["recipients"], 3)
+        self.assertNotIn(sa.CANT_CHECK, out["cant_check"])
+
+    def test_creator_buy_in_the_create_gives_both_lines(self):
+        txs = bundled_launch()
+        out = self.run_check(txs, rows_for(txs, [7, 8, 9, 10]))
+        self.assertEqual(len(self.lines(out, "Likely bundle: 3 wallets took 6.0% in the launch block")), 1)
+        self.assertEqual(self.lines(out, "Atomic launch bundle:"), [
+            "Atomic launch bundle: 4 wallets took 7.0% of supply in the create transaction and the 3 right after it, in "
+            "the creation slot, with a Jito tip; they hold 2.0% now."])
+        self.assertTrue(out["verdict"].startswith("Main risk: a crowd of wallets"), out["verdict"])
+
+    def test_unreadable_run_is_a_cant_check_line_and_the_rest_stands(self):
+        txs = bundled_launch()
+        rows = [{"signature": f"s{i}", "slot": SLOT, "blockTime": 1_800_000_000, "err": None} for i in range(len(txs))]
+        out = self.run_check(txs, rows)
+        self.assertIn(sa.CANT_CHECK, out["cant_check"])
+        self.assertEqual(self.lines(out, "Atomic launch bundle:"), [])
+        self.assertEqual(len(self.lines(out, "Likely bundle: 3 wallets took 6.0% in the launch block")), 1)
+        self.assertEqual(out["launch"]["early_buyers"], 3)
 
 
 if __name__ == "__main__":

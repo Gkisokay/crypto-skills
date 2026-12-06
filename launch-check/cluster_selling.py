@@ -187,9 +187,9 @@ def _pct(value, places):
     return f"{value:.{places}%}"
 
 
-def flag_text(found, last_sell_age_s=None, sell_span_s=None):
+def flag_text(found, last_sell_age_s=None, sell_span_s=None, paid_by="the creator or its funder"):
     """Measured facts only, and one soft judgment at the end. A selling clause appears only when they sold."""
-    parts = [f"{LABEL}: {_count(found['market_wallets'], 'linked wallet')} (paid by the creator or its funder before they "
+    parts = [f"{LABEL}: {_count(found['market_wallets'], 'linked wallet')} (paid by {paid_by} before they "
              "first got the coin)"]
     if found["net"] >= MIN_SHARE:
         parts.append(f" took {_pct(found['net'], 1)} of supply "

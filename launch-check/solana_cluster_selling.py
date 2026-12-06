@@ -1,5 +1,6 @@
-"""CREATOR_CLUSTER_SELLING on Solana: wallets the creator or its funder paid SOL around launch that bought, hold or
-sold the coin. Same rule and wording as the EVM check (cluster_selling.assess and flag_text); only the data differs.
+"""CREATOR_CLUSTER_SELLING on Solana: wallets the creator or a wallet that paid it paid SOL around launch that bought,
+hold or sold the coin. Same rule and wording as the EVM check (cluster_selling.assess and flag_text) except who the
+roots are (PAID_BY); only the data differs.
 
 Trace: the creator and up to MAX_EXTRA_ROOTS wallets that paid it SOL, most-paid first: those that sent it plain
 transfers inside the window up to launch (a later payer is a tip, donor or client, not its side) and the one that paid
@@ -22,6 +23,7 @@ import solana_check
 
 MIN_LAMPORTS = 3_000_000  # 0.003 SOL, above a token account's rent (0.00203928 SOL): account-opening payments drop out
 MAX_ROOT_WINDOW_TXS = 500
+PAID_BY = "the creator or a wallet that paid it"  # roots are payers of the creator, not only its first-tx funder
 MAX_EXTRA_ROOTS = 3  # wallets that paid the creator, most-paid first; Proxima-style creators are paid by 10+ at once
 CREDIT_CAP = 600
 TRACE_SECONDS = 120
@@ -420,7 +422,7 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
         last = found["recent"]["last_block"]
         age = max(now - last, 0) if last is not None else None
         span = max(last - t0, 0) if last is not None else None
-        r.setdefault("extra_flags", []).append(cluster_selling.flag_text(found, age, span))
+        r.setdefault("extra_flags", []).append(cluster_selling.flag_text(found, age, span, PAID_BY))
     result["calls"], result["credits"] = budget.calls, budget.credits
     result["seconds"] = round(max(clock() - started, 0.0), 3)
     return result

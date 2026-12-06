@@ -186,8 +186,8 @@ class SyntheticLaunches(unittest.TestCase):
         self.assertAlmostEqual(result["net"], 0.10)
         self.assertAlmostEqual(result["held"], 0.10)
         self.assertEqual(r["extra_flags"], [
-            "Creator-linked wallets: 4 linked wallets (paid by the creator or its funder before they first got the "
-            "coin) took 10.0% of supply net of their sells and sold 17% of their take within 24 h of launch; they "
+            "Creator-linked wallets: 4 linked wallets (paid by the creator or a wallet that paid it before they "
+            "first got the coin) took 10.0% of supply net of their sells and sold 17% of their take within 24 h of launch; they "
             "hold 10.0% now. No sells in the last 24 h; last sell 48 h ago. This looks like one operator spreading "
             "supply over several wallets."])
         self.assertEqual(verdict.flag_codes(r["extra_flags"])[0]["code"], "CREATOR_CLUSTER_SELLING")

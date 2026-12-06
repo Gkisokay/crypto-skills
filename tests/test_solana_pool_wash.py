@@ -10,8 +10,10 @@ $LAUNCH is real chain data (Dec 6 2026, a Raydium LaunchLab coin): the 30% walle
 create, and its sell transaction paid the three wallets that bought 29.15% at the next three indices. (Four slots later
 one of those three sold 1.98% and paid a wallet that bought 1.91%; that pair is left out because the buyer's account
 couldn't be confirmed as System-owned.) The rest are
-synthetic transactions in the jsonParsed shape, and the BRO, SPIN and ANTITRUMP launch windows already in fixtures.
+synthetic transactions in the jsonParsed shape, the first page of the $BEAR and $NINU launch windows (real chain data,
+Dec 6 2026, with instructions), and the BRO, SPIN and ANTITRUMP launch windows already in fixtures.
 """
+import gzip
 import json
 import sys
 import unittest
@@ -34,6 +36,9 @@ T0 = 1_800_000_000
 
 
 def load(name):
+    if name.endswith(".gz"):
+        with gzip.open(FIX / name, "rt") as f:
+            return json.load(f)
     return json.loads((FIX / name).read_text())
 
 
@@ -532,6 +537,37 @@ class DistinctTransactions(unittest.TestCase):
         txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(110, 6, "B2", 1.5)]
         rows = [{"slot": t["slot"], "transactionIndex": t.pop("transactionIndex")} for t in txs]
         self.assertIsNotNone(run(txs, ("S", "B1", "B2"), rows=rows)[0])
+
+
+class BearAndNinu(unittest.TestCase):
+    """The first 100 succeeded transactions of two pump.fun launches, with their instructions: $BEAR's cover 5 s,
+    $NINU's 43 s."""
+
+    def check(self, name, funder=None, busy=None):
+        d = load(name)
+        return spw.check(d["txs"], d["mint"], d["owner_kinds"], d["supply_ui"], read_until=d["txs"][-1]["blockTime"],
+                         funder=funder, busy=busy)
+
+    def test_bear_small_sells_and_dip_buyers_do_not_fire_even_with_one_hub_funding_everyone(self):
+        # every sell in the first 5 s is under 1% of supply and paid no buyer; dip buyers near them don't count, even
+        # when every wallet's first funder is the same hub, busy (an exchange) or not
+        partial = ["Same-transaction handoff: only the first 5 s after trading opened were read, so later sells "
+                   "weren't checked."]
+        self.assertEqual(self.check("solana_pool_wash_bear.json.gz"), (None, partial))
+        for busy in (lambda w: w == "Hub", lambda w: False):
+            self.assertEqual(self.check("solana_pool_wash_bear.json.gz", lambda w: "Hub", busy), (None, partial))
+
+    def test_ninu_sells_that_pay_the_next_buyers_fire(self):
+        # 12 wallets sell and, in the same transactions, open accounts for and send wrapped SOL to fresh wallets that
+        # buy at the next indices
+        found, lines = self.check("solana_pool_wash_ninu.json.gz")
+        self.assertEqual(lines, [])
+        self.assertEqual((found["rule"], found["sellers"], found["sells"], found["receivers"]), ("paid", 12, 16, 25))
+        self.assertTrue(found["paid_all"] and found["from_sell_tx"])
+        self.assertAlmostEqual(found["handed_share"], 0.958, places=3)
+        self.assertEqual(spw.flag_text(found),
+                         "Same-transaction handoff: 12 sellers' own transactions paid at least 25 wallets that bought "
+                         "at least 95.8% of supply within 2 slots of their sells of 98.7%, within 43 s of launch.")
 
 
 class ExistingSolanaFixtures(unittest.TestCase):

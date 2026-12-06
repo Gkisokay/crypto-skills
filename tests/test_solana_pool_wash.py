@@ -601,6 +601,14 @@ class DistinctTransactions(unittest.TestCase):
         self.assertEqual(spw.CANT_PAID, "Paid handoff: ran out of time or RPC calls before the buys near sells in the "
                                         "first 180 s were checked, so it wasn't checked.")
 
+    def test_a_buyer_near_two_sells_is_checked_against_both_sellers(self):
+        # B1 and B2 buy right after S1's and S2's sells; their first funder is S2, the later seller
+        txs = [create(), sell(110, 4, "S1", 5.0), sell(110, 6, "S2", 4.0), buy(110, 7, "B1", 1.6),
+               buy(111, 0, "B2", 1.5)]
+        found, _ = run(txs, ("S1", "S2", "B1", "B2"), funder={"B1": "S2", "B2": "S2"}.get)
+        self.assertEqual((found["handoffs"], found["sellers"], found["sells"]), (2, 1, 1))
+        self.assertAlmostEqual(found["sold_share"], 0.04)
+
     def test_a_funder_path_that_stops_once_it_fires_gives_floors(self):
         txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.5), buy(111, 0, "B2", 1.5)]
         found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: {"B1": "S", "B2": "S"}.get(w))

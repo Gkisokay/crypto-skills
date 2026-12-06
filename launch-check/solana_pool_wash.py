@@ -17,9 +17,9 @@ when a launch-window transaction the seller signed, at or before the buy, paid t
 more, sent, wrapped, or in an account opened for or closed to the buyer, or any of the coin or of the token the curve or
 pool trades it against. Opening an account for the buyer (its rent alone) isn't paying it. Only transactions touching
 the coin are read, so a payment sent in one that doesn't (a plain SOL send before the buy) isn't seen. The payment is
-usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is the seller, the creator
-or the first funder of either counts too, unless that funder is a first funder that is busy (BUSY_SIGS signatures or
-more); the seller or creator itself counts even when busy.
+usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is a seller it bought near,
+the creator or the first funder of either counts too, unless that funder is a first funder that is busy (BUSY_SIGS
+signatures or more); the seller or creator itself counts even when busy.
 
 Same thresholds as the EVM check: MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one of MIN_SINGLE or
 more to a wallet sharing a funder with the seller or creator. The data is the launch window solana_check already reads;
@@ -387,7 +387,7 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
         if seller:
             out["pairs"].append({"item": it, "seller": seller, "sold": sold, "receivers": handed})
     buys = [it for it in items if it["n"] not in skip and it["buys"]]
-    links = {}
+    links, nearby = {}, {}
     rank = {True: 2, None: 1, False: 0}
     for it in window:
         for seller, sold in it["sells"].items():
@@ -400,19 +400,22 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
                     if wallet == seller or not _person(kinds, wallet) or amount <= 0:
                         continue
                     paid, how, unread = _paid(items, seller, b, wallet, mint)
+                    nearby.setdefault((b["n"], wallet), {}).setdefault(seller, (it, sold))
                     old = links.get((b["n"], wallet))
                     if old is None or rank[paid] > rank[old["paid"]]:
                         links[(b["n"], wallet)] = {"sell": it, "seller": seller, "sold": sold, "buy": b,
-                                                   "wallet": wallet, "amount": min(amount, sold), "paid": paid,
+                                                   "wallet": wallet, "bought": amount, "amount": min(amount, sold),
+                                                   "paid": paid,
                                                    "how": how if paid is None else None, "unread": unread,
                                                    "payer": how if paid is True else None}
-    out["links"] = list(links.values())
+    out["links"] = [dict(k, sells_near=nearby[key]) for key, k in links.items()]
     return out
 
 
 def _shared_funder(find, is_busy, c, creator):
-    """True when a receiver's first funder is the seller or the creator, or the first funder of either that isn't busy;
-    None when not, but a funder that could have matched couldn't be found."""
+    """The seller, of the candidate's sellers in order, when a receiver's first funder is that seller or the creator,
+    or the first funder of either that isn't busy; None when none, but a funder that could have matched couldn't be
+    found; False otherwise."""
     missing = []
 
     def first(wallet):
@@ -422,12 +425,13 @@ def _shared_funder(find, is_busy, c, creator):
             missing.append(wallet)
             return None
 
-    direct = {c["seller"], creator} - {None}
-    linked = direct | {first(a) for a in direct} - {None}
-    for wallet in c["receivers"]:
-        f = first(wallet)
-        if f in direct or f in linked and not is_busy(f):
-            return True
+    for seller in c["sellers"]:
+        direct = {seller, creator} - {None}
+        linked = direct | {first(a) for a in direct} - {None}
+        for wallet in c["receivers"]:
+            f = first(wallet)
+            if f in direct or f in linked and not is_busy(f):
+                return seller
     return None if missing else False
 
 
@@ -461,12 +465,20 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
         return busy_cache[wallet]
 
     def shared(c):
-        return _shared_funder(first_funder, is_busy, c, creator)
+        seller = _shared_funder(first_funder, is_busy, c, creator)
+        if not seller:
+            return seller
+        if "link" in c and not c["base"] and seller != c["link"]["seller"]:
+            it, sold = c["link"]["sells_near"][seller]
+            c["link"] = dict(c["link"], seller=seller, sell=it, sold=sold, amount=min(c["link"]["bought"], sold))
+            c["amount"] = c["link"]["amount"]
+        return True
 
-    same = [{"seller": p["seller"], "receivers": p["receivers"], "amount": sum(p["receivers"].values()), "base": True,
-             "shared": "unchecked", "pair": p} for p in s["pairs"]]
-    near = [{"seller": k["seller"], "receivers": {k["wallet"]: k["amount"]}, "amount": k["amount"],
-             "base": k["paid"] is True, "shared": "unchecked", "link": k} for k in s["links"] if k["paid"] is not None]
+    same = [{"sellers": [p["seller"]], "receivers": p["receivers"], "amount": sum(p["receivers"].values()),
+             "base": True, "shared": "unchecked", "pair": p} for p in s["pairs"]]
+    near = [{"sellers": [k["seller"]] + [w for w in k["sells_near"] if w != k["seller"]],
+             "receivers": {k["wallet"]: k["amount"]}, "amount": k["amount"], "base": k["paid"] is True,
+             "shared": "unchecked", "link": k} for k in s["links"] if k["paid"] is not None]
     lines, out_of_reads = [], False
     for cands, no_funder, not_found, cant in ((same, NO_FUNDER_SAME, NOT_FOUND, CANT),
                                               (near, NO_FUNDER, NOT_FOUND_BUYERS, CANT_PAID)):

@@ -11,7 +11,8 @@ receiver is an address that ends it with more of the coin, received from a pool 
 transaction is a handoff when the seller is the transaction's sender and a receiver is a person (a plain or EIP-7702
 wallet) other than the seller. It fires with MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one
 handoff of MIN_SINGLE or more whose receiver was first funded by the seller, the creator, or the first funder of
-either.
+either. Transactions are read largest handoff first, CHUNK at a time, until the rest can't change whether it fires,
+so on a busy launch the counts in the flag cover the transactions read by then.
 """
 import collections
 import math
@@ -25,6 +26,7 @@ MIN_TOTAL = 0.03
 MIN_SINGLE = 0.02
 SECONDS = 20
 CALL_CAP = 200
+CHUNK = 50  # candidates read at a time, largest first
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 ZERO = "0x" + "0" * 40
 DEAD = "0x000000000000000000000000000000000000dead"
@@ -131,6 +133,17 @@ def _unread_line(pairs, loose, unread, supply):
     return f"Pool wash handoff: couldn't read {' and '.join(parts)}, so {'it was' if one else 'they were'}n't counted."
 
 
+def _open(pairs, rest, supply):
+    """Whether reading the rest of the candidates (largest first) can still change whether it fires: not once it
+    fires, nor when they hand too little to make it fire."""
+    handed = sum(sum(p["receivers"].values()) for p in pairs)
+    if len(pairs) >= MIN_PAIRS and handed >= MIN_TOTAL * supply:
+        return False
+    most = [sum(c["receivers"].values()) for c in rest]
+    return (len(pairs) + len(most) >= MIN_PAIRS and handed + sum(most) >= MIN_TOTAL * supply
+            or most[0] >= MIN_SINGLE * supply)
+
+
 def _shared_funder(rpc, funder, pair, creator):
     linked = {pair["seller"], creator} - {None}
     linked |= {funder(rpc, a) for a in list(linked)} - {None}
@@ -142,13 +155,20 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
     """(found, couldn't-check line): found is None when nothing fires. t0: the block trading opened. logs: the coin's
     Transfer logs from the mint; targets: its pools, the v4 PoolManager and routers; funder(rpc, address) -> first
     native funder or None."""
-    found = candidates(token, logs, targets, launch_tx, t0, block_time)
+    found = sorted(candidates(token, logs, targets, launch_tx, t0, block_time),
+                   key=lambda c: -sum(c["receivers"].values()))
     if not found or not supply:
         return None, None
     state = {"calls": 0, "capped": False}
     budget = creator_network.BudgetRpc(rpc, clock() + seconds, call_cap, state, clock=clock)
     try:
-        pairs, loose, unread = confirmed_pairs(budget, found)
+        pairs, loose, unread, read = [], {}, {"receivers": 0, "senders": 0}, 0
+        while read < len(found) and _open(pairs, found[read:], supply):
+            more = confirmed_pairs(budget, found[read:read + CHUNK])
+            pairs += more[0]
+            loose.update(more[1])
+            unread = {k: unread[k] + more[2][k] for k in unread}
+            read += CHUNK
         unread = _unread_line(pairs, loose, unread, supply)
         handed = sum(sum(p["receivers"].values()) for p in pairs)
         shared = False

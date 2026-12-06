@@ -194,6 +194,39 @@ class Rules(unittest.TestCase):
         self.assertEqual(cant, "Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s "
                                "were checked, so it wasn't checked.")
 
+    def bundled(self, d, count, share):
+        """count sells by smart accounts in someone else's transaction, each paying share of supply to a plain wallet
+        (a hook paying a fee recipient): candidates from the logs alone that never confirm."""
+        for n in range(1000, 1000 + count):
+            seller, receiver = f"0x{0xa0 << 152 | n:040x}", f"0x{0xb0 << 152 | n:040x}"
+            h, logs = self.sell(n, seller, receiver, int(share * 2 * self.SUPPLY), int(share * self.SUPPLY),
+                                block=self.T0 + 50)
+            d["logs"] += logs
+            d["tx"][h] = {"from": "0x" + "4b" * 20, "to": "0x" + "4c" * 20}
+            d["codes"][receiver] = "0x"
+        return d
+
+    def test_many_small_bundled_sells_dont_use_up_the_budget_before_the_handoffs(self):
+        d = self.bundled(self.world([0.015, 0.016]), 250, 0.00001)
+        found, cant = run(d)
+        self.assertIsNone(cant)
+        self.assertEqual((found["pairs"], found["receivers"]), (2, 2))
+        self.assertLessEqual(found["calls"], pw.CALL_CAP)
+
+    def test_small_sells_that_cant_change_the_outcome_arent_read(self):
+        d = self.bundled(self.world([0.012]), 250, 0.00001)
+        calls = []
+        rpc = FakeRpc(d)
+        rpc.batch = lambda batch, deadline=None: calls.extend(batch) or [rpc._one(m, p) for m, p in batch]
+        found, cant = pw.check(rpc, d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"], d["t0"],
+                               d["block_time"], creator=d["creator"])
+        self.assertEqual((found, cant), (None, None))
+        self.assertEqual(calls, [])
+
+    def test_many_large_bundled_sells_beyond_the_budget_say_so(self):
+        d = self.bundled(self.world([0.015]), 250, 0.005)
+        self.assertEqual(run(d), (None, pw.CANT))
+
     def test_a_funder_lookup_out_of_budget_says_so(self):
         d = self.world([0.025], {"0x" + "81" * 20: self.FUNDER, self.CREATOR: self.FUNDER})
         funder = cc.pool_wash_funder(self.T0, self.T0 + 300, 1.0)

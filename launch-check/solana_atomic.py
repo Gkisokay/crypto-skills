@@ -127,6 +127,46 @@ def detect(rows, txs, mint, kinds, total):
     return {"recipients": len(held), "share": share, "txs": len(run), "wallets": sorted(held), "held_now": None}
 
 
+def tipped_take(rows, txs, mint, kinds, total):
+    """When the creation run isn't a bundle: the wallets that bought in its tipped transactions, when they took the EVM
+    thresholds' total (each 0.25%+, 5%+ in all), or None. An unreadable run is None; check() says it couldn't check."""
+    try:
+        run = creation_run(rows, txs, mint, kinds)
+        positions = [k for k, tx in enumerate(run) if tipped(tx)]
+        kept = run_buys([run[k] for k in positions], mint, kinds)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+    held = {w: v for w, v in kept.items() if total and v >= atomic_bundle.MIN_SHARE * total}
+    if not held or sum(held.values()) < atomic_bundle.MIN_TOTAL * total:
+        return None
+    return {"wallets": sorted(held), "share": sum(held.values()) / total, "positions": positions}
+
+
+def take_text(take):
+    n, pos = len(take["wallets"]), take["positions"]
+    who = "1 wallet" if n == 1 else f"{n} wallets"
+    if len(pos) > 1:
+        where = f"{len(pos)} tipped transactions from the create on"
+    elif pos[0] == 0:
+        where = "the create transaction"
+    elif pos[0] == 1:
+        where = "the transaction right after the create"
+    else:
+        where = f"the transaction {pos[0]} after the create"
+    return f"{who} took {take['share']:.1%} of supply in {where}, with a Jito tip."
+
+
+def name_take(lines, wallet_sets, take):
+    """(lines, unplaced): the tipped take's sentence added to the first line whose wallets cover it; when no line covers
+    them, the sentence comes back on its own."""
+    if not take:
+        return lines, None
+    for i, ws in enumerate(wallet_sets):
+        if set(take["wallets"]) <= set(ws):
+            return lines[:i] + [f"{lines[i]} {take_text(take)}"] + lines[i + 1:], None
+    return lines, take_text(take)
+
+
 def check(rows, txs, mint, kinds, total):
     """(bundle or None, cant_check lines): rows without transaction indices or a malformed creation run is a
     couldn't-check line, and the rest of the report stands."""

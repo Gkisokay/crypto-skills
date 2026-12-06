@@ -316,11 +316,61 @@ class RealChain(unittest.TestCase):
         self.assertIsNone(sa.detect(d["rows"], d["txs"], d["mint"], kinds, total))
 
 
+class TippedTake(unittest.TestCase):
+    """$LAUNCH (mainnet): the creator's 1.0% inside the create, then one wallet's Jito-tipped 30.0% buy at the next index.
+    One tipped wallet isn't an atomic bundle (3+ wallets), but the report names that buy."""
+
+    def load(self):
+        return RealChain.load(self, "launch")
+
+    def test_one_tipped_buyer_isnt_an_atomic_bundle(self):
+        d, kinds, total = self.load()
+        self.assertEqual(len(sa.creation_run(d["rows"], d["txs"], d["mint"], kinds)), 2)
+        self.assertIsNone(sa.detect(d["rows"], d["txs"], d["mint"], kinds, total))
+
+    def test_the_tipped_buy_is_measured(self):
+        d, kinds, total = self.load()
+        take = sa.tipped_take(d["rows"], d["txs"], d["mint"], kinds, total)
+        self.assertEqual(len(take["wallets"]), 1)
+        self.assertAlmostEqual(take["share"], 0.30, places=4)
+        self.assertEqual(sa.take_text(take),
+                         "1 wallet took 30.0% of supply in the transaction right after the create, with a Jito tip.")
+
+    def test_untipped_or_small_takes_arent_named(self):
+        txs = bundled_launch(tip_last=False)
+        self.assertIsNone(sa.tipped_take(rows_for(txs, [0, 1, 2, 3]), txs, MINT, KINDS, TOTAL))
+        txs = [create(0.0), buy(A, 0.04, 1.0, tip=True)]
+        self.assertIsNone(sa.tipped_take(rows_for(txs, [0, 1]), txs, MINT, KINDS, TOTAL))  # under 5%
+
+    def test_where_wording(self):
+        take = {"wallets": [A, B], "share": 0.2, "positions": [0]}
+        self.assertEqual(sa.take_text(take), "2 wallets took 20.0% of supply in the create transaction, with a Jito tip.")
+        self.assertIn("in the transaction 3 after the create,", sa.take_text(dict(take, positions=[3])))
+        self.assertIn("in 2 tipped transactions from the create on,", sa.take_text(dict(take, positions=[1, 3])))
+
+    def test_no_covering_line_gives_the_sentence_back(self):
+        take = {"wallets": [A], "share": 0.3, "positions": [1]}
+        self.assertEqual(sa.name_take(["x."], [[B, C]], take), (["x."], sa.take_text(take)))
+        self.assertEqual(sa.name_take(["x.", "y."], [[B], [A, B]], take), (["x.", "y. " + sa.take_text(take)], None))
+        self.assertEqual(sa.name_take(["x."], [[A]], None), (["x."], None))
+
+    def test_report_names_it_on_the_line_that_covers_the_wallet(self):
+        d, kinds, total = self.load()
+        out = CheckSolana.run_check(self, d["txs"], d["rows"], mint=d["mint"], kinds=kinds)
+        named = [f for f in out["extra_flags"] if "with a Jito tip" in f]
+        self.assertEqual(len(named), 1, out["extra_flags"])
+        self.assertTrue(named[0].startswith("2 wallets took 46.7% of supply in the first 1 s of trading"), named)
+        self.assertTrue(named[0].endswith(
+            " 1 wallet took 30.0% of supply in the transaction right after the create, with a Jito tip."), named)
+        self.assertEqual([c["code"] for c in out["flag_codes"]], ["BUNDLE"])
+        self.assertNotIn("atomic_bundle", out["launch"])
+
+
 class CheckSolana(unittest.TestCase):
     """check_solana end to end with the RPC and the other stages stubbed: the atomic line lands in the report, folds with
     the same-slot buyer line, and a run it can't read is a couldn't-check line with the rest of the report intact."""
 
-    def run_check(self, txs, rows):
+    def run_check(self, txs, rows, mint=MINT, kinds=KINDS):
         import creator
         import creator_network
         import dump_explainer
@@ -343,7 +393,7 @@ class CheckSolana(unittest.TestCase):
                     return []
                 raise AssertionError((method, params))
 
-        kinds = dict(KINDS)
+        kinds = dict(kinds)
         with mock.patch.object(cc, "Rpc", Rpc), \
                 mock.patch.object(cc, "gt_holders", return_value=None), \
                 mock.patch.object(sc, "launch_sigs", return_value=(rows, False)), \
@@ -359,7 +409,7 @@ class CheckSolana(unittest.TestCase):
                 mock.patch.object(creator, "add_solana_creator_checks", return_value=[]), \
                 mock.patch.object(creator_network, "add_solana_creator_network"), \
                 mock.patch.object(dump_explainer, "add_solana_dump_explainer"):
-            return sc.check_solana(cc, MINT, None)
+            return sc.check_solana(cc, mint, None)
 
     def lines(self, out, start):
         return [f for f in out["extra_flags"] if f.startswith(start)]

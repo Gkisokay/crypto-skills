@@ -353,12 +353,19 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             if holds is not None:
                 atomic["held_now"] = sum(holds.get(w, 0.0) for w in atomic["wallets"]) / launch_total
             r["launch"]["atomic_bundle"] = atomic
-        r["extra_flags"] += solana_atomic.report_lines(atomic, same_slot, same_slot_line,
-                                                       snipers.sniper_suffix(same_slot, profiles, t0))
+        lines = solana_atomic.report_lines(atomic, same_slot, same_slot_line,
+                                           snipers.sniper_suffix(same_slot, profiles, t0))
+        wallet_sets = [same_slot] * len(lines)
         if groups:
             suffix = snipers.sniper_suffix(people, profiles, t0)
-            r["extra_flags"] += [x + suffix if snipers.EARLY_TAKERS_RE.search(x) else x
-                                 for x in bundle_flags_with_holding(cc, t0, buys, launch_total, holds, peak_held)]
+            lines += [x + suffix if snipers.EARLY_TAKERS_RE.search(x) else x
+                      for x in bundle_flags_with_holding(cc, t0, buys, launch_total, holds, peak_held)]
+            wallet_sets += [g["wallets"] for g in groups]
+        take = None if atomic else solana_atomic.tipped_take(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total)
+        lines, unplaced = solana_atomic.name_take(lines, wallet_sets, take)
+        r["extra_flags"] += lines
+        if unplaced:
+            r["notes"].append(unplaced)
         for s in fan:
             r["extra_flags"] += handoff_flags(s, bought, handoffs, hand_times, launch_total, holds)
         people_by_size = sorted(people, key=lambda w: bought[w], reverse=True)

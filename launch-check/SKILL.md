@@ -107,7 +107,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   are coin leaving the curve or a pool, counted per owner wallet (not per token account); coin minted straight to the
   creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+ wallets of 0.25%+ each, 5%+ in all.
   When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line; otherwise the
-  atomic line comes first and doesn't repeat the other line's numbers. Known limits: bundles aren't marked on-chain,
+  atomic line comes first and doesn't repeat the other line's numbers. When the run's tipped buys are fewer than 3
+  wallets but reach 5%, the creation-slot or early-buyer line that covers them names them (e.g. "1 wallet took 30.0%
+  of supply in the transaction right after the create, with a Jito tip."), or a note does. Known limits: bundles aren't marked on-chain,
   so one is inferred from consecutive indices plus a tip, and a sniper that tips on its own right after the create
   looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
   coin's migration (the curve's coin moving into an AMM pool), so a run tipped only by a sniper after the coin

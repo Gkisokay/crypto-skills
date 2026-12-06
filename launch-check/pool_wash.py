@@ -4,13 +4,14 @@ A launch wallet can sell into the pool and, in the same transaction, buy the coi
 balance reads zero, the pool shows a sell and a buy, and the coin sits in a new place. Seen on Elysium as EIP-7702
 self-calls (sell, buy back, send to a waiting wallet) by every wallet that took supply in the launch transaction.
 
-Rule: in each transaction in the first WINDOW_S seconds after launch, other than the launch transaction itself, a
-seller is an address that ends the transaction with less of the coin and whose coin reached a pool target (a pool, the
-v4 PoolManager or a router, directly or through addresses that pass it on); a receiver is an address that ends it with
-more of the coin, received from a pool target the same way. Such a transaction is a handoff when the seller is the
-transaction's sender and a receiver is a person (a plain or EIP-7702 wallet) other than the seller. It fires with
-MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one handoff of MIN_SINGLE or more whose receiver was
-first funded by the seller, the creator, or the first funder of either.
+Rule: in each transaction in the first WINDOW_S seconds after trading opens (the first buy out of a pool), other than
+the launch transaction itself, a seller is an address that ends the transaction with less of the coin and whose coin
+reached a pool target (a pool, the v4 PoolManager or a router, directly or through addresses that pass it on); a
+receiver is an address that ends it with more of the coin, received from a pool target the same way. Such a
+transaction is a handoff when the seller is the transaction's sender and a receiver is a person (a plain or EIP-7702
+wallet) other than the seller. It fires with MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one
+handoff of MIN_SINGLE or more whose receiver was first funded by the seller, the creator, or the first funder of
+either.
 """
 import collections
 import math
@@ -31,6 +32,7 @@ CANT = ("Pool wash handoff: ran out of time or RPC calls before the sells in the
         "wasn't checked.")
 
 UNREAD = "Pool wash handoff: couldn't read the first 300 s of trades, so it wasn't checked."
+NO_OPEN = "Pool wash handoff: couldn't tell when trading opened, so it wasn't checked."
 
 
 
@@ -137,8 +139,9 @@ def _shared_funder(rpc, funder, pair, creator):
 
 def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=None, funder=None, seconds=SECONDS,
           call_cap=CALL_CAP, clock=time.monotonic):
-    """(found, couldn't-check line): found is None when nothing fires. logs: the coin's Transfer logs from launch;
-    targets: its pools, the v4 PoolManager and routers; funder(rpc, address) -> first native funder or None."""
+    """(found, couldn't-check line): found is None when nothing fires. t0: the block trading opened. logs: the coin's
+    Transfer logs from the mint; targets: its pools, the v4 PoolManager and routers; funder(rpc, address) -> first
+    native funder or None."""
     found = candidates(token, logs, targets, launch_tx, t0, block_time)
     if not found or not supply:
         return None, None

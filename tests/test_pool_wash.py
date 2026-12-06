@@ -208,15 +208,16 @@ class Wiring(unittest.TestCase):
     H = tlc.RealRpcReplayParity
     WASHED = ["0x" + "c5" * 20, "0x" + "c6" * 20]
 
-    def washed_history(self):
+    def washed_history(self, opens=0):
+        """opens: blocks after the mint that the liquidity goes in (3 s blocks)."""
         h = self.H
         rows = [h.transfer(cc.ZERO, h.CREATOR, 1_000, h.MINT_BLOCK, h.MINT_TX),
-                h.transfer(h.CREATOR, h.POOL, 800, h.MINT_BLOCK + 1, h.LP_TX)]
+                h.transfer(h.CREATOR, h.POOL, 800, h.MINT_BLOCK + 1 + opens, h.LP_TX)]
         for n, wallet in enumerate(self.WASHED):
             tx = "0x" + f"{70 + n:064x}"
-            rows += [h.transfer(h.CREATOR, h.POOL, 30, h.MINT_BLOCK + 5 + n, tx),
-                     h.transfer(h.POOL, wallet, 20, h.MINT_BLOCK + 5 + n, tx)]
-        rows += [h.transfer(h.POOL, buyer, 10, h.MINT_BLOCK + 10 + i, "0x" + f"{20 + i:064x}")
+            rows += [h.transfer(h.CREATOR, h.POOL, 30, h.MINT_BLOCK + 5 + opens + n, tx),
+                     h.transfer(h.POOL, wallet, 20, h.MINT_BLOCK + 5 + opens + n, tx)]
+        rows += [h.transfer(h.POOL, buyer, 10, h.MINT_BLOCK + 10 + opens + i, "0x" + f"{20 + i:064x}")
                  for i, buyer in enumerate(h.BUYERS)]
         return rows
 
@@ -228,7 +229,7 @@ class Wiring(unittest.TestCase):
             reads = []
             report = self.run_check(streaming=streaming, history=self.washed_history(), transfer_reads=reads)
             text = ("Pool wash handoff: 2 sells handed 4.0% of supply to 2 other wallets in the same transaction "
-                    "within 18 s of launch; those wallets hold 4.0% now.")
+                    "within 3 s of launch; those wallets hold 4.0% now.")  # trading opens with the first wash
             self.assertIn(text, report["flags"], streaming)
             self.assertIn({"code": "POOL_WASH_HANDOFF", "text": text}, report["flag_codes"])
             self.assertEqual(report["launch"]["pool_wash"]["pairs"], 2)
@@ -236,11 +237,26 @@ class Wiring(unittest.TestCase):
             self.assertEqual(reads, [(self.H.MINT_BLOCK, self.H.HEAD)], streaming)  # the main fetch is reused
             self.assertFalse([x for x in report["cant_check"] if x.startswith("Pool wash")])
 
-    def test_a_scan_that_stopped_early_reads_the_first_300_s_itself(self):
+    def test_the_window_starts_when_trading_opens_not_at_the_mint(self):
+        # liquidity goes in 450 s after the mint (150 blocks of 3 s): a window from the mint would end before it
+        for streaming in (True, False):
+            report = self.run_check(streaming=streaming, history=self.washed_history(opens=150))
+            self.assertIn("Pool wash handoff: 2 sells handed 4.0% of supply to 2 other wallets in the same "
+                          "transaction within 3 s of launch; those wallets hold 4.0% now.", report["flags"], streaming)
+
+    def test_a_trimmed_scan_reads_the_first_300_s_after_trading_opens_itself(self):
         reads = []
-        report = self.run_check(streaming=True, history=self.washed_history(), transfer_reads=reads, replay_cap=2)
-        self.assertIn((self.H.MINT_BLOCK, self.H.MINT_BLOCK + 100), reads)
+        filler = self.H.transfer("0x" + "d1" * 20, "0x" + "d2" * 20, 0, 10_000, "0x" + "13" * 32)
+        history = self.washed_history() + [filler] * 150_001
+        report = self.run_check(streaming=True, history=history, transfer_reads=reads)
+        self.assertIn((self.H.MINT_BLOCK, self.H.MINT_BLOCK + 5 + 100), reads)
         self.assertIn("POOL_WASH_HANDOFF", [c["code"] for c in report["flag_codes"]])
+
+    def test_a_scan_that_stopped_early_doesnt_know_when_trading_opened_and_says_so(self):
+        report = self.run_check(streaming=True, history=self.washed_history(), replay_cap=2)
+        self.assertNotIn("pool_wash", report["launch"])
+        self.assertIn("Pool wash handoff: couldn't tell when trading opened, so it wasn't checked.",
+                      report["cant_check"])
 
     def test_an_ordinary_launch_is_quiet(self):
         for streaming in (True, False):

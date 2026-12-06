@@ -2062,6 +2062,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         else:
             start, log_pool = first_sale(all_logs, creator, addr) or (None, None)
     fallback_to_t0 = start is None
+    never_sold = fallback_to_t0 and complete
     if fallback_to_t0:  # too many transfers to replay: fall back to the minutes after the mint
         start = t0
         all_logs, complete = None, False
@@ -2144,15 +2145,18 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         r["launch"]["early_bought_share"] = peak_held / total if total else 0
     r["launch"]["early_buyer_wallets"] = sorted(people)
     timer.stage("pool_wash")
-    wash_end = min(t0 + int(pool_wash.WINDOW_S / bt), head)
+    wash_end = min(start + int(pool_wash.WINDOW_S / bt), head)
     try:
-        if complete and all_logs is not None and not (transfer_replay is not None and transfer_replay.trimmed):
-            wash_logs, wash_read = all_logs, True
+        if fallback_to_t0:
+            wash, wash_cant = None, None if never_sold else pool_wash.NO_OPEN
         else:
-            wash_logs, wash_read = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, wash_end, cap=MAX_LOGS)
-        wash, wash_cant = (pool_wash.check(rpc, addr, wash_logs, swap_from, mint["transactionHash"], total_raw, t0, bt,
-                                           creator=creator, funder=pool_wash_funder(t0, wash_end, bt))
-                           if wash_read else (None, pool_wash.UNREAD))
+            if complete and all_logs is not None and not (transfer_replay is not None and transfer_replay.trimmed):
+                wash_logs, wash_read = all_logs, True
+            else:
+                wash_logs, wash_read = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, wash_end, cap=MAX_LOGS)
+            wash, wash_cant = (pool_wash.check(rpc, addr, wash_logs, swap_from, mint["transactionHash"], total_raw,
+                                               start, bt, creator=creator, funder=pool_wash_funder(t0, wash_end, bt))
+                               if wash_read else (None, pool_wash.UNREAD))
     except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         wash, wash_cant = None, pool_wash.UNREAD
     if wash:

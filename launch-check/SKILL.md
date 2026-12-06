@@ -103,13 +103,15 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
 - **Creator-linked wallets (EVM only):** plain wallets the creator or its funder paid at least 0.001 of the native
-  coin from 48 hours before the mint to 24 hours after it, that bought at launch, hold the coin now or sold it into a
-  pool. It fires at 3+ such wallets that bought 5%+ of supply between them (re-buys count, so it can pass 100%) or
-  hold 5%+ now, and gives what they sold, one-way sellers, any group parked just under 1% each, and the last 24 hours
-  of selling. Say it looks like one operator, with the numbers; it isn't proof. Known limits: payers with more than
-  500 transactions, contracts and labeled infrastructure aren't traced; wallets paid earlier than 48 hours before the
-  mint, paid in tokens or through a multisend contract, or one hop further out are missed; a creator paying a team or
-  market maker that trades looks the same. A cut-short trace says so, and the count is then a floor.
+  coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
+  launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL
+  payments, wages) aren't counted. It fires at 3+ such wallets whose net take (bought minus sold, per wallet) is 5%+ of
+  supply between them, or that hold 5%+ now; gross buys and sells, one-way sellers, any group parked just under 1%
+  each and the last 24 hours of selling are context. Say it looks like one operator, with the numbers; it isn't proof.
+  Known limits: payers with more than 500 transactions, contracts and labeled infrastructure aren't traced; wallets
+  paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one hop further out
+  are missed; a linked wallet adding or removing pool liquidity counts as a sell or buy; a creator paying a team or
+  market maker that trades looks the same. A cut-short trace or an RPC without archive nonce history says so.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

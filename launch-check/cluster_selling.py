@@ -7,10 +7,12 @@ goes forward from the payers instead.
 
 Trace: the creator and its funder (each a plain wallet with at most MAX_ROOT_NONCE sent transactions; a busier one or
 known infrastructure is never traced) and the plain-wallet recipients of their native-coin sends of MIN_NATIVE_RAW or
-more between WINDOW_BEFORE_S before the mint and WINDOW_AFTER_S after it. A recipient is linked when it was a launch
-buyer, holds more than MIN_HOLD_SHARE of supply now (from the full transfer replay, not a top-holder cut) or sold into a
-pool. With at least MIN_WALLETS linked wallets that bought MIN_SHARE of supply between them (counting re-buys) or hold
-MIN_SHARE now, it fires.
+more between WINDOW_BEFORE_S before the mint and WINDOW_AFTER_S after it. A recipient is linked when it was paid no
+later than the block it first got the coin (a payment after that is more likely a giveaway, a KOL payment or a wage)
+and it was a launch buyer, holds more than MIN_HOLD_SHARE of supply now (from the full transfer replay, not a
+top-holder cut) or sold into a pool. With at least MIN_WALLETS linked wallets whose net take (per wallet, what it bought
+from the pools minus what it sold into them, floored at 0) is MIN_SHARE of supply between them, or that hold MIN_SHARE
+now, it fires. Gross buys and sells are context only: day traders churn large gross volume.
 """
 import time
 
@@ -37,12 +39,14 @@ LABEL = "Creator-linked wallets"
 
 class TradeStats:
     """Per-wallet pool trades, fed one transfer at a time. rows: wallet -> [buys, bought raw, sells, sold raw,
-    sells since recent_from_block, sold raw since then, last sell block]."""
+    sells since recent_from_block, sold raw since then, last sell block]; first_receive: wallet -> block of its first
+    incoming transfer of the coin."""
 
     def __init__(self, sources, recent_from_block):
         self.sources = set(sources)
         self.recent_from_block = recent_from_block
         self.rows = {}
+        self.first_receive = {}
 
     def _row(self, wallet):
         row = self.rows.get(wallet)
@@ -51,6 +55,7 @@ class TradeStats:
         return row
 
     def add(self, block, frm, to, raw):
+        self.first_receive.setdefault(to, block)
         if frm in self.sources and to not in self.sources:
             row = self._row(to)
             row[0] += 1
@@ -76,13 +81,13 @@ class TradeStats:
 
 
 def funded_recipients(sent, lo_ts, hi_ts, roots):
-    """Recipients, in order, of native sends of MIN_NATIVE_RAW or more between lo_ts and hi_ts; roots excluded."""
-    out = []
-    for row in sent:
+    """Recipient -> block of its first native send of MIN_NATIVE_RAW or more between lo_ts and hi_ts; roots excluded."""
+    out = {}
+    for row in sorted(sent, key=lambda row: row.get("block", 0)):
         to = row.get("to")
         if (to and to not in roots and to not in out and row.get("value", 0) >= MIN_NATIVE_RAW
                 and lo_ts <= row.get("ts", 0) <= hi_ts):
-            out.append(to)
+            out[to] = row.get("block", 0)
     return out
 
 
@@ -100,16 +105,21 @@ def _parked(shares):
 
 
 def assess(funded, trades, balances, supply, early_buyers):
-    """The linked cluster among the funded plain wallets, with its trade and holding totals, and whether it fires."""
+    """The linked cluster among the funded plain wallets (wallet -> block it was first paid), with its trade and
+    holding totals, and whether it fires."""
     rows = trades.rows if trades is not None else {}
+    first = trades.first_receive if trades is not None else {}
     empty = [0, 0, 0, 0, 0, 0, None]
-    linked = [w for w in funded
-              if w in early_buyers or balances.get(w, 0) > MIN_HOLD_SHARE * supply or rows.get(w, empty)[2] > 0]
+    touched = [w for w in funded
+               if w in early_buyers or balances.get(w, 0) > MIN_HOLD_SHARE * supply or rows.get(w, empty)[2] > 0]
+    linked = [w for w in touched if first.get(w) is None or funded[w] <= first[w]]
     stats = {w: rows.get(w, empty) for w in linked}
     held = {w: max(balances.get(w, 0), 0) for w in linked}
     recent = [w for w in linked if stats[w][4]]
     found = {
         "wallets": len(linked),
+        "paid_after": len(touched) - len(linked),
+        "net": sum(max(s[1] - s[3], 0) for s in stats.values()) / supply,
         "bought": sum(s[1] for s in stats.values()) / supply,
         "buys": sum(s[0] for s in stats.values()),
         "sellers": sum(1 for s in stats.values() if s[2]),
@@ -124,7 +134,7 @@ def assess(funded, trades, balances, supply, early_buyers):
                    "last_block": max((s[6] for s in stats.values() if s[6] is not None), default=None)},
         "linked_wallets": sorted(linked),
     }
-    found["fires"] = found["wallets"] >= MIN_WALLETS and max(found["bought"], found["held"]) >= MIN_SHARE
+    found["fires"] = found["wallets"] >= MIN_WALLETS and max(found["net"], found["held"]) >= MIN_SHARE
     return found
 
 
@@ -140,24 +150,33 @@ def _count(n, noun):
     return f"{n:,} {noun}{'' if n == 1 else 's'}"
 
 
-def flag_text(found, last_sell_age_s=None):
-    parts = [f"{LABEL}: {found['wallets']} wallets paid by the creator or its funder around launch bought "
-             f"{found['bought']:.1%} of supply between them (counting re-buys)"]
+def flag_text(found, last_sell_age_s=None, sell_span_s=None):
+    """Measured facts only, and one soft judgment at the end. A selling clause appears only when they sold."""
+    parts = [f"{LABEL}: {_count(found['wallets'], 'linked wallet')} (paid by the creator or its funder before they "
+             "first got the coin)"]
+    if found["net"] >= MIN_SHARE:
+        parts.append(f" took {found['net']:.1%} of supply net of their sells")
     if found["sells"]:
-        one_way = (f", {found['one_way']} one-way sellers ({ONE_WAY_MAX_BUYS} buys or fewer, "
-                   f"{ONE_WAY_MIN_SELLS}+ sells)" if found["one_way"] else "")
-        parts.append(f" and sold {found['sold']:.1%} into the pools over {found['sells']:,} sells{one_way}")
-    parts.append(f"; they hold {found['held']:.1%} now")
+        joint = " and" if found["net"] >= MIN_SHARE else ""
+        over = f" over {_age(sell_span_s)}" if sell_span_s is not None else ""
+        sold = (f"{found['sold'] / found['bought']:.0%} of their take" if found["bought"] else
+                f"{found['sold']:.1%} of supply")
+        parts.append(f"{joint} sold {sold}{over}; they hold {found['held']:.1%} now")
+    elif found["net"] >= MIN_SHARE:
+        parts.append(f"; they hold {found['held']:.1%} now")
+    else:
+        parts.append(f" hold {found['held']:.1%} of supply now")
     if found.get("parked"):
         p = found["parked"]
-        parts.append(f", {p['count']} of them parked at {p['low']:.2%}-{p['high']:.2%} each, just under 1%")
+        parts.append(f"; {p['count']} of them are parked at {p['low']:.2%}-{p['high']:.2%} each, just under 1%")
     recent = found["recent"]
     if found["sells"]:
-        parts.append(f". Last 24 h: {_count(recent['sellers'], 'wallet')} sold {recent['sold']:.2%} over "
+        parts.append(f". Last 24 h: {_count(recent['sellers'], 'wallet')} sold {recent['sold']:.2%} of supply over "
                      f"{_count(recent['sells'], 'sell')}" if recent["sells"] else ". No sells in the last 24 h")
         if last_sell_age_s is not None:
             parts.append(f"; last sell {_age(last_sell_age_s)} ago")
-    parts.append(". This looks like one operator spreading supply over many wallets.")
+    crowd = "many" if found["wallets"] >= 10 else "several"
+    parts.append(f". This looks like one operator spreading supply over {crowd} wallets.")
     return "".join(parts)
 
 
@@ -166,7 +185,7 @@ def _int(value):
 
 
 def _is_person(code):
-    return code in (None, "", "0x", "0x0") or code.lower().startswith("0xef0100")
+    return code is not None and (code in ("", "0x", "0x0") or code.lower().startswith("0xef0100"))
 
 
 def add_evm_cluster_selling(cc, rpc, r, head, supply_raw, balances, trades, clock=time.monotonic):
@@ -212,32 +231,47 @@ def add_evm_cluster_selling(cc, rpc, r, head, supply_raw, balances, trades, cloc
                 budget, wallet, head=head, deadline=budget.deadline, state=history, cap=MAX_ROOT_NONCE,
                 clock=clock, since_block=since, until_block=until,
             )
-        funded = [w for w in funded_recipients(sent, lo_ts, hi_ts, set(roots) | {creator})
-                  if w not in skip and w != r.get("address")]
+        funded = {w: block for w, block in funded_recipients(sent, lo_ts, hi_ts, set(roots) | {creator}).items()
+                  if w not in skip and w != r.get("address")}
+        order = list(funded)
         kinds = {}
         size = max(getattr(rpc, "batch_size", 20), 1)
-        for offset in range(0, len(funded), size):
-            part = funded[offset:offset + size]
+        for offset in range(0, len(order), size):
+            part = order[offset:offset + size]
             got = budget.batch([q for w in part for q in (("eth_getTransactionCount", [w, "latest"]),
                                                           ("eth_getCode", [w, "latest"]))])
             for i, wallet in enumerate(part):
                 kinds[wallet] = (_int(got[2 * i]), got[2 * i + 1])
-        people = [w for w in funded if _is_person(kinds[w][1]) and kinds[w][0] < cc.EXCHANGE_NONCE]
+        people = {w: b for w, b in funded.items() if _is_person(kinds[w][1]) and kinds[w][0] < cc.EXCHANGE_NONCE}
+        unknown = sum(1 for w in funded if kinds[w][1] is None)
+        if unknown:
+            result["cant_check"].append(f"{LABEL}: couldn't read the code of {_count(unknown, 'paid wallet')}, so "
+                                        f"{'it was' if unknown == 1 else 'they were'} skipped.")
         result["funded"] = len(people)
         found = assess(people, trades, balances, supply_raw, set(launch.get("early_buyer_wallets") or []))
         result.update(found)
+        if found["paid_after"]:
+            result["notes"].append(f"{LABEL}: {_count(found['paid_after'], 'more wallet')} got the coin before the "
+                                   "creator's side paid them (a giveaway, KOL payment or wage looks like this), so "
+                                   "they aren't counted.")
         if found["fires"]:
-            age = None
+            age = span = None
             last = found["recent"]["last_block"]
             if last is not None:
                 head_row, last_row = budget.batch([("eth_getBlockByNumber", [hex(head), False]),
                                                    ("eth_getBlockByNumber", [hex(last), False])])
-                age = _int((head_row or {}).get("timestamp")) - _int((last_row or {}).get("timestamp"))
-            r.setdefault("extra_flags", []).append(flag_text(found, age))
+                last_ts = _int((last_row or {}).get("timestamp"))
+                age = _int((head_row or {}).get("timestamp")) - last_ts
+                span = max(last_ts - t0_ts, 0)
+            r.setdefault("extra_flags", []).append(flag_text(found, age, span))
     except (RuntimeError, TimeoutError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
         reason = "time or call budget ran out" if isinstance(error, TimeoutError) else type(error).__name__
         result["cant_check"].append(f"{LABEL}: couldn't finish the creator/funder trace ({reason}).")
     finally:
+        for line in history["cant_check"]:
+            line = f"{LABEL}: {line}"
+            if line not in result["cant_check"]:
+                result["cant_check"].append(line)
         if history["capped"]:
             result["capped"] = True
             note = f"{LABEL}: the creator/funder send history was cut short, so the linked count is a floor."

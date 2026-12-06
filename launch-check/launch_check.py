@@ -2000,11 +2000,14 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     timer.stage("transfer_log_fetch")
     streaming = getattr(type(rpc).logs, "__qualname__", "") == "Rpc.logs"
     transfer_replay = None
+    # pool trades are classified against the swap sources as they are now, whichever path reads the transfers
+    trade_sources = set(swap_from)
+    recent_from_block = max(head - int(24 * 3600 / head_bt), t0)
     if streaming:
         transfer_replay = TransferReplay(
             settings["replay_cap"], creator, addr, swap_from, t0,
             max(int((LAUNCH_WINDOW_S + 300) / bt), 1),
-            max(head - int(24 * 3600 / head_bt), t0), unit=unit,
+            recent_from_block, unit=unit,
             mint_tx_hash=mint["transactionHash"],
         )
 
@@ -2184,7 +2187,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     out = finish(r, rpc, addr, unit, total, burned, t0, head, holder_logs, too_many=holder_logs is None,
                  lp_history=not old, timer=timer, launch_ts=t0_ts, run_creator_history=True,
                  run_serial=serial, deep=deep, early_callback=early_callback, prestarted=prestarted,
-                 post_early_stage=funder_and_creator_context, replay_state=transfer_replay)
+                 post_early_stage=funder_and_creator_context, replay_state=transfer_replay,
+                 trade_sources=trade_sources, recent_from_block=recent_from_block)
     out["cant_check"] += [x for x in launch_cant + buyers_cant if x not in out["cant_check"]]
     return out
 
@@ -2398,7 +2402,8 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,
            timer=None, launch_ts=None, run_creator_history=False, run_serial=True, deep=False,
-           early_callback=None, post_early_stage=None, prestarted=None, replay_state=None):
+           early_callback=None, post_early_stage=None, prestarted=None, replay_state=None, trade_sources=None,
+           recent_from_block=None):
     import dump_explainer as dump_checks
     import serial_launcher as serial_checks
 
@@ -2599,8 +2604,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         funding = post_early_value.get("result")
         if funding and "creator_funding" in funding["report"]:
             local["creator_funding"] = copy.deepcopy(funding["report"]["creator_funding"])
-        trades = (replay_state.trades if replay_state is not None else cluster_selling.TradeStats.from_logs(
-            logs, pool_targets, head - int(24 * 3600 / ((local.get("launch") or {}).get("block_time_s") or 1.0))))
+        trades = (replay_state.trades if replay_state is not None else
+                  cluster_selling.TradeStats.from_logs(logs, trade_sources, recent_from_block))
         result = cluster_selling.add_evm_cluster_selling(
             sys.modules[__name__], rpc, local, head, int(round(total * unit)), replay_bal, trades,
         )
@@ -2708,7 +2713,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
     deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
     deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
-    if post_early_stage is not None and complete and creator:
+    if post_early_stage is not None and complete and creator and trade_sources is not None:
         deep_stages.append(("cluster_selling", lambda: timed_stage("cluster_selling", cluster_stage)))
     deep_outcomes = run_parallel_stages(
         deep_stages, max_workers=len(deep_stages), rpc=rpc,

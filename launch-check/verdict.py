@@ -23,7 +23,7 @@ RULES = [
     Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:", 3,
          "a crowd of wallets took a large share inside the launch transaction itself"),
     Rule("CREATOR_CLUSTER_SELLING", r"^creator-linked wallets:", 3,
-         "wallets paid by the creator's side bought or hold a large share and sell it into the pools"),
+         "wallets paid by the creator's side took or hold a large share"),
     Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),
     Rule("BUNDLE", r"^likely bundle:|^early group:|of supply in the first .+ of trading", 3, "a group of wallets took a large share at launch"),
     Rule("SERIAL_NET", r"^serial launcher:", 3, "a launch funding source is linked to other token launches"),

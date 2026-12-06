@@ -32,11 +32,12 @@ def fixture(name):
 def assess_fixture(name):
     d = fixture(name)
     lo, hi = d["t0_ts"] - cs.WINDOW_BEFORE_S, d["t0_ts"] + cs.WINDOW_AFTER_S
-    sent = [{"to": to, "value": int(value), "ts": ts} for to, value, ts in d["sent"]]
+    sent = [{"to": to, "value": int(value), "ts": ts, "block": block} for to, value, ts, block in d["sent"]]
     funded = cs.funded_recipients(sent, lo, hi, set(d["roots"]))
-    eoas = [a for a in funded if d["kinds"].get(a) == "person"]
+    eoas = {a: b for a, b in funded.items() if d["kinds"].get(a) == "person"}
     trades = cs.TradeStats(set(), d["recent_from_block"])
     trades.rows = {a: list(row) for a, row in d["trades"].items()}
+    trades.first_receive = dict(d["first_receive"])
     balances = {a: int(v) for a, v in d["balances"].items()}
     return funded, cs.assess(eoas, trades, balances, d["supply"], set(d["early_buyers"]))
 
@@ -55,14 +56,20 @@ class RecordedLaunches(unittest.TestCase):
         self.assertEqual(found["holding"], 32)
         self.assertEqual(found["parked"]["count"], 22)
         self.assertEqual(found["recent"]["sellers"], 1)
-        text = cs.flag_text(found, last_sell_age_s=15 * 3600)
-        self.assertTrue(text.startswith("Creator-linked wallets: 100 wallets"))
-        self.assertIn("Last 24 h: 1 wallet sold 0.03% over 1 sell; last sell 15 h ago", text)
+        self.assertAlmostEqual(found["net"], 0.2202, places=4)
+        self.assertEqual(found["paid_after"], 0)
+        text = cs.flag_text(found, last_sell_age_s=15 * 3600, sell_span_s=50 * 3600)
+        self.assertEqual(text, "Creator-linked wallets: 100 linked wallets (paid by the creator or its funder before "
+                               "they first got the coin) took 22.0% of supply net of their sells and sold 86% of their "
+                               "take over 50 h; they hold 14.2% now; 22 of them are parked at 0.53%-0.58% each, just "
+                               "under 1%. Last 24 h: 1 wallet sold 0.03% of supply over 1 sell; last sell 15 h ago. "
+                               "This looks like one operator spreading supply over many wallets.")
         self.assertEqual(verdict.flag_codes([text])[0]["code"], "CREATOR_CLUSTER_SELLING")
 
     def test_troy(self):
         _funded, found = assess_fixture("troy")
-        self.assertEqual((found["fires"], found["wallets"], found["holding"]), (True, 19, 14))
+        self.assertEqual((found["fires"], found["wallets"], found["holding"], found["paid_after"]), (True, 19, 14, 0))
+        self.assertAlmostEqual(found["net"], 0.1076, places=4)
         self.assertAlmostEqual(found["held"], 0.0882, places=4)
         self.assertEqual((found["sells"], found["recent"]["sells"]), (776, 50))
 
@@ -71,6 +78,7 @@ class RecordedLaunches(unittest.TestCase):
             with self.subTest(name=name):
                 _funded, found = assess_fixture(name)
                 self.assertFalse(found["fires"])
+        self.assertEqual(assess_fixture("pocket")[1]["paid_after"], 1)  # the team wallet got its 45% before it was paid
 
 
 class Rules(unittest.TestCase):
@@ -94,15 +102,15 @@ class Rules(unittest.TestCase):
 
     def test_funded_recipients_need_the_window_and_a_thousandth_of_a_coin(self):
         sent = [
-            {"to": addr(1), "value": E18 // 1000, "ts": 100},      # 0.001: counts
-            {"to": addr(2), "value": E18 // 1000 - 1, "ts": 100},  # dust under 0.001
-            {"to": addr(3), "value": E18, "ts": 49},               # before the window
-            {"to": addr(4), "value": E18, "ts": 301},              # after it
-            {"to": self.ROOT, "value": E18, "ts": 100},            # the other root
-            {"to": addr(1), "value": E18, "ts": 120},
-            {"to": None, "value": E18, "ts": 100},                 # a deployment
+            {"to": addr(1), "value": E18 // 1000, "ts": 100, "block": 100},  # 0.001: counts
+            {"to": addr(2), "value": E18 // 1000 - 1, "ts": 100, "block": 100},  # dust under 0.001
+            {"to": addr(3), "value": E18, "ts": 49, "block": 49},               # before the window
+            {"to": addr(4), "value": E18, "ts": 301, "block": 301},              # after it
+            {"to": self.ROOT, "value": E18, "ts": 100, "block": 100},            # the other root
+            {"to": addr(1), "value": E18, "ts": 120, "block": 120},
+            {"to": None, "value": E18, "ts": 100, "block": 100},                 # a deployment
         ]
-        self.assertEqual(cs.funded_recipients(sent, 50, 300, {self.ROOT}), [addr(1)])
+        self.assertEqual(cs.funded_recipients(sent, 50, 300, {self.ROOT}), {addr(1): 100})
 
     def case(self, n, held_each=0.0, bought_each=0.0, sells=0):
         wallets = [addr(0x100 + i) for i in range(n)]
@@ -113,11 +121,33 @@ class Rules(unittest.TestCase):
             for k in range(sells):
                 t.add(900 + k * 50, w, self.POOL, SUPPLY // 10 ** 6)
         balances = {w: int(held_each * SUPPLY) for w in wallets}
-        return wallets, cs.assess(wallets, t, balances, SUPPLY, set())
+        return wallets, cs.assess(dict.fromkeys(wallets, 1), t, balances, SUPPLY, set())
 
     def test_three_wallets_and_five_percent_fire(self):
         self.assertTrue(self.case(3, held_each=0.017)[1]["fires"])
-        self.assertTrue(self.case(3, bought_each=0.017, sells=1)[1]["fires"])
+        self.assertTrue(self.case(3, bought_each=0.017, sells=1)[1]["fires"])  # net 1.7% each
+
+    def test_day_traders_with_big_gross_volume_and_no_holdings_dont_fire(self):
+        wallets = [addr(0x400 + i) for i in range(3)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for w in wallets:
+            for k in range(20):
+                t.add(10 + k, self.POOL, w, int(0.01 * SUPPLY))
+                t.add(10 + k, w, self.POOL, int(0.01 * SUPPLY))
+        found = cs.assess(dict.fromkeys(wallets, 1), t, {}, SUPPLY, set())
+        self.assertEqual(found["wallets"], 3)
+        self.assertAlmostEqual(found["bought"], 0.6)
+        self.assertEqual((found["net"], found["fires"]), (0.0, False))
+
+    def test_a_wallet_paid_after_it_first_got_the_coin_isnt_linked(self):
+        wallets = [addr(0x500 + i) for i in range(3)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for w in wallets:
+            t.add(50, self.POOL, w, int(0.03 * SUPPLY))
+        balances = {w: int(0.03 * SUPPLY) for w in wallets}
+        paid = {wallets[0]: 40, wallets[1]: 50, wallets[2]: 60}  # the last one was paid after its buy: a giveaway or wage
+        found = cs.assess(paid, t, balances, SUPPLY, set())
+        self.assertEqual((found["wallets"], found["paid_after"], found["fires"]), (2, 1, False))
 
     def test_two_wallets_or_under_five_percent_dont(self):
         self.assertFalse(self.case(2, held_each=0.03)[1]["fires"])
@@ -127,10 +157,11 @@ class Rules(unittest.TestCase):
         wallets, found = self.case(3, held_each=0.03)
         balances = {w: int(0.03 * SUPPLY) for w in wallets}
         balances[wallets[0]] = int(0.000005 * SUPPLY)  # under 0.001%: dust, not a holder
-        found = cs.assess(wallets, cs.TradeStats({self.POOL}, 1000), balances, SUPPLY, set())
+        found = cs.assess(dict.fromkeys(wallets, 1), cs.TradeStats({self.POOL}, 1000), balances, SUPPLY, set())
         self.assertEqual(found["wallets"], 2)
         self.assertFalse(found["fires"])
-        found = cs.assess(wallets, cs.TradeStats({self.POOL}, 1000), balances, SUPPLY, {wallets[0]})
+        found = cs.assess(dict.fromkeys(wallets, 1), cs.TradeStats({self.POOL}, 1000), balances, SUPPLY,
+                          {wallets[0]})
         self.assertEqual(found["wallets"], 3)  # a launch buyer counts even after it sold out elsewhere
 
     def test_one_way_sellers_and_last_day_pace(self):
@@ -142,7 +173,8 @@ class Rules(unittest.TestCase):
         def parked(shares):
             wallets = [addr(0x200 + i) for i in range(len(shares))]
             balances = {w: int(s * SUPPLY) for w, s in zip(wallets, shares)}
-            return cs.assess(wallets, cs.TradeStats({self.POOL}, 1000), balances, SUPPLY, set())["parked"]
+            return cs.assess(dict.fromkeys(wallets, 1), cs.TradeStats({self.POOL}, 1000), balances, SUPPLY,
+                             set())["parked"]
 
         got = parked([0.0057 + i * 0.00001 for i in range(10)] + [0.002, 0.012])
         self.assertEqual(got["count"], 10)
@@ -152,13 +184,24 @@ class Rules(unittest.TestCase):
 
     def test_flag_text_is_measured_and_soft(self):
         _wallets, found = self.case(4, held_each=0.02, bought_each=0.03, sells=10)
-        text = cs.flag_text(found, last_sell_age_s=90)
-        self.assertNotIn("rug", text.lower())
+        text = cs.flag_text(found, last_sell_age_s=90, sell_span_s=7200)
+        for word in ("rug", "dump"):
+            self.assertNotIn(word, text.lower())
         self.assertIn("looks like", text)
-        self.assertIn("4 one-way sellers", text)
         self.assertIn("1 min ago", text)
+        self.assertIn("took 12.0% of supply net of their sells and sold 0% of their take over 2 h; they hold 8.0% now",
+                      text)
+        self.assertIn("one operator spreading supply over several wallets", text)
         primary = verdict.primary_flag([text])
         self.assertEqual((primary["code"], primary["severity"]), ("CREATOR_CLUSTER_SELLING", 3))
+        self.assertNotIn("sell", primary["verdict"].split("(")[0])
+
+    def test_held_only_wording_has_no_buy_or_sell_figures(self):
+        _wallets, found = self.case(3, held_each=0.02)
+        text = cs.flag_text(found)
+        self.assertEqual(text, "Creator-linked wallets: 3 linked wallets (paid by the creator or its funder before "
+                               "they first got the coin) hold 6.0% of supply now. This looks like one operator "
+                               "spreading supply over several wallets.")
 
 
 class FakeRpc:
@@ -180,7 +223,7 @@ class FakeRpc:
         if method == "eth_blockNumber":
             return hex(self.head)
         if method == "eth_getCode":
-            return self.codes.get(params[0], "0x")
+            return self.codes[params[0]] if params[0] in self.codes else "0x"
         if method == "eth_getTransactionCount":
             wallet, tag = params
             rows = self.sends.get(wallet, [])
@@ -253,6 +296,29 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(result["cant_check"])
         self.assertIn("Creator-linked wallets", result["cant_check"][0])
 
+    def test_no_archive_nonce_history_is_a_cant_check_line(self):
+        class PrunedState(RuntimeError):
+            pass
+
+        class PrunedRpc(FakeRpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionCount" and params[1] != "latest":
+                    raise PrunedState("missing trie node")
+                return super().call(method, params, deadline)
+
+        base = self.sends()
+        r, result = self.run_stage(PrunedRpc(base.sends, base.nonces))
+        self.assertFalse(r.get("extra_flags"))
+        self.assertIn(f"Creator-linked wallets: {wallet_history.NO_ARCHIVE}", result["cant_check"])
+        self.assertEqual(len(result["cant_check"]), len(set(result["cant_check"])))
+
+    def test_unknown_code_is_not_a_person(self):
+        rpc = self.sends()
+        rpc.codes = {k: None for k in self.KIDS}
+        r, result = self.run_stage(rpc)
+        self.assertEqual(result["funded"], 0)
+        self.assertFalse(r.get("extra_flags"))
+
     def test_no_replay_is_a_cant_check_line(self):
         r = self.report()
         result = cs.add_evm_cluster_selling(cc, self.sends(), r, 10_000, SUPPLY, None, None)
@@ -283,6 +349,7 @@ class Wiring(unittest.TestCase):
         replay = cc.TransferReplay(1000, self.CREATOR, self.TOKEN, {self.POOL}, 1, 10, 50)
         replay.consume([self.log(5, self.POOL, self.KID, 7), self.log(60, self.KID, self.POOL, 3)])
         self.assertEqual(replay.trades.rows[self.KID], [1, 7, 1, 3, 1, 3, 60])
+        self.assertEqual(replay.trades.first_receive[self.KID], 5)
 
     def test_finish_runs_the_stage_and_reports_its_flag_and_cant_lines(self):
         import contract_traps
@@ -305,14 +372,15 @@ class Wiring(unittest.TestCase):
         def stage(cc_, rpc, r, head, supply_raw, balances, trades, clock=None):
             seen.update(funding=r.get("creator_funding"), balances=balances, trades=trades)
             r.setdefault("extra_flags", []).append("Creator-linked wallets: 3 wallets test.")
-            r["cluster_selling"] = {"cant_check": ["Creator-linked wallets: couldn't test."]}
+            r["cluster_selling"] = {"cant_check": ["Creator-linked wallets: couldn't test."],
+                                    "linked_wallets": [addr(0x777)]}
             return r["cluster_selling"]
 
         def funding(local):
             local["creator_funding"] = {"funder": addr(0xF0)}
             return []
 
-        report = {"address": self.TOKEN, "chain": "base", "creator": self.CREATOR,
+        report = {"address": self.TOKEN, "chain": "base", "creator": self.CREATOR, "symbol": "TEST",
                   "launch": {"block": 10, "ts": 100, "block_time_s": 1.0},
                   "market": {"pairs": [self.POOL], "pairs_any": [], "pair_liquidity": {}},
                   "notes": [], "extra_flags": [], "supply": {}}
@@ -329,17 +397,31 @@ class Wiring(unittest.TestCase):
                 mock.patch.object(dump_explainer, "add_evm_dump_explainer",
                                   side_effect=lambda *a, **k: a[2].update(dump_explainer={"cant_check": []})), \
                 mock.patch.object(cs, "add_evm_cluster_selling", side_effect=stage):
-            logs = [self.log(11, self.POOL, self.KID, 5)]
+            router = addr(0xE2)
+            logs = [self.log(11, self.POOL, self.KID, 5), self.log(15, self.KID, router, 2),
+                    self.log(15, router, self.POOL, 2)]
             result = cc.finish(report, FakeRpc(), self.TOKEN, 1, 100, 0, 10, 20, logs=logs,
-                               post_early_stage=funding)
+                               post_early_stage=funding, trade_sources={self.POOL, router}, recent_from_block=14)
         self.assertEqual(seen["funding"], {"funder": addr(0xF0)})
-        self.assertEqual(seen["balances"][self.KID], 5)
-        self.assertEqual(seen["trades"].rows[self.KID][:2], [1, 5])
+        self.assertEqual(seen["balances"][self.KID], 3)
+        self.assertEqual(seen["trades"].rows[self.KID], [1, 5, 1, 2, 1, 2, 15])  # the router sell credits the user
+        self.assertNotIn(router, seen["trades"].rows)
         self.assertIn("Creator-linked wallets: 3 wallets test.", result["flags"])
         self.assertIn("Creator-linked wallets: couldn't test.", result["cant_check"])
         self.assertIn("cluster_selling", result["timings"])
+        self.assertEqual(result["cluster_selling"]["linked_wallets"], [addr(0x777)])  # JSON keeps them, like clusters
+        shown = cc.fmt({**result, "market": {}, "supply": {"total": 100, "burned": 0},
+                        "launch": {**result["launch"], "creator": self.CREATOR}})
+        self.assertIn("Creator-linked wallets: 3 wallets test.", shown)
+        self.assertNotIn(addr(0x777), shown)
         self.assertEqual(result["flag_codes"][result["flags"].index("Creator-linked wallets: 3 wallets test.")]["code"],
                          "CREATOR_CLUSTER_SELLING")
+
+    def test_check_passes_the_replay_sources_and_recent_block_to_finish(self):
+        import inspect
+        source = inspect.getsource(cc._check)
+        self.assertTrue("trade_sources=trade_sources" in source)
+        self.assertTrue("recent_from_block=recent_from_block" in source)
 
 
 if __name__ == "__main__":

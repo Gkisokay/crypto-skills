@@ -1,0 +1,473 @@
+"""POOL_WASH_HANDOFF on Solana: sells in the first minutes whose coin ends up with other wallets the seller is tied to.
+
+Two shapes, both in the first WINDOW_S seconds after trading opens (the first coin out of the curve or a pool to a
+wallet), leaving out the create transaction and the transaction that first fills each curve or pool (seeding or
+migration):
+
+Same transaction (the EVM rule, pool_wash.py): a transaction signed by the seller where the seller's coin goes into the
+curve or a pool and the curve or pool hands coin to a different person (an on-curve, System-owned wallet). Coin moves
+come from the parsed token instructions (outer and inner), per owner, so a route through the seller's own token
+accounts isn't a handoff, and what a receiver got is capped at its balance change, so a Token-2022 fee withheld on the
+way doesn't count.
+
+Distinct transactions (Solana only): the seller sells into the curve or a pool, and other people buy from it in their
+own transactions within SLOTS slots of the sell, summed over the buyers. A buy counts when a transaction the seller
+signed, at or before the buy, paid that buyer: SOL, any token, or the rent of an account the buyer owns. That payment
+is usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is the seller, the
+creator or the first funder of either counts too.
+
+Same thresholds as the EVM check: MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one of MIN_SINGLE or
+more to a wallet sharing a funder with the seller or creator. The data is the launch window solana_check already reads;
+the only reads are the injected funder and holding lookups, within a time and read budget.
+"""
+import collections
+import time
+
+import pool_wash
+import solana_check
+
+WINDOW_S = pool_wash.WINDOW_S
+SLOTS = 2
+SECONDS = pool_wash.SECONDS
+READ_CAP = 40
+TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
+INIT_ACCOUNT = ("initializeAccount", "initializeAccount2", "initializeAccount3")
+CANT = pool_wash.CANT
+NO_OPEN = pool_wash.NO_OPEN
+NOT_FOUND = pool_wash.NOT_FOUND
+NO_FUNDER_SAME = ("Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the same "
+                  "transaction, but who funded that wallet wasn't checked.")
+NO_FUNDER = ("Same-transaction handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but who "
+             "funded them wasn't checked.")
+NOT_FOUND_BUYERS = ("Same-transaction handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but "
+                    "who funded them couldn't be found, so it wasn't checked.")
+
+
+def _person(kinds, owner):
+    return kinds.get(owner) == "person"
+
+
+def _program(kinds, owner):
+    return owner is not None and kinds.get(owner, "program") != "person"
+
+
+def _instructions(tx):
+    """Outer and inner instructions in execution order, or None when the transaction was read without them."""
+    message = tx["transaction"]["message"]
+    if "instructions" not in message:
+        return None
+    inner = {g.get("index"): g.get("instructions") or [] for g in (tx.get("meta") or {}).get("innerInstructions") or []}
+    out = []
+    for n, ix in enumerate(message["instructions"]):
+        out.append(ix)
+        out += inner.get(n, [])
+    return out
+
+
+def _parsed(ix):
+    p = ix.get("parsed")
+    return (p.get("type"), p.get("info") or {}) if isinstance(p, dict) else (None, {})
+
+
+def _token_accounts(tx, keys, ixs):
+    """token account -> (owner, mint), from the token balances and the accounts created in the transaction."""
+    out = {}
+    meta = tx.get("meta") or {}
+    for b in (meta.get("preTokenBalances") or []) + (meta.get("postTokenBalances") or []):
+        if b.get("owner") and isinstance(b.get("accountIndex"), int) and b["accountIndex"] < len(keys):
+            out[keys[b["accountIndex"]]] = (b["owner"], b.get("mint"))
+    for ix in ixs or []:
+        kind, info = _parsed(ix)
+        if ix.get("program") == "spl-token" and kind in INIT_ACCOUNT:
+            out.setdefault(info.get("account"), (info.get("owner"), info.get("mint")))
+        elif ix.get("program") == "spl-associated-token-account" and kind in ("create", "createIdempotent"):
+            out.setdefault(info.get("account"), (info.get("wallet"), info.get("mint")))
+    return out
+
+
+def _raw(info):
+    amount = info["tokenAmount"].get("amount") if isinstance(info.get("tokenAmount"), dict) else info.get("amount")
+    return int(amount or 0)
+
+
+def _coin_moves(tx, mint, ixs, accounts):
+    """[(from owner, to owner, ui amount)] for the coin, in execution order; None stands for minting or burning."""
+    meta = tx.get("meta") or {}
+    decimals = next((b["uiTokenAmount"]["decimals"] for b in (meta.get("preTokenBalances") or [])
+                     + (meta.get("postTokenBalances") or []) if b.get("mint") == mint), None)
+    if decimals is None:
+        return []
+
+    def owner(account):
+        return accounts.get(account, (account, None))[0]
+
+    moves = []
+    for ix in ixs:
+        kind, info = _parsed(ix)
+        if ix.get("program") != "spl-token":
+            continue
+        if kind in TOKEN_MOVES:
+            src, dst = info.get("source"), info.get("destination")
+            if (info.get("mint") or accounts.get(src, accounts.get(dst, (None, None)))[1]) == mint:
+                moves.append((owner(src), owner(dst), _raw(info) / 10 ** decimals))
+        elif kind in ("mintTo", "mintToChecked") and info.get("mint") == mint:
+            moves.append((None, owner(info.get("account")), _raw(info) / 10 ** decimals))
+        elif kind in ("burn", "burnChecked") and info.get("mint") == mint:
+            moves.append((owner(info.get("account")), None, _raw(info) / 10 ** decimals))
+    return moves
+
+
+def _item(n, tx, row, mint, kinds):
+    message = tx["transaction"]["message"]
+    keys = [k["pubkey"] if isinstance(k, dict) else k for k in message["accountKeys"]]
+    signers = {k["pubkey"] for k in message["accountKeys"] if isinstance(k, dict) and k.get("signer")} | set(keys[:1])
+    index = tx["transactionIndex"] if "transactionIndex" in tx else row.get("transactionIndex")
+    ixs = _instructions(tx)
+    accounts = _token_accounts(tx, keys, ixs)
+    net = solana_check.owner_deltas(tx, mint)
+    moves = None if ixs is None else _coin_moves(tx, mint, ixs, accounts)
+    people = {w: x for w, x in net.items() if _person(kinds, w)}
+    prog_in = sum(x for w, x in net.items() if _program(kinds, w) and x > 0)
+    prog_out = sum(-x for w, x in net.items() if _program(kinds, w) and x < 0)
+    sells = {w: min(-x, prog_in) for w, x in people.items() if x < 0 and w in signers and prog_in > 0}
+    gains = {w: x for w, x in people.items() if x > 0}
+    source = prog_out + sum(-x for x in people.values() if x < 0)
+    buys = {}
+    if prog_out > 0 and gains:
+        matched = min(sum(gains.values()), source)
+        buys = {w: matched * x / sum(gains.values()) * prog_out / source for w, x in gains.items()}
+    opened = bool(buys) or any(_program(kinds, f) and _person(kinds, t) for f, t, _v in moves or [])
+    return {"n": n, "slot": tx.get("slot", row.get("slot")), "index": index if isinstance(index, int) else None,
+            "time": tx.get("blockTime"), "keys": keys, "signers": signers, "ixs": ixs, "accounts": accounts,
+            "net": net, "moves": moves, "sells": sells, "buys": buys, "opened": opened, "tx": tx}
+
+
+def _seeds(items, mint, kinds):
+    """The transaction where each curve or pool first gets the coin: the create, a seeding or a migration."""
+    seen, out = set(), set()
+    for it in items:
+        meta = it["tx"].get("meta") or {}
+        bal = {"pre": collections.Counter(), "post": collections.Counter()}
+        for side, key in (("pre", "preTokenBalances"), ("post", "postTokenBalances")):
+            for b in meta.get(key) or []:
+                if b.get("mint") == mint and b.get("owner"):
+                    bal[side][b["owner"]] += float(b["uiTokenAmount"].get("uiAmount") or 0)
+        for owner in bal["post"]:
+            if _program(kinds, owner) and owner not in seen and bal["post"][owner] > 0:
+                seen.add(owner)
+                if bal["pre"][owner] <= 0:
+                    out.add(it["n"])
+    return out
+
+
+def _same_tx(it, kinds):
+    """(seller, sold, {receiver: handed}) when the seller signed and the curve or pool handed coin to other people."""
+    moves, net = it["moves"], it["net"]
+    targets = {o for f, t, _v in moves for o in (f, t) if _program(kinds, o)}
+    receivers = {a: min(v, net.get(a, 0.0)) for a, v in pool_wash._flow(moves, targets).items()
+                 if v > 0 and net.get(a, 0.0) > 0 and _person(kinds, a)}
+    sellers = {}
+    for a in {f for f, _t, _v in moves if _person(kinds, f) and net.get(f, 0.0) < 0}:
+        into = sum(v for b, v in pool_wash._flow(moves, {a}, targets).items() if b in targets)
+        if into > 0:
+            sellers[a] = min(into, -net[a])
+    seller = next((s for s in sorted(sellers) if s in it["signers"]), None)
+    handed = {a: v for a, v in receivers.items() if a not in sellers}
+    return (seller, sellers[seller], handed) if seller and handed else (None, 0.0, {})
+
+
+def _maybe_same_tx(it, kinds):
+    """What a transaction read without instructions could have handed, from its balance changes alone."""
+    net = it["net"]
+    sellers = {w for w, x in net.items() if _person(kinds, w) and x < 0 and w in it["signers"]}
+    if not sellers or not any(_program(kinds, w) for w in net):
+        return 0.0
+    return sum(x for w, x in net.items() if _person(kinds, w) and x > 0 and w not in sellers)
+
+
+def _at_or_before(a, b):
+    """True when a is b or ran before it, False when after, None when their order in the slot isn't known."""
+    if a is b or a["slot"] != b["slot"]:
+        return a is b or a["slot"] < b["slot"]
+    if a["index"] is None or b["index"] is None:
+        return None
+    return a["index"] <= b["index"]
+
+
+def _pays(it, payer, wallet):
+    """True when this transaction moved SOL, a token or an account's rent from payer to wallet."""
+    def owner(account):
+        return it["accounts"].get(account, (account, None))[0]
+
+    for ix in it["ixs"]:
+        kind, info = _parsed(ix)
+        if ix.get("program") == "system":
+            if (kind in ("transfer", "transferWithSeed") and info.get("source") == payer
+                    and info.get("destination") == wallet and int(info.get("lamports") or 0) > 0):
+                return True
+            if (kind in ("createAccount", "createAccountWithSeed") and info.get("source") == payer
+                    and wallet in (info.get("newAccount"), owner(info.get("newAccount")))):
+                return True
+        elif ix.get("program") == "spl-token" and kind in TOKEN_MOVES:
+            by = {info.get("authority"), info.get("multisigAuthority"), owner(info.get("source"))}
+            if payer in by and owner(info.get("destination")) == wallet and _raw(info) > 0:
+                return True
+    return False
+
+
+def _paid(items, seller, buy, wallet):
+    """(True, paying transaction) when a transaction the seller signed, at or before the buy, paid the wallet; (None,
+    "read" | "order") when one couldn't be read or placed in its slot; (False, None) otherwise."""
+    unsure = None
+    for it in items:
+        if seller not in it["signers"]:
+            continue
+        before = _at_or_before(it, buy)
+        if before is False:
+            continue
+        if it["ixs"] is None:
+            unsure = unsure or "read"
+        elif _pays(it, seller, wallet):
+            if before:
+                return True, it
+            unsure = "order"
+    return (None, unsure) if unsure else (False, None)
+
+
+class _Budget:
+    def __init__(self, seconds, cap, clock):
+        self.clock, self.cap, self.reads = clock, cap, 0
+        self.deadline = clock() + seconds
+
+    def __call__(self, fn, *args):
+        if self.clock() >= self.deadline or self.reads >= self.cap:
+            raise TimeoutError("pool wash read budget reached")
+        self.reads += 1
+        return fn(*args)
+
+
+def _fires(cands, supply):
+    counted = [c for c in cands if c["base"] or c["shared"] is True]
+    total = sum(c["amount"] for c in counted)
+    return (len(counted) >= pool_wash.MIN_PAIRS and total >= pool_wash.MIN_TOTAL * supply
+            or any(c["shared"] is True and c["amount"] >= pool_wash.MIN_SINGLE * supply for c in counted))
+
+
+def _could(cands, supply, open_states):
+    """Whether it would fire if every candidate whose funder check is in open_states shared a funder."""
+    return _fires([dict(c, shared=True) if c["shared"] in open_states and _matters(c, supply) else c for c in cands],
+                  supply)
+
+
+def _matters(c, supply):
+    """A funder check can change the outcome: the candidate doesn't count yet, or it is large enough to fire alone."""
+    return not c["base"] or c["amount"] >= pool_wash.MIN_SINGLE * supply
+
+
+def _settle(cands, supply, shared):
+    """Funder checks, largest candidate first, until the outcome is settled. shared(candidate) -> True, False, or None
+    when a funder couldn't be found. Leaves "unchecked" on candidates never looked up."""
+    for c in sorted(cands, key=lambda c: -c["amount"]):
+        if _fires(cands, supply) or not _could(cands, supply, ("unchecked",)):
+            return
+        if c["shared"] == "unchecked" and _matters(c, supply):
+            found = shared(c)
+            c["shared"] = "missing" if found is None else found
+
+
+def _loose_line(loose, cands, supply, what):
+    """The couldn't-check line for candidates that couldn't be read, when counting them could make it fire."""
+    if not loose or not _fires(cands + [{"amount": v, "base": True, "shared": True} for v in loose.values()], supply):
+        return None
+    n = len(loose)
+    txs = f"{n} transaction{'' if n == 1 else 's'}"
+    it = "it was" if n == 1 else "they were"
+    if what == "order":
+        return f"Same-transaction handoff: couldn't tell the order of {txs} in their slot, so {it}n't counted."
+    return f"Same-transaction handoff: couldn't read {txs} in full, so {it}n't counted."
+
+
+def scan(txs, mint, kinds, rows=None):
+    """Everything the rule reads from the launch window, with no reads: {"open": the transaction trading opened in or
+    None, "pairs": same-transaction handoffs, "loose": {transaction: what one read without instructions could have
+    handed}, "links": distinct-transaction buys near a sell, "window": the transactions in the window}. txs: the coin's
+    launch-window transactions (jsonParsed), the create first; rows: signature rows with slot and transactionIndex in
+    the same order, for transactions read without an index; kinds: owner -> "person" | "program" (unknown owners are
+    programs, as in solana_check)."""
+    items = [_item(n, tx, (rows or [{}] * len(txs))[n] or {}, mint, kinds) for n, tx in enumerate(txs)]
+    items.sort(key=lambda it: (it["slot"] or 0, it["index"] is None, it["index"] or 0, it["n"]))
+    skip = {0} | _seeds(items, mint, kinds)
+    out = {"open": next((it for it in items if it["opened"]), None), "pairs": [], "loose": {}, "links": [],
+           "window": []}
+    if out["open"] is None or out["open"]["time"] is None:
+        return out
+    end = out["open"]["time"] + WINDOW_S
+    window = [it for it in items if it["n"] not in skip and (it["time"] is None or it["time"] <= end)]
+    out["window"] = window
+    for it in window:
+        if it["ixs"] is None:
+            maybe = _maybe_same_tx(it, kinds)
+            if maybe > 0:
+                out["loose"][it["n"]] = maybe
+            continue
+        seller, sold, handed = _same_tx(it, kinds)
+        if seller:
+            out["pairs"].append({"item": it, "seller": seller, "sold": sold, "receivers": handed})
+    buys = [it for it in items if it["n"] not in skip and it["buys"]]
+    links = {}
+    rank = {True: 2, None: 1, False: 0}
+    for it in window:
+        for seller, sold in it["sells"].items():
+            for b in buys:
+                if b is it or abs(b["slot"] - it["slot"]) > SLOTS:
+                    continue
+                for wallet, amount in b["buys"].items():
+                    if wallet == seller or not _person(kinds, wallet) or amount <= 0:
+                        continue
+                    paid, how = _paid(items, seller, b, wallet)
+                    old = links.get((b["n"], wallet))
+                    if old is None or rank[paid] > rank[old["paid"]]:
+                        links[(b["n"], wallet)] = {"sell": it, "seller": seller, "sold": sold, "buy": b,
+                                                   "wallet": wallet, "amount": amount, "paid": paid,
+                                                   "how": how if paid is None else None,
+                                                   "payer": how if paid is True else None}
+    out["links"] = list(links.values())
+    return out
+
+
+def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, holding=None, read_until=None,
+          seconds=SECONDS, read_cap=READ_CAP, clock=time.monotonic):
+    """(found or None, couldn't-check lines). supply: the launch denominator (solana_check.launch_supply).
+    funder(wallet) -> its first funder or None, raising pool_wash.FunderNotFound when it can't be found;
+    holding(wallet) -> the coin it holds now (ui). read_until: the time up to which the launch window was read in
+    full; earlier than 300 s after trading opened makes the counts floors."""
+    s = scan(txs, mint, kinds, rows)
+    if not supply or s["open"] is None:
+        return None, []
+    if s["open"]["time"] is None:
+        return None, [NO_OPEN]
+    start = s["open"]["time"]
+    complete = read_until is None or read_until >= start + WINDOW_S
+    budget = _Budget(seconds, read_cap, clock)
+    cache = {}
+
+    def first_funder(_rpc, wallet, receiver=False):
+        if wallet not in cache:
+            cache[wallet] = budget(funder, wallet)
+        return cache[wallet]
+
+    def shared(c):
+        return pool_wash._shared_funder(None, first_funder, c, creator)
+
+    same = [{"seller": p["seller"], "receivers": p["receivers"], "amount": sum(p["receivers"].values()), "base": True,
+             "shared": "unchecked", "pair": p} for p in s["pairs"]]
+    near = [{"seller": k["seller"], "receivers": {k["wallet"]: k["amount"]}, "amount": k["amount"],
+             "base": k["paid"] is True, "shared": "unchecked", "link": k} for k in s["links"] if k["paid"] is not None]
+    lines = []
+    try:
+        for cands, no_funder, not_found in ((same, NO_FUNDER_SAME, NOT_FOUND), (near, NO_FUNDER, NOT_FOUND_BUYERS)):
+            if funder is not None:
+                _settle(cands, supply, shared)
+            if _fires(cands, supply):
+                if cands is same:
+                    return _found_same(s, cands, supply, start, complete, holding, budget), []
+                return _found_near(s, cands, supply, start, complete, holding, budget), []
+            if funder is None and _could(cands, supply, ("unchecked",)):
+                lines.append(no_funder)
+            elif _could(cands, supply, ("missing",)):
+                lines.append(not_found)
+    except TimeoutError:
+        return None, [CANT]
+    unread = {f"a{n}": v for n, v in s["loose"].items()}
+    unread.update({f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "read"})
+    unordered = {f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "order"}
+    for loose, cands, what in ((unread, same + near, "read"), (unordered, near, "order")):
+        line = _loose_line(loose, cands, supply, what)
+        if line:
+            lines.append(line)
+    if not complete:
+        lines.append(f"Same-transaction handoff: only the first {max(int(read_until - start), 0)} s after trading "
+                     "opened were read, so later sells weren't checked.")
+    return None, lines
+
+
+def _held(wallets, holding, budget, supply):
+    if holding is None:
+        return None
+    try:
+        return sum(budget(holding, w) for w in wallets) / supply
+    except (RuntimeError, OSError, TimeoutError):
+        return None
+
+
+def _found_same(s, cands, supply, start, complete, holding, budget):
+    pairs = [c["pair"] for c in cands]
+    wallets = sorted({a for p in pairs for a in p["receivers"]})
+    handed = sum(c["amount"] for c in cands)
+    return {"rule": "same_tx", "handoffs": len(pairs), "sells": len(pairs),
+            "sellers": len({p["seller"] for p in pairs}),
+            "receivers": len(wallets), "sold_share": min(sum(p["sold"] for p in pairs) / supply, 1.0),
+            "handed_share": min(handed / supply, 1.0),
+            "seconds": max((p["item"]["time"] or start) - start for p in pairs),
+            "opening_slot": all(p["item"]["slot"] == s["open"]["slot"] for p in pairs),
+            "shared_funder": any(c["shared"] is True for c in cands), "exact": complete and not s["loose"],
+            "held_now": _held(wallets, holding, budget, supply), "wallets": wallets, "reads": budget.reads}
+
+
+def _found_near(s, cands, supply, start, complete, holding, budget):
+    counted = [c for c in cands if c["base"] or c["shared"] is True]
+    links = [c["link"] for c in counted]
+    wallets = sorted({k["wallet"] for k in links})
+    sells = {(k["sell"]["n"], k["seller"]): k["sold"] for k in links}
+    paid = [k for k in links if k["paid"] is True]
+    return {"rule": "paid", "handoffs": len(links), "sells": len(sells), "sellers": len({k["seller"] for k in links}),
+            "receivers": len(wallets), "sold_share": min(sum(sells.values()) / supply, 1.0),
+            "handed_share": min(sum(k["amount"] for k in links) / supply, 1.0),
+            "seconds": max(max(k["sell"]["time"] or start, k["buy"]["time"] or start) - start for k in links),
+            "opening_slot": all(k["sell"]["slot"] == k["buy"]["slot"] == s["open"]["slot"] for k in links),
+            "paid_all": len(paid) == len(links),
+            "from_sell_tx": all(k["payer"] is k["sell"] for k in paid),
+            "shared_funder": any(c["shared"] is True for c in counted),
+            "exact": complete and not any(k["how"] for k in s["links"])
+            and not (any(c["shared"] is True for c in cands) and any(c["shared"] == "unchecked" and not c["base"]
+                                                                     for c in cands)),
+            "held_now": _held(wallets, holding, budget, supply), "wallets": wallets, "reads": budget.reads}
+
+
+def _when(found):
+    return "in the opening slot" if found["opening_slot"] else f"within {found['seconds']} s of launch"
+
+
+def _held_text(found, floor):
+    if found["held_now"] is None:
+        return ""
+    return (f"; {'that wallet holds' if found['receivers'] == 1 else 'those wallets hold'} "
+            f"{floor}{found['held_now']:.1%} now")
+
+
+def flag_text(found):
+    floor = "" if found["exact"] else "at least "
+    wallets = "wallet" if found["receivers"] == 1 else "wallets"
+    if found["rule"] == "same_tx":
+        sells = "sell" if found["handoffs"] == 1 else "sells"
+        funder = "; a receiving wallet shares a funder with the seller or creator" if found["shared_funder"] else ""
+        return (f"Same-transaction handoff: {floor}{found['handoffs']} {sells} handed "
+                f"{floor}{found['handed_share']:.1%} of supply to {floor}{found['receivers']} other {wallets} in the "
+                f"same transaction {_when(found)}{funder}{_held_text(found, floor)}.")
+    one = found["sellers"] == 1
+    sold = f"{'sell' if found['sells'] == 1 else 'sells'} of {found['sold_share']:.1%}"
+    bought = f"{floor}{found['receivers']} {wallets}"
+    if found["paid_all"]:
+        who = (f"the seller's own transaction{'' if found['from_sell_tx'] else 's'}" if one
+               else f"{found['sellers']} sellers' own transactions")
+        head = (f"{who} paid {bought} that bought {floor}{found['handed_share']:.1%} of supply within {SLOTS} slots of "
+                f"{'its' if one else 'their'} {sold}")
+    else:
+        seller = "the seller" if one else "the sellers"
+        head = (f"{bought} paid by {seller} or sharing a funder with {seller} or creator bought "
+                f"{floor}{found['handed_share']:.1%} of supply within {SLOTS} slots of {seller}'{'s' if one else ''} "
+                f"{sold}")
+    funder = ""
+    if found["paid_all"] and found["shared_funder"]:
+        funder = "; a buying wallet shares a funder with the seller or creator"
+    return f"Same-transaction handoff: {head}, {_when(found)}{funder}{_held_text(found, floor)}."

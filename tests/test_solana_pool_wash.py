@@ -1,0 +1,463 @@
+"""POOL_WASH_HANDOFF on Solana (solana_pool_wash.py).
+
+Two shapes. Same transaction (the EVM rule): the seller signs, its coin goes into the curve or pool, and the curve or
+pool hands coin to another wallet in that transaction. Distinct transactions (Solana only): the seller sells, and other
+wallets buy from the curve or pool in their own transactions within 2 slots, each paid by a transaction the seller
+signed at or before its buy (or sharing a first funder with the seller or creator).
+
+$LAUNCH is real chain data (Dec 6 2026, a Raydium LaunchLab coin): the 30% wallet sold it all two slots after the
+create, and its sell transaction paid the three wallets that bought 29.15% at the next three indices; four slots later
+one of those three did the same for a fourth wallet (1.9%). The rest are
+synthetic transactions in the jsonParsed shape, and the BRO, SPIN and ANTITRUMP launch windows already in fixtures.
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
+import pool_wash  # noqa: E402
+import solana_check  # noqa: E402
+import solana_pool_wash as spw  # noqa: E402
+import verdict  # noqa: E402
+
+FIX = Path(__file__).parent / "fixtures"
+MINT = "Coin" + "1" * 40
+QUOTE = "Quote" + "1" * 39
+POOL = "Pool" + "1" * 40
+SUPPLY = 1_000_000_000.0
+DEC = 6
+T0 = 1_800_000_000
+
+
+def load(name):
+    return json.loads((FIX / name).read_text())
+
+
+def acct(owner, mint=MINT, n=0):
+    return f"{owner}:{mint[:5]}:{n}"
+
+
+def xfer(src, dst, amount, authority=None, mint=MINT, src_n=0, dst_n=0, fee=None):
+    """A parsed SPL token transfer of `amount` (ui) between the token accounts of two owners."""
+    info = {"source": acct(src, mint, src_n), "destination": acct(dst, mint, dst_n), "authority": authority or src,
+            "mint": mint,
+            "tokenAmount": {"amount": str(round(amount * 10 ** DEC)), "decimals": DEC, "uiAmount": amount}}
+    kind = "transferChecked"
+    if fee is not None:
+        kind = "transferCheckedWithFee"
+        info["feeAmount"] = {"amount": str(round(fee * 10 ** DEC)), "decimals": DEC, "uiAmount": fee}
+    return {"program": "spl-token", "programId": "Tokenz", "parsed": {"type": kind, "info": info}}
+
+
+def sol(src, dst, lamports=2_000_000):
+    return {"program": "system", "programId": "11111111111111111111111111111111",
+            "parsed": {"type": "transfer", "info": {"source": src, "destination": dst, "lamports": lamports}}}
+
+
+def rent(src, owner, mint=QUOTE):
+    """The seller paying for a token account another wallet owns (createAccount + initializeAccount3)."""
+    return [{"program": "system", "parsed": {"type": "createAccount", "info": {
+                "source": src, "newAccount": acct(owner, mint), "lamports": 2_039_280, "owner": "Token"}}},
+            {"program": "spl-token", "parsed": {"type": "initializeAccount3", "info": {
+                "account": acct(owner, mint), "mint": mint, "owner": owner}}}]
+
+
+def swap(inner):
+    """An AMM instruction with its token moves as inner instructions."""
+    return {"programId": "Amm111", "inner": inner}
+
+
+def tx(slot, index, signers, balances, ixs=None, t=None, others=()):
+    """balances: {(owner, mint, n): (pre, post)} in ui units; ixs None leaves the instructions out."""
+    keys = [{"pubkey": s, "signer": True} for s in signers]
+    pre, post = [], []
+    for (owner, mint, n), (a, b) in balances.items():
+        keys.append({"pubkey": acct(owner, mint, n), "signer": False})
+        i = len(keys) - 1
+        for side, amount in ((pre, a), (post, b)):
+            if amount is not None:
+                side.append({"accountIndex": i, "mint": mint, "owner": owner,
+                             "uiTokenAmount": {"amount": str(round(amount * 10 ** DEC)), "decimals": DEC,
+                                               "uiAmount": amount}})
+    keys += [{"pubkey": k, "signer": False} for k in others]
+    message = {"accountKeys": keys}
+    meta = {"err": None, "preTokenBalances": pre, "postTokenBalances": post}
+    if ixs is not None:
+        outer, inner = [], []
+        for n, ix in enumerate(ixs):
+            if "inner" in ix:
+                inner.append({"index": n, "instructions": ix["inner"]})
+                ix = {"programId": ix["programId"]}
+            outer.append(ix)
+        message["instructions"] = outer
+        meta["innerInstructions"] = inner
+    return {"slot": slot, "transactionIndex": index, "blockTime": T0 + (t if t is not None else (slot - 100) // 3),
+            "transaction": {"signatures": [f"sig{slot}-{index}"], "message": message}, "meta": meta}
+
+
+def pct(x):
+    return x / 100 * SUPPLY
+
+
+def create():
+    """The create transaction: the whole supply minted to the pool, then the creator buys 1%."""
+    return tx(100, 0, ["Creator"], {("Pool", MINT, 0): (None, pct(99)), ("Creator", MINT, 0): (None, pct(1))},
+              [xfer("Pool", "Creator", pct(1), authority="Pool")])
+
+
+def buy(slot, index, wallet, share, pool_before=50.0, payer=None, ixs=None):
+    ixs = ixs if ixs is not None else [swap([xfer("Pool", wallet, pct(share), authority="Pool")])]
+    return tx(slot, index, [payer or wallet], {("Pool", MINT, 0): (pct(pool_before), pct(pool_before - share)),
+                                               (wallet, MINT, 0): (None, pct(share))}, ixs)
+
+
+def sell(slot, index, wallet, share, extra=(), pool_before=50.0, had=None, balances=None):
+    had = share if had is None else had
+    return tx(slot, index, [wallet], {("Pool", MINT, 0): (pct(pool_before), pct(pool_before + share)),
+                                      (wallet, MINT, 0): (pct(had), pct(had - share)), **(balances or {})},
+              [swap([xfer(wallet, "Pool", pct(share))])] + list(extra))
+
+
+def handoff(slot, index, seller, share, receiver, got=None, fee=None, t=None):
+    """Troy-shaped: the seller signs, its coin goes into the pool, and the pool hands coin to another wallet."""
+    got = share if got is None else got
+    sent = got + (fee or 0)
+    return tx(slot, index, [seller], {("Pool", MINT, 0): (pct(50), pct(50 + share - sent)),
+                                      (seller, MINT, 0): (pct(share), 0.0),
+                                      (receiver, MINT, 0): (None, pct(got))},
+              [swap([xfer(seller, "Pool", pct(share)),
+                     xfer("Pool", receiver, pct(sent), authority="Pool", fee=pct(fee) if fee else None)])], t=t)
+
+
+KINDS = {"Pool": "program", "Router": "program"}
+
+
+def kinds(*people):
+    out = dict(KINDS)
+    out.update({p: "person" for p in people + ("Creator",)})
+    return out
+
+
+def run(txs, people, **kw):
+    kw.setdefault("read_until", T0 + 300)
+    return spw.check(txs, MINT, kinds(*people), SUPPLY, creator="Creator", **kw)
+
+
+def paid_sell(slot, index, seller, share, buyers, quote=True, rent_paid=True):
+    extra, balances = [], {}
+    for b in buyers:
+        if rent_paid:
+            extra += rent(seller, b)
+        if quote:
+            extra.append(xfer(seller, b, 40.0, mint=QUOTE))
+            balances[(b, QUOTE, 0)] = (None, 40.0)
+    return sell(slot, index, seller, share, extra, balances=balances)
+
+
+class LaunchRealChain(unittest.TestCase):
+    def setUp(self):
+        self.d = load("solana_pool_wash_launch.json")
+
+    def check(self, txs=None, **kw):
+        d = self.d
+        txs = txs or d["txs"]
+        kw.setdefault("read_until", txs[0]["blockTime"] + 300)
+        return spw.check(txs, d["mint"], d["owner_kinds"], d["supply_ui"], creator=d["creator"], **kw)
+
+    def test_the_sell_that_paid_three_buyers_fires(self):
+        # the first three slots: the 30% wallet's sell and the three buys it paid for, at the next three indices
+        txs = [t for t in self.d["txs"] if t["slot"] <= self.d["txs"][0]["slot"] + 2]
+        found, lines = self.check(txs, holding=lambda wallet: 0.0)
+        self.assertEqual(lines, [])
+        self.assertEqual(found["rule"], "paid")
+        self.assertEqual((found["handoffs"], found["receivers"], found["sells"]), (3, 3, 1))
+        self.assertAlmostEqual(found["handed_share"], 0.29150, places=4)
+        self.assertAlmostEqual(found["sold_share"], 0.30000, places=4)
+        self.assertTrue(found["exact"] and found["from_sell_tx"])
+        self.assertEqual(spw.flag_text(found),
+                         "Same-transaction handoff: the seller's own transaction paid 3 wallets that bought 29.2% of "
+                         "supply within 2 slots of its sell of 30.0%, within 1 s of launch; those wallets hold 0.0% "
+                         "now.")
+        self.assertEqual(verdict.flag_codes([spw.flag_text(found)])[0]["code"], "POOL_WASH_HANDOFF")
+
+    def test_one_of_the_paid_buyers_does_it_again_two_slots_later(self):
+        # four slots on, the 9.9% buyer sells 2.0% and its sell pays a new wallet that buys 1.9% at the next index
+        found, lines = self.check(holding=lambda wallet: 0.0)
+        self.assertEqual(lines, [])
+        self.assertEqual((found["handoffs"], found["receivers"], found["sells"], found["sellers"]), (4, 4, 2, 2))
+        self.assertAlmostEqual(found["handed_share"], 0.31058, places=4)
+        self.assertEqual(spw.flag_text(found),
+                         "Same-transaction handoff: 2 sellers' own transactions paid 4 wallets that bought 31.1% of "
+                         "supply within 2 slots of their sells of 32.0%, within 2 s of launch; those wallets hold 0.0% "
+                         "now.")
+        first = [k for k in spw.scan(self.d["txs"], self.d["mint"], self.d["owner_kinds"])["links"]
+                 if k["paid"] is True and k["sell"]["slot"] == self.d["txs"][0]["slot"] + 2]
+        self.assertAlmostEqual(sum(k["amount"] for k in first) / self.d["supply_ui"], 0.29150, places=4)
+
+    def test_the_same_transaction_rule_alone_finds_nothing(self):
+        d = self.d
+        self.assertEqual(spw.scan(d["txs"], d["mint"], d["owner_kinds"])["pairs"], [])
+
+    def test_holdings_that_cant_be_read_are_left_out(self):
+        def fail(wallet):
+            raise RuntimeError("rpc down")
+        found, lines = self.check(holding=fail)
+        self.assertIsNone(found["held_now"])
+        self.assertTrue(spw.flag_text(found).endswith("within 2 s of launch."))
+
+
+class SameTransaction(unittest.TestCase):
+    def test_a_seller_that_signs_and_hands_coin_through_the_pool_fires(self):
+        txs = [create(), handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")]
+        found, lines = run(txs, ("S1", "S2", "R1", "R2"), holding=lambda w: pct(1))
+        self.assertEqual(lines, [])
+        self.assertEqual(found["rule"], "same_tx")
+        self.assertEqual(spw.flag_text(found),
+                         "Same-transaction handoff: 2 sells handed 3.5% of supply to 2 other wallets in the same "
+                         "transaction within 2 s of launch; those wallets hold 2.0% now.")
+
+    def test_a_seller_that_did_not_sign_is_not_counted(self):
+        relayed = handoff(103, 5, "S1", 2.0, "R1")
+        relayed["transaction"]["message"]["accountKeys"][0]["pubkey"] = "Relayer"
+        txs = [create(), relayed, handoff(106, 2, "S2", 1.5, "R2")]
+        self.assertEqual(run(txs, ("S1", "S2", "R1", "R2", "Relayer")), (None, []))
+
+    def test_a_route_through_the_sellers_own_token_accounts_is_not_a_handoff(self):
+        # the coin leaves through a second token account of the same owner, and the pool pays back to a third one
+        routed = tx(103, 5, ["S1"], {("Pool", MINT, 0): (pct(50), pct(50)), ("S1", MINT, 0): (pct(3), 0.0),
+                                     ("S1", MINT, 1): (None, 0.0), ("S1", MINT, 2): (None, pct(3))},
+                    [swap([xfer("S1", "S1", pct(3), dst_n=1), xfer("S1", "Pool", pct(3), src_n=1),
+                           xfer("Pool", "S1", pct(3), authority="Pool", dst_n=2)])])
+        found, lines = run([create(), routed, routed], ("S1",))
+        self.assertIsNone(found)
+        self.assertEqual(spw.scan([create(), routed], MINT, kinds("S1"))["pairs"], [])
+
+    def test_a_token_2022_fee_does_not_inflate_what_was_handed(self):
+        # the instructions send 1.25% and 2.0%; the receivers get 1.0% and 1.8% after the withheld fee: 2.8% < 3%
+        txs = [create(), handoff(103, 5, "S1", 2.0, "R1", got=1.8, fee=0.2), handoff(106, 2, "S2", 1.25, "R2", got=1.0,
+                                                                                    fee=0.25)]
+        found, lines = run(txs, ("S1", "S2", "R1", "R2"))
+        self.assertIsNone(found)
+
+    def test_receivers_are_counted_by_owner_not_token_account(self):
+        two = tx(103, 5, ["S1"], {("Pool", MINT, 0): (pct(50), pct(50)), ("S1", MINT, 0): (pct(4), 0.0),
+                                  ("R1", MINT, 0): (None, pct(2)), ("R1", MINT, 1): (None, pct(2))},
+                 [swap([xfer("S1", "Pool", pct(4)), xfer("Pool", "R1", pct(2), authority="Pool"),
+                        xfer("Pool", "R1", pct(2), authority="Pool", dst_n=1)])])
+        found, _ = run([create(), two, handoff(106, 2, "S2", 1.5, "R2")], ("S1", "S2", "R1", "R2"))
+        self.assertEqual((found["handoffs"], found["receivers"]), (2, 2))
+        self.assertAlmostEqual(found["handed_share"], 0.055)
+
+    def test_the_pool_seeding_transaction_is_not_a_sell(self):
+        # a wallet seeds a fresh pool with 10% while the pool pays another wallet in the same transaction
+        seed = tx(101, 0, ["Dev"], {("Pool2", MINT, 0): (None, pct(6)), ("Dev", MINT, 0): (pct(10), 0.0),
+                                    ("R1", MINT, 0): (None, pct(4))},
+                  [xfer("Dev", "Pool2", pct(10)), xfer("Pool2", "R1", pct(4), authority="Pool2")])
+        k = kinds("Dev", "R1", "S2", "R2")
+        k["Pool2"] = "program"
+        found, _ = spw.check([create(), seed, handoff(106, 2, "S2", 1.5, "R2")], MINT, k, SUPPLY, read_until=T0 + 300)
+        self.assertIsNone(found)
+
+    def test_the_create_transaction_is_not_a_handoff(self):
+        launch = tx(100, 0, ["Creator"], {("Pool", MINT, 0): (None, pct(90)), ("Creator", MINT, 0): (None, pct(5)),
+                                          ("R1", MINT, 0): (None, pct(5))},
+                    [xfer("Pool", "Creator", pct(5), authority="Pool"), xfer("Pool", "R1", pct(5), authority="Pool")])
+        self.assertEqual(spw.scan([launch, handoff(106, 2, "S2", 1.5, "R2")], MINT, kinds("R1", "S2", "R2"))["pairs"]
+                         [0]["seller"], "S2")
+
+    def test_one_large_handoff_needs_a_shared_funder(self):
+        txs = [create(), handoff(103, 5, "S1", 2.5, "R1")]
+        found, lines = run(txs, ("S1", "R1"))
+        self.assertIsNone(found)
+        self.assertEqual(lines, ["Same-transaction handoff: a sell handed 2% of supply or more to another wallet in "
+                                 "the same transaction, but who funded that wallet wasn't checked."])
+        found, lines = run(txs, ("S1", "R1"), funder=lambda w: {"R1": "Hub", "Creator": "Hub"}.get(w))
+        self.assertTrue(found["shared_funder"])
+        self.assertIn("a receiving wallet shares a funder with the seller or creator", spw.flag_text(found))
+        found, lines = run(txs, ("S1", "R1"), funder=lambda w: {"R1": "Elsewhere"}.get(w))
+        self.assertEqual((found, lines), (None, []))
+
+    def test_a_funder_that_cant_be_found_says_so(self):
+        def funder(wallet):
+            raise pool_wash.FunderNotFound(wallet)
+        found, lines = run([create(), handoff(103, 5, "S1", 2.5, "R1")], ("S1", "R1"), funder=funder)
+        self.assertIsNone(found)
+        self.assertEqual(lines, [pool_wash.NOT_FOUND])
+
+    def test_funder_lookups_out_of_budget_say_so(self):
+        found, lines = run([create(), handoff(103, 5, "S1", 2.5, "R1")], ("S1", "R1"), funder=lambda w: None,
+                           read_cap=1)
+        self.assertIsNone(found)
+        self.assertEqual(lines, [spw.CANT])
+        ticks = iter(range(0, 1000, 30))
+        found, lines = run([create(), handoff(103, 5, "S1", 2.5, "R1")], ("S1", "R1"), funder=lambda w: None,
+                           clock=lambda: next(ticks))
+        self.assertEqual(lines, [spw.CANT])
+
+    def test_transactions_read_without_instructions_are_said_when_they_could_fire_it(self):
+        bare = [handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")]
+        for t in bare:
+            del t["transaction"]["message"]["instructions"]
+        found, lines = run([create()] + bare, ("S1", "S2", "R1", "R2"))
+        self.assertIsNone(found)
+        self.assertEqual(lines, ["Same-transaction handoff: couldn't read 2 transactions in full, so they weren't "
+                                 "counted."])
+
+    def test_after_the_window_is_not_counted(self):
+        late = handoff(1000, 2, "S2", 1.5, "R2", t=301)
+        self.assertEqual(run([create(), handoff(103, 5, "S1", 2.0, "R1"), late], ("S1", "S2", "R1", "R2"),
+                             funder=lambda w: None), (None, []))
+
+    def test_a_window_read_only_in_part_is_said_and_makes_counts_floors(self):
+        txs = [create(), handoff(103, 5, "S1", 2.0, "R1")]
+        self.assertEqual(run(txs, ("S1", "R1"), read_until=T0 + 180, funder=lambda w: None),
+                         (None, ["Same-transaction handoff: only the first 180 s after trading opened were read, so "
+                                 "later sells weren't checked."]))
+        txs.append(handoff(106, 2, "S2", 1.5, "R2"))
+        found, lines = run(txs, ("S1", "S2", "R1", "R2"), read_until=T0 + 180)
+        self.assertFalse(found["exact"])
+        self.assertTrue(spw.flag_text(found).startswith("Same-transaction handoff: at least 2 sells handed at least "
+                                                        "3.5% of supply to at least 2 other wallets"))
+
+    def test_trading_open_time_unknown_says_so(self):
+        first = create()
+        del first["blockTime"]
+        self.assertEqual(run([first, handoff(103, 5, "S1", 2.0, "R1")], ("S1", "R1")), (None, [pool_wash.NO_OPEN]))
+
+    def test_shares_never_pass_all_of_supply(self):
+        txs = [create()] + [handoff(103 + i, 1, f"S{i}", 40.0, f"R{i}") for i in range(4)]
+        found, _ = run(txs, tuple(f"S{i}" for i in range(4)) + tuple(f"R{i}" for i in range(4)))
+        self.assertEqual((found["handed_share"], found["sold_share"]), (1.0, 1.0))
+
+
+class DistinctTransactions(unittest.TestCase):
+    def test_buyers_paid_by_the_sell_transaction_fire(self):
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        found, lines = run(txs, ("S", "B1", "B2"))
+        self.assertEqual(lines, [])
+        self.assertEqual((found["rule"], found["handoffs"], found["receivers"]), ("paid", 2, 2))
+        self.assertEqual(spw.flag_text(found), "Same-transaction handoff: the seller's own transaction paid 2 wallets "
+                                               "that bought 3.5% of supply within 2 slots of its sell of 5.0%, within "
+                                               "3 s of launch.")
+
+    def test_rent_alone_or_quote_alone_is_a_payment(self):
+        for quote, rent_paid in ((True, False), (False, True)):
+            txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"], quote=quote, rent_paid=rent_paid),
+                   buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+            self.assertIsNotNone(run(txs, ("S", "B1", "B2"))[0], (quote, rent_paid))
+
+    def test_dip_buyers_the_seller_did_not_pay_do_not_fire(self):
+        txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "Bot1", 2.0), buy(111, 0, "Bot2", 1.5),
+               buy(112, 3, "Bot3", 2.5)]
+        people = ("S", "Bot1", "Bot2", "Bot3")
+        self.assertEqual(run(txs, people, funder=lambda w: {"Bot1": "Ex", "Bot2": "Ex", "Bot3": "Ex"}.get(w)),
+                         (None, []))
+        found, lines = run(txs, people)
+        self.assertIsNone(found)
+        self.assertEqual(lines, [spw.NO_FUNDER])
+
+    def test_a_payment_after_the_buy_does_not_link(self):
+        txs = [create(), buy(110, 1, "B1", 2.0), buy(110, 2, "B2", 1.5), paid_sell(110, 4, "S", 5.0, ["B1", "B2"])]
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None), (None, []))
+
+    def test_an_earlier_transaction_the_seller_signed_links(self):
+        pay = tx(105, 0, ["S"], {}, [sol("S", "B1"), sol("S", "B2")])
+        txs = [create(), pay, sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        found, _ = run(txs, ("S", "B1", "B2"))
+        self.assertIn("the seller's own transactions paid 2 wallets", spw.flag_text(found))
+
+    def test_a_payment_from_someone_else_does_not_link(self):
+        other = tx(110, 3, ["X"], {}, [sol("X", "B1"), xfer("X", "B2", 40.0, mint=QUOTE)] + rent("X", "B2"))
+        txs = [create(), other, sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        self.assertEqual(run(txs, ("S", "X", "B1", "B2"), funder=lambda w: None), (None, []))
+
+    def test_a_co_signer_paying_inside_the_sellers_transaction_does_not_link(self):
+        quote = {(b, QUOTE, 0): (None, 40.0) for b in ("B1", "B2")}
+        for pays in ([sol("X", "B1"), sol("X", "B2")],
+                     [xfer("X", "B1", 40.0, mint=QUOTE), xfer("X", "B2", 40.0, mint=QUOTE)]):
+            cosigned = sell(110, 4, "S", 5.0, pays, balances=quote)
+            cosigned["transaction"]["message"]["accountKeys"].insert(1, {"pubkey": "X", "signer": True})
+            for b in cosigned["meta"]["preTokenBalances"] + cosigned["meta"]["postTokenBalances"]:
+                b["accountIndex"] += 1
+            txs = [create(), cosigned, buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+            self.assertEqual(run(txs, ("S", "X", "B1", "B2"), funder=lambda w: None), (None, []))
+
+    def test_buys_more_than_two_slots_away_do_not_link(self):
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(113, 0, "B2", 1.5)]
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None), (None, []))
+
+    def test_the_migration_transaction_is_not_a_sell(self):
+        # the curve's coin moves to a fresh pool, signed by the migrator, which also pays two wallets that buy next
+        migrate = tx(110, 4, ["Migrator"], {("Pool", MINT, 0): (pct(20), 0.0), ("Pool2", MINT, 0): (None, pct(20))},
+                     [xfer("Pool", "Pool2", pct(20), authority="Pool"), sol("Migrator", "B1"), sol("Migrator", "B2")])
+        seed_by_wallet = tx(110, 4, ["Dev"], {("Pool2", MINT, 0): (None, pct(20)), ("Dev", MINT, 0): (pct(20), 0.0)},
+                            [xfer("Dev", "Pool2", pct(20)), sol("Dev", "B1"), sol("Dev", "B2")])
+        for seed in (migrate, seed_by_wallet):
+            k = kinds("Migrator", "Dev", "B1", "B2")
+            k["Pool2"] = "program"
+            txs = [create(), seed, buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+            for t in txs[2:]:
+                for b in t["meta"]["preTokenBalances"] + t["meta"]["postTokenBalances"]:
+                    if b["owner"] == "Pool":
+                        b["owner"] = "Pool2"
+            self.assertEqual(spw.check(txs, MINT, k, SUPPLY, read_until=T0 + 300), (None, []))
+
+    def test_one_paid_buyer_needs_a_shared_funder_like_the_evm_single_path(self):
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1"]), buy(110, 5, "B1", 2.5)]
+        found, lines = run(txs, ("S", "B1"))
+        self.assertIsNone(found)
+        self.assertEqual(lines, [spw.NO_FUNDER])
+        found, _ = run(txs, ("S", "B1"), funder=lambda w: {"B1": "Hub", "S": "Hub"}.get(w))
+        self.assertTrue(found["shared_funder"])
+
+    def test_buyers_sharing_a_funder_with_the_seller_fire_without_a_payment(self):
+        txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 1.6), buy(111, 0, "B2", 1.5)]
+        found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: {"B1": "S", "B2": "S"}.get(w))
+        self.assertEqual((found["rule"], found["handoffs"], found["exact"]), ("paid", 2, True))
+        self.assertIn("2 wallets paid by the seller or sharing a funder with the seller or creator bought 3.1%",
+                      spw.flag_text(found))
+
+    def test_a_funder_path_that_stops_once_it_fires_gives_floors(self):
+        txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.5), buy(111, 0, "B2", 1.5)]
+        found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: {"B1": "S", "B2": "S"}.get(w))
+        self.assertEqual((found["handoffs"], found["exact"]), (1, False))
+        self.assertIn("at least 1 wallet paid by the seller", spw.flag_text(found))
+
+    def test_a_payment_whose_order_in_the_slot_is_unknown_is_said(self):
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(110, 6, "B2", 1.5)]
+        for t in txs[1:]:
+            del t["transactionIndex"]
+        found, lines = run(txs, ("S", "B1", "B2"), funder=lambda w: None)
+        self.assertIsNone(found)
+        self.assertEqual(lines, ["Same-transaction handoff: couldn't tell the order of 2 transactions in their slot, "
+                                 "so they weren't counted."])
+
+    def test_indices_from_signature_rows_order_the_slot(self):
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(110, 6, "B2", 1.5)]
+        rows = [{"slot": t["slot"], "transactionIndex": t.pop("transactionIndex")} for t in txs]
+        self.assertIsNotNone(run(txs, ("S", "B1", "B2"), rows=rows)[0])
+
+
+class ExistingSolanaFixtures(unittest.TestCase):
+    """BRO, SPIN and ANTITRUMP launch windows (balances only, no instructions or transaction indices)."""
+
+    def check(self, name, funder):
+        d = load(name)
+        # as solana_check.account_kinds: off-curve owners (the pools) are programs before any account read
+        kinds = {o: k if solana_check.on_curve(solana_check.b58decode(o)) else "program"
+                 for o, k in d["owner_kinds"].items()}
+        return spw.check(d["txs"], d["mint"], kinds, d["supply_ui"], read_until=d["txs"][0]["blockTime"] + 300,
+                         funder=funder)
+
+    def test_none_fires(self):
+        for name in ("solana_bro.json", "solana_spin.json", "solana_antitrump.json"):
+            for funder in (lambda w: None, None):
+                found, lines = self.check(name, funder)
+                self.assertIsNone(found, name)
+                for line in lines:
+                    self.assertTrue(line.startswith("Same-transaction handoff: "), line)
+
+
+if __name__ == "__main__":
+    unittest.main()

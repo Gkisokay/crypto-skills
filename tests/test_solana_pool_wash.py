@@ -385,6 +385,11 @@ class SameTransaction(unittest.TestCase):
         self.assertEqual((spw.WINDOW_S, launch_check.LAUNCH_WINDOW_S, pool_wash.WINDOW_S), (180, 180, 300))
         self.assertIn("first 180 s", spw.CANT)
 
+    def test_a_handoff_at_180_s_after_trading_opens_counts(self):
+        found, _ = run([create(), handoff(103, 5, "S1", 2.0, "R1"), handoff(1000, 2, "S2", 1.5, "R2", t=180)],
+                       ("S1", "S2", "R1", "R2"))
+        self.assertEqual((found["handoffs"], found["seconds"]), (2, 180))
+
     def test_after_the_window_is_not_counted(self):
         late = handoff(1000, 2, "S2", 1.5, "R2", t=181)
         self.assertEqual(run([create(), handoff(103, 5, "S1", 2.0, "R1"), late], ("S1", "S2", "R1", "R2"),
@@ -553,6 +558,21 @@ class DistinctTransactions(unittest.TestCase):
             txs = [create(), cosigned, buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
             self.assertEqual(run(txs, ("S", "X", "B1", "B2"), funder=lambda w: None), (None, []))
 
+    def test_buys_up_to_two_slots_away_link_and_three_do_not(self):
+        for slot, fires in ((112, True), (113, False)):
+            txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(slot, 0, "B2", 1.5)]
+            found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: None)
+            self.assertEqual(found is not None, fires, slot)
+
+    def test_a_sell_at_180_s_after_trading_opens_counts_and_at_181_s_does_not(self):
+        for t, fires in ((180, True), (181, False)):
+            txs = [create(), paid_sell(1000, 4, "S", 5.0, ["B1", "B2"]), buy(1000, 5, "B1", 2.0),
+                   buy(1001, 0, "B2", 1.5)]
+            for x in txs[1:]:
+                x["blockTime"] = T0 + t
+            found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: None)
+            self.assertEqual(found is not None, fires, t)
+
     def test_buys_more_than_two_slots_away_do_not_link(self):
         txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(113, 0, "B2", 1.5)]
         self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None), (None, []))
@@ -563,15 +583,23 @@ class DistinctTransactions(unittest.TestCase):
                      [xfer("Pool", "Pool2", pct(20), authority="Pool"), sol("Migrator", "B1"), sol("Migrator", "B2")])
         seed_by_wallet = tx(110, 4, ["Dev"], {("Pool2", MINT, 0): (None, pct(20)), ("Dev", MINT, 0): (pct(20), 0.0)},
                             [xfer("Dev", "Pool2", pct(20)), sol("Dev", "B1"), sol("Dev", "B2")])
-        for seed in (migrate, seed_by_wallet):
+        # two-step migration: the migrator withdraws the curve's coin, then deposits it into the new pool (a sell into
+        # a program, signed by the migrator) in a transaction that also pays the next two buyers
+        withdraw = tx(108, 0, ["Migrator"], {("Pool", MINT, 0): (pct(20), 0.0), ("Migrator", MINT, 0): (None, pct(20))},
+                      [xfer("Pool", "Migrator", pct(20), authority="Pool")])
+        deposit = tx(110, 4, ["Migrator"], {("Pool2", MINT, 0): (None, pct(20)),
+                                            ("Migrator", MINT, 0): (pct(20), 0.0)},
+                     [xfer("Migrator", "Pool2", pct(20)), sol("Migrator", "B1"), sol("Migrator", "B2")])
+        for name, seed in (("migrate", [migrate]), ("seed by wallet", [seed_by_wallet]),
+                           ("withdraw and deposit", [withdraw, deposit])):
             k = kinds("Migrator", "Dev", "B1", "B2")
             k["Pool2"] = "program"
-            txs = [create(), seed, buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
-            for t in txs[2:]:
+            txs = [create()] + seed + [buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+            for t in txs[-2:]:
                 for b in t["meta"]["preTokenBalances"] + t["meta"]["postTokenBalances"]:
                     if b["owner"] == "Pool":
                         b["owner"] = "Pool2"
-            self.assertEqual(spw.check(txs, MINT, k, SUPPLY, read_until=T0 + 300), (None, []))
+            self.assertEqual(spw.check(txs, MINT, k, SUPPLY, read_until=T0 + 300), (None, []), name)
 
     def test_one_paid_buyer_needs_a_shared_funder_like_the_evm_single_path(self):
         txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1"]), buy(110, 5, "B1", 2.5)]

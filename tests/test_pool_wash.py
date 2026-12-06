@@ -179,7 +179,7 @@ class Rules(unittest.TestCase):
         self.assertEqual((found["candidates"], found["candidates_read"], found["read_all"]), (62, 50, False))
         self.assertEqual(pw.flag_text(found), "Same-transaction handoff: at least 50 sells handed at least 23.2% of supply to "
                                               "at least 50 other wallets in the same transaction within 300 s of "
-                                              "launch; those wallets hold at least 23.2% now.")
+                                              "launch; those wallets hold 23.2% now.")
 
     def test_two_small_handoffs_under_three_percent_do_not_fire(self):
         self.assertEqual(run(self.world([0.012, 0.012])), (None, None))

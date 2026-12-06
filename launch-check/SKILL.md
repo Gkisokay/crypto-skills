@@ -119,7 +119,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   wallets but reach 5%, the creation-slot or early-buyer line that covers them names them (e.g. "1 wallet took 30.0%
   of supply in the transaction right after the create, with a Jito tip."), or a note does. Known limits: bundles aren't marked on-chain,
   so one is inferred from consecutive indices plus a tip, and a lone sniper that tips on its own right after the
-  create looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
+  create looks the same, including untipped independent buys right before that lone tipping sniper inside the run,
+  which read as one bundle with it; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
   coin's migration (program-owned coin moving into a known pool, or the curve the create left the coin on emptying
   into another program account), so a run tipped only by a sniper after the coin migrates isn't counted; the
   known-pool cut only matches where the DexScreener pair address owns the pool's token accounts (PumpSwap does;

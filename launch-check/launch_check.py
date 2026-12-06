@@ -1006,7 +1006,7 @@ class TransferReplay:
             amount = int(log.get("data") or "0x0", 16)
             self.balances[frm] -= amount
             self.balances[to] += amount
-            self.trades.add(block, frm, to, amount)
+            self.trades.add(block, frm, to, amount, log.get("transactionHash"))
             if to not in self.first_receive_block:
                 self.first_receive_block[to] = block
             sale = frm not in (ZERO, self.creator, self.token) and to not in skip_to
@@ -2713,8 +2713,11 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
     deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
     deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
-    if post_early_stage is not None and complete and creator and trade_sources is not None:
-        deep_stages.append(("cluster_selling", lambda: timed_stage("cluster_selling", cluster_stage)))
+    if post_early_stage is not None and trade_sources is not None:
+        if complete and creator:
+            deep_stages.append(("cluster_selling", lambda: timed_stage("cluster_selling", cluster_stage)))
+        else:
+            extra_cant.append(cluster_selling.NO_REPLAY if not complete else cluster_selling.NO_ROOT)
     deep_outcomes = run_parallel_stages(
         deep_stages, max_workers=len(deep_stages), rpc=rpc,
         cancel_events=(post_early_ready, network_ready),

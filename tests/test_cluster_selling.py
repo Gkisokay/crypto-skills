@@ -61,9 +61,9 @@ class RecordedLaunches(unittest.TestCase):
         text = cs.flag_text(found, last_sell_age_s=15 * 3600, sell_span_s=50 * 3600)
         self.assertEqual(text, "Creator-linked wallets: 100 linked wallets (paid by the creator or its funder before "
                                "they first got the coin) took 22.0% of supply net of their sells and sold 86% of their "
-                               "take over 50 h; they hold 14.2% now; 22 of them are parked at 0.53%-0.58% each, just "
-                               "under 1%. Last 24 h: 1 wallet sold 0.03% of supply over 1 sell; last sell 15 h ago. "
-                               "This looks like one operator spreading supply over many wallets.")
+                               "take within 50 h of launch; they hold 14.2% now; 22 of them are parked at 0.53%-0.58% "
+                               "each, just under 1%. Last 24 h: 1 wallet sold 0.03% of supply over 1 sell; last sell "
+                               "15 h ago. This looks like one operator spreading supply over many wallets.")
         self.assertEqual(verdict.flag_codes([text])[0]["code"], "CREATOR_CLUSTER_SELLING")
 
     def test_troy(self):
@@ -124,7 +124,7 @@ class Rules(unittest.TestCase):
         return wallets, cs.assess(dict.fromkeys(wallets, 1), t, balances, SUPPLY, set())
 
     def test_three_wallets_and_five_percent_fire(self):
-        self.assertTrue(self.case(3, held_each=0.017)[1]["fires"])
+        self.assertTrue(self.case(3, held_each=0.017, bought_each=0.001)[1]["fires"])
         self.assertTrue(self.case(3, bought_each=0.017, sells=1)[1]["fires"])  # net 1.7% each
 
     def test_day_traders_with_big_gross_volume_and_no_holdings_dont_fire(self):
@@ -164,6 +164,80 @@ class Rules(unittest.TestCase):
                           {wallets[0]})
         self.assertEqual(found["wallets"], 3)  # a launch buyer counts even after it sold out elsewhere
 
+    def test_a_sell_through_an_intermediary_is_the_wallets_sell(self):
+        hop = addr(0xE9)
+        wallets = [addr(0x600 + i) for i in range(3)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for i, w in enumerate(wallets):
+            t.add(10, self.POOL, w, int(0.02 * SUPPLY), tx=f"0xb{i}")
+            t.add(20, w, hop, int(0.02 * SUPPLY), tx=f"0x5{i}")
+            t.add(20, hop, self.POOL, int(0.02 * SUPPLY), tx=f"0x5{i}")
+        found = cs.assess(dict.fromkeys(wallets, 1), t, {}, SUPPLY, set())
+        self.assertEqual(found["wallets"], 3)
+        self.assertAlmostEqual(found["sold"], 0.06)
+        self.assertEqual((found["net"], found["fires"]), (0.0, False))
+        self.assertNotIn(hop, t.rows)
+
+    def test_an_intermediary_sell_is_capped_at_what_the_wallet_sent_in_that_tx(self):
+        hop, w = addr(0xE9), addr(0x601)
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        t.add(20, w, hop, 10, tx="0x1")
+        t.add(20, hop, self.POOL, 30, tx="0x1")
+        t.add(30, w, hop, 5, tx="0x2")
+        t.add(31, hop, self.POOL, 5, tx="0x3")
+        self.assertEqual(t.rows[w], [0, 0, 1, 10, 0, 0, 20])
+        self.assertEqual(t.rows[hop], [0, 0, 2, 25, 0, 0, 31])
+
+    def test_a_zero_amount_transfer_doesnt_set_first_receive(self):
+        w = addr(0x602)
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        t.add(5, addr(0xC0), w, 0)
+        t.add(10, self.POOL, w, int(0.02 * SUPPLY))
+        self.assertEqual(t.first_receive[w], 10)
+
+    def test_a_team_that_only_got_the_coin_directly_and_holds_doesnt_fire(self):
+        creator = addr(0xC0)
+        wallets = [addr(0x700 + i) for i in range(3)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for w in wallets:
+            t.add(1300, creator, w, int(0.02 * SUPPLY))  # an hour after the gas at block 100
+        balances = {w: int(0.02 * SUPPLY) for w in wallets}
+        found = cs.assess(dict.fromkeys(wallets, 100), t, balances, SUPPLY, set())
+        self.assertEqual(found["wallets"], 3)
+        self.assertEqual(found["held"], 0.0)
+        self.assertAlmostEqual(found["held_direct"], 0.06)
+        self.assertFalse(found["fires"])
+
+    def test_net_take_with_no_sells_isnt_worded_as_net_of_sells(self):
+        _wallets, found = self.case(3, held_each=0.02, bought_each=0.02)
+        self.assertTrue(found["fires"])
+        text = cs.flag_text(found)
+        self.assertIn("took 6.0% of supply from the pools; they hold 6.0% now", text)
+        self.assertNotIn("net of their sells", text)
+
+    def test_selling_more_than_they_bought_is_a_share_of_supply(self):
+        wallets = [addr(0x800 + i) for i in range(3)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for w in wallets:
+            t.add(10, self.POOL, w, int(0.02 * SUPPLY))
+            t.add(20, w, self.POOL, int(0.03 * SUPPLY))
+        balances = {w: int(0.02 * SUPPLY) for w in wallets}
+        found = cs.assess(dict.fromkeys(wallets, 1), t, balances, SUPPLY, set())
+        self.assertTrue(found["fires"])
+        text = cs.flag_text(found)
+        self.assertIn(" sold 9.0% of supply", text)
+        self.assertNotIn("of their take", text)
+
+    def test_tiny_sells_of_supply_read_under_a_tenth_of_a_percent(self):
+        wallets = [addr(0x900 + i) for i in range(3)]
+        t = cs.TradeStats({self.POOL}, recent_from_block=1000)
+        for w in wallets:
+            t.add(20, w, self.POOL, SUPPLY // 10 ** 6)
+        balances = {w: int(0.02 * SUPPLY) for w in wallets}
+        found = cs.assess(dict.fromkeys(wallets, 1), t, balances, SUPPLY, set(wallets))
+        self.assertTrue(found["fires"])
+        self.assertIn(" sold under 0.1% of supply", cs.flag_text(found))
+
     def test_one_way_sellers_and_last_day_pace(self):
         _wallets, found = self.case(4, held_each=0.02, bought_each=0.03, sells=10)
         self.assertEqual((found["one_way"], found["sells"]), (4, 40))
@@ -189,15 +263,16 @@ class Rules(unittest.TestCase):
             self.assertNotIn(word, text.lower())
         self.assertIn("looks like", text)
         self.assertIn("1 min ago", text)
-        self.assertIn("took 12.0% of supply net of their sells and sold 0% of their take over 2 h; they hold 8.0% now",
-                      text)
+        self.assertIn("took 12.0% of supply net of their sells and sold under 1% of their take within 2 h of launch; "
+                      "they hold 8.0% now", text)
+        self.assertIn("Last 24 h: 4 wallets sold under 0.01% of supply over 32 sells", text)
         self.assertIn("one operator spreading supply over several wallets", text)
         primary = verdict.primary_flag([text])
         self.assertEqual((primary["code"], primary["severity"]), ("CREATOR_CLUSTER_SELLING", 3))
         self.assertNotIn("sell", primary["verdict"].split("(")[0])
 
     def test_held_only_wording_has_no_buy_or_sell_figures(self):
-        _wallets, found = self.case(3, held_each=0.02)
+        _wallets, found = self.case(3, held_each=0.02, bought_each=0.001)
         text = cs.flag_text(found)
         self.assertEqual(text, "Creator-linked wallets: 3 linked wallets (paid by the creator or its funder before "
                                "they first got the coin) hold 6.0% of supply now. This looks like one operator "
@@ -253,6 +328,9 @@ class Pipeline(unittest.TestCase):
     def run_stage(self, rpc, r=None, clock=time.monotonic):
         r = r or self.report()
         trades = cs.TradeStats({self.POOL}, recent_from_block=9000)
+        for k in self.KIDS:
+            trades.add(5001, self.POOL, k, int(0.021 * SUPPLY))
+            trades.add(9500, k, self.POOL, int(0.001 * SUPPLY))
         balances = {k: int(0.02 * SUPPLY) for k in self.KIDS}
         result = cs.add_evm_cluster_selling(cc, rpc, r, rpc.head, SUPPLY, balances, trades, clock=clock)
         return r, result
@@ -318,6 +396,103 @@ class Pipeline(unittest.TestCase):
         r, result = self.run_stage(rpc)
         self.assertEqual(result["funded"], 0)
         self.assertFalse(r.get("extra_flags"))
+        self.assertIn("Creator-linked wallets: couldn't read 4 paid wallets, so they were skipped.",
+                      result["cant_check"])
+
+    def test_unknown_nonce_of_a_paid_wallet_is_unknown_not_zero(self):
+        kids = set(self.KIDS)
+
+        class NoNonce(FakeRpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionCount" and params[0] in kids:
+                    return None
+                return super().call(method, params, deadline)
+
+        base = self.sends()
+        r, result = self.run_stage(NoNonce(base.sends, base.nonces))
+        self.assertEqual(result["funded"], 0)
+        self.assertFalse(r.get("extra_flags"))
+        self.assertIn("Creator-linked wallets: couldn't read 4 paid wallets, so they were skipped.",
+                      result["cant_check"])
+
+    def test_unreadable_root_code_or_nonce_is_a_cant_check_line(self):
+        rpc = self.sends()
+        rpc.codes = {self.CREATOR: None}
+        r, result = self.run_stage(rpc)
+        self.assertTrue(result["fires"])
+        self.assertIn("Creator-linked wallets: couldn't read the creator's code, so its sends weren't traced.",
+                      result["cant_check"])
+        funder = self.FUNDER
+
+        class NoNonce(FakeRpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionCount" and params == [funder, "latest"]:
+                    return None
+                return super().call(method, params, deadline)
+
+        base = self.sends()
+        r, result = self.run_stage(NoNonce(base.sends, base.nonces))
+        self.assertEqual(result["funded"], 0)
+        self.assertIn("Creator-linked wallets: couldn't read the funder's transaction count, so its sends weren't "
+                      "traced.", result["cant_check"])
+
+    def test_no_traceable_root_is_a_cant_check_line(self):
+        rpc = self.sends()
+        rpc.codes = {self.CREATOR: "0x6080", self.FUNDER: "0x6080"}
+        r, result = self.run_stage(rpc)
+        self.assertFalse(r.get("extra_flags"))
+        self.assertIn(cs.NO_ROOT, result["cant_check"])
+
+    def test_an_unknown_funder_is_a_note_that_only_the_creator_was_traced(self):
+        r = self.report()
+        r["creator_funding"] = {}
+        _r, result = self.run_stage(self.sends(), r=r)
+        self.assertIn("Creator-linked wallets: the creator's funder is unknown, so only the creator was traced.",
+                      result["notes"])
+
+    def test_a_late_timeout_on_the_sell_times_keeps_the_flag(self):
+        class LateTimeout(FakeRpc):
+            def batch(self, calls, deadline=None):
+                if ("eth_getBlockByNumber", [hex(self.head), False]) in calls:
+                    raise TimeoutError("creator-network deadline reached")
+                return super().batch(calls, deadline)
+
+        base = self.sends()
+        r, result = self.run_stage(LateTimeout(base.sends, base.nonces))
+        self.assertTrue(result["fires"])
+        flag = [f for f in r["extra_flags"] if f.startswith("Creator-linked wallets:")]
+        self.assertEqual(len(flag), 1)
+        self.assertNotIn(" ago", flag[0])
+        self.assertNotIn("of launch", flag[0])
+        self.assertFalse([line for line in result["cant_check"] if "couldn't finish" in line])
+
+    def test_a_null_head_block_has_no_age(self):
+        class NullHead(FakeRpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getBlockByNumber" and params[0] == hex(self.head):
+                    return None
+                return super().call(method, params, deadline)
+
+        base = self.sends()
+        r, result = self.run_stage(NullHead(base.sends, base.nonces))
+        flag = [f for f in r["extra_flags"] if f.startswith("Creator-linked wallets:")][0]
+        self.assertNotIn(" ago", flag)
+        self.assertIn("within 1 h of launch", flag)
+
+    def test_addresses_in_copied_rpc_errors_are_redacted(self):
+        leaked = "0x" + "ab" * 20
+
+        class Reverts(FakeRpc):
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionCount" and params[1] != "latest":
+                    raise RuntimeError(f"header not found for {leaked}")
+                return super().call(method, params, deadline)
+
+        base = self.sends()
+        _r, result = self.run_stage(Reverts(base.sends, base.nonces))
+        lines = " ".join(result["cant_check"])
+        self.assertIn("nonce history read failed: header not found for a wallet", lines)
+        self.assertNotIn(leaked, lines)
 
     def test_no_replay_is_a_cant_check_line(self):
         r = self.report()
@@ -351,7 +526,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(replay.trades.rows[self.KID], [1, 7, 1, 3, 1, 3, 60])
         self.assertEqual(replay.trades.first_receive[self.KID], 5)
 
-    def test_finish_runs_the_stage_and_reports_its_flag_and_cant_lines(self):
+    def run_finish(self, report=None, **kwargs):
         import contract_traps
         import creator_network
         import dump_explainer
@@ -380,10 +555,7 @@ class Wiring(unittest.TestCase):
             local["creator_funding"] = {"funder": addr(0xF0)}
             return []
 
-        report = {"address": self.TOKEN, "chain": "base", "creator": self.CREATOR, "symbol": "TEST",
-                  "launch": {"block": 10, "ts": 100, "block_time_s": 1.0},
-                  "market": {"pairs": [self.POOL], "pairs_any": [], "pair_liquidity": {}},
-                  "notes": [], "extra_flags": [], "supply": {}}
+        report = report or self.report()
         with mock.patch.object(cc, "gt_holders", return_value=None), \
                 mock.patch.object(cc.holder_patterns, "evm_holder_pattern_flags", return_value=([], [])), \
                 mock.patch.object(cc, "lp_control", return_value=([], [])), \
@@ -400,8 +572,30 @@ class Wiring(unittest.TestCase):
             router = addr(0xE2)
             logs = [self.log(11, self.POOL, self.KID, 5), self.log(15, self.KID, router, 2),
                     self.log(15, router, self.POOL, 2)]
-            result = cc.finish(report, FakeRpc(), self.TOKEN, 1, 100, 0, 10, 20, logs=logs,
-                               post_early_stage=funding, trade_sources={self.POOL, router}, recent_from_block=14)
+            kwargs.setdefault("logs", logs)
+            result = cc.finish(report, FakeRpc(), self.TOKEN, 1, 100, 0, 10, 20, post_early_stage=funding,
+                               trade_sources={self.POOL, router}, recent_from_block=14, **kwargs)
+        return result, seen
+
+    def report(self, **kw):
+        return {"address": self.TOKEN, "chain": "base", "creator": self.CREATOR, "symbol": "TEST",
+                "launch": {"block": 10, "ts": 100, "block_time_s": 1.0},
+                "market": {"pairs": [self.POOL], "pairs_any": [], "pair_liquidity": {}},
+                "notes": [], "extra_flags": [], "supply": {}, **kw}
+
+    def test_an_incomplete_replay_says_the_stage_couldnt_check(self):
+        result, seen = self.run_finish(logs=None, too_many=True)
+        self.assertNotIn("trades", seen)
+        self.assertIn(cs.NO_REPLAY, result["cant_check"])
+
+    def test_no_creator_says_the_stage_couldnt_check(self):
+        result, seen = self.run_finish(self.report(creator=None))
+        self.assertNotIn("trades", seen)
+        self.assertIn(cs.NO_ROOT, result["cant_check"])
+
+    def test_finish_runs_the_stage_and_reports_its_flag_and_cant_lines(self):
+        result, seen = self.run_finish()
+        router = addr(0xE2)
         self.assertEqual(seen["funding"], {"funder": addr(0xF0)})
         self.assertEqual(seen["balances"][self.KID], 3)
         self.assertEqual(seen["trades"].rows[self.KID], [1, 5, 1, 2, 1, 2, 15])  # the router sell credits the user

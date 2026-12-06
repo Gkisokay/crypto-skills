@@ -1539,6 +1539,9 @@ class RealRpcReplayParity(unittest.TestCase):
                 (from_pool, self.POOL, 4, 190_000)]
         history = [self.transfer(frm, to, raw, block, "0x" + f"{60 + i:064x}")
                    for i, (frm, to, raw, block) in enumerate(rows)]
+        hop = "0x" + "e7" * 20
+        history += [self.transfer(from_manager, hop, 5, 190_001, "0x" + "5e" * 32),
+                    self.transfer(hop, self.POOL, 5, 190_001, "0x" + "5e" * 32)]
         seen = {}
 
         def stage(cc_, rpc, r, head, supply_raw, balances, trades, clock=None):
@@ -1554,8 +1557,10 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertEqual(full.recent_from_block, streamed.recent_from_block)
         self.assertEqual(full.sources, streamed.sources)
         self.assertEqual(full.rows, streamed.rows)
+        self.assertEqual(full.first_receive, streamed.first_receive)
         self.assertEqual(full.rows[from_pool], [1, 10, 1, 4, 1, 4, 190_000])
-        self.assertEqual(full.rows[from_manager][:2], [1, 20])
+        self.assertEqual(full.rows[from_manager], [1, 20, 1, 5, 1, 5, 190_001])  # sold through an intermediary
+        self.assertNotIn(hop, full.rows)
         self.assertEqual(full.rows[from_router][:2], [1, 30])
         for wallet in (from_creator, from_funder, self.FUNDER):
             self.assertNotIn(wallet, full.rows)

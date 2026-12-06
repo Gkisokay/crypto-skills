@@ -159,14 +159,14 @@ def _open(pairs, rest, supply):
 def _shared_funder(rpc, funder, pair, creator):
     linked = {pair["seller"], creator} - {None}
     linked |= {funder(rpc, a) for a in list(linked)} - {None}
-    return any(funder(rpc, a) in linked for a in pair["receivers"])
+    return any(funder(rpc, a, receiver=True) in linked for a in pair["receivers"])
 
 
 def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=None, funder=None, seed_tx=None,
           seconds=SECONDS, call_cap=CALL_CAP, clock=time.monotonic):
     """(found, couldn't-check line): found is None when nothing fires. t0: the block trading opened. logs: the coin's
-    Transfer logs from the mint; targets: its pools, the v4 PoolManager and routers; funder(rpc, address) -> first
-    native funder or None; seed_tx: see candidates."""
+    Transfer logs from the mint; targets: its pools, the v4 PoolManager and routers; funder(rpc, address,
+    receiver=False) -> first native funder or None; seed_tx: see candidates."""
     found = sorted(candidates(token, logs, targets, launch_tx, t0, block_time, seed_tx),
                    key=lambda c: -sum(c["receivers"].values()))
     if not found or not supply:

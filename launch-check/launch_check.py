@@ -2155,7 +2155,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
             else:
                 wash_logs, wash_read = rpc.logs({"address": addr, "topics": [TRANSFER]}, t0, wash_end, cap=MAX_LOGS)
             wash, wash_cant = (pool_wash.check(rpc, addr, wash_logs, swap_from, mint["transactionHash"], total_raw,
-                                               start, bt, creator=creator, funder=pool_wash_funder(t0, wash_end, bt),
+                                               start, bt, creator=creator,
+                                               funder=pool_wash_funder(t0, wash_end, head, bt),
                                                seed_tx=pool_wash.first_pool_tx(wash_logs, swap_from))
                                if wash_read else (None, pool_wash.UNREAD))
     except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
@@ -2424,11 +2425,12 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
     return None
 
 
-def pool_wash_funder(t0, end, bt):
-    """funder(rpc, wallet) for pool_wash.check: the wallet's first native funder or None. first_funder reads a lookup
+def pool_wash_funder(t0, end, head, bt):
+    """funder(rpc, wallet, receiver=False) for pool_wash.check: the wallet's first native funder or None, searched up
+    to end, or up to head for a receiving wallet (a waiting wallet is often funded later). first_funder reads a lookup
     that ran out of budget as no funder; this raises TimeoutError instead, so the check says it wasn't checked."""
-    def funder(rpc, wallet):
-        hit = first_funder(rpc, wallet, t0, end, bt, budget_s=pool_wash.SECONDS)
+    def funder(rpc, wallet, receiver=False):
+        hit = first_funder(rpc, wallet, t0, head if receiver else end, bt, budget_s=pool_wash.SECONDS)
         if hit is None and (rpc.state["capped"] or MONO() >= rpc.deadline):
             raise TimeoutError("pool wash funder lookups ran out of budget")
         return hit and hit["funder"]

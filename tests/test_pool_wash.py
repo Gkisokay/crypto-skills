@@ -48,9 +48,26 @@ class FakeRpc:
         return [self._one(m, p) for m, p in calls]
 
 
+class FundedRpc(FakeRpc):
+    """funded: {wallet: (block, funder)}, the block each wallet first got native coin and who sent it."""
+    def __init__(self, d, funded):
+        super().__init__(d)
+        self.funded = funded
+
+    def _one(self, method, params):
+        if method == "eth_getBalance":
+            block = self.funded.get(params[0], (None, None))[0]
+            return "0x1" if block is not None and int(params[1], 16) >= block else "0x0"
+        if method == "eth_getBlockByNumber":
+            n = int(params[0], 16)
+            return {"transactions": [{"from": f, "to": w, "value": "0x1", "blockNumber": hex(n)}
+                                     for w, (block, f) in self.funded.items() if block == n]}
+        return super()._one(method, params)
+
+
 def run(d, **kwargs):
     return pw.check(FakeRpc(d), d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"], d["t0"],
-                    d["block_time"], creator=d["creator"], funder=lambda rpc, w: d["funders"].get(w), **kwargs)
+                    d["block_time"], creator=d["creator"], funder=lambda rpc, w, **_: d["funders"].get(w), **kwargs)
 
 
 def candidates(d):
@@ -246,9 +263,19 @@ class Rules(unittest.TestCase):
         d = self.bundled(self.world([0.015]), 250, 0.005)
         self.assertEqual(run(d), (None, pw.CANT))
 
+    def test_a_receiver_funded_after_the_window_is_traced(self):
+        d = self.world([0.025])
+        rpc = FundedRpc(d, {self.CREATOR: (500, self.FUNDER), "0x" + "11" * 20: (400, "0x" + "98" * 20),
+                            "0x" + "81" * 20: (self.T0 + 1_000, self.FUNDER)})
+        funder = cc.pool_wash_funder(self.T0, self.T0 + 300, self.T0 + 5_000, 1.0)
+        found, cant = pw.check(rpc, d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"], d["t0"],
+                               d["block_time"], creator=d["creator"], funder=funder)
+        self.assertIsNone(cant)
+        self.assertEqual((found["pairs"], found["shared_funder"]), (1, True))
+
     def test_a_funder_lookup_out_of_budget_says_so(self):
         d = self.world([0.025], {"0x" + "81" * 20: self.FUNDER, self.CREATOR: self.FUNDER})
-        funder = cc.pool_wash_funder(self.T0, self.T0 + 300, 1.0)
+        funder = cc.pool_wash_funder(self.T0, self.T0 + 300, self.T0 + 5_000, 1.0)
         found, cant = pw.check(FakeRpc(d), d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"],
                                d["t0"], d["block_time"], creator=d["creator"], funder=funder, call_cap=2)
         self.assertEqual((found, cant), (None, pw.CANT))

@@ -310,6 +310,17 @@ class SyntheticLaunches(unittest.TestCase):
                       "sends weren't traced.", " ".join(result["notes"]))
         self.assertLessEqual(result["credits"], 60)
 
+    def test_a_busy_creator_is_a_cant_check_line_even_when_the_funder_was_traced(self):
+        chain = Chain()
+        chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        for i in range(scs.MAX_ROOT_WINDOW_TXS + 1):
+            chain.pay(T0 - 3600 + i, CREATOR, person(f"busy{i}"), 1_000)
+        _r, result, _ = run(chain)
+        self.assertEqual(result["fires"], False)
+        self.assertIn("Creator-linked wallets: couldn't check: the creator's own sends weren't traced: 501 transactions "
+                      "between 48 h before launch and 24 h after (over 500).", result["cant_check"])
+        self.assertNotIn(cs.NO_ROOT, result["cant_check"])
+
     def test_spent_credits_are_a_cant_check_line_not_silence(self):
         chain = Chain()
         farm(chain)

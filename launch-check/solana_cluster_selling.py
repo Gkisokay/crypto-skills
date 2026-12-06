@@ -6,8 +6,8 @@ MAX_ROOT_WINDOW_TXS transactions inside the window is not traced: serial deploye
 the window, not the wallet's whole history. A send counts when it is a System-program transfer of MIN_LAMPORTS or more
 from the root, in a transaction that calls nothing but the System, Compute Budget and Memo programs (so pump.fun
 creator rewards, fees, tips inside swaps and migrations drop out) or in which the receiver co-signs and buys the coin
-(fund-and-buy in one transaction), to an on-curve wallet that is empty or System-owned. Each paid wallet's trades come from the history of its associated token account for the mint, counted by
-owner: a buy is the wallet gaining coin while an off-curve owner (a curve, pool or route) loses it; a sell is the
+(fund-and-buy in one transaction), to an on-curve wallet that is empty or System-owned. Each paid wallet's trades
+come from the history of its associated token account for the mint, counted by owner: a buy is the wallet gaining coin while an off-curve owner (a curve, pool or route) loses it; a sell is the
 reverse. Every read is charged against a CREDIT_CAP-credit Helius budget; when it runs out the check says so.
 """
 import time
@@ -243,13 +243,17 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
             txs, count = _window_txs(budget, root, lo, hi)
             if txs is None:
                 more = "+" if count >= 1000 else ""
-                result["notes"].append(f"{LABEL}: the {who} has {count:,}{more} transactions between 48 h before "
-                                       f"launch and 24 h after (over {MAX_ROOT_WINDOW_TXS}), so its sends weren't "
-                                       "traced.")
+                span = (f"{count:,}{more} transactions between 48 h before launch and 24 h after "
+                        f"(over {MAX_ROOT_WINDOW_TXS})")
+                if who == "creator":
+                    result["cant_check"].append(f"{LABEL}: couldn't check: the creator's own sends weren't traced: "
+                                                f"{span}.")
+                else:
+                    result["notes"].append(f"{LABEL}: the {who} has {span}, so its sends weren't traced.")
                 continue
             sent += plain_sends(txs, root, mint)
             traced += 1
-        if not traced:
+        if not traced and not result["cant_check"]:
             result["cant_check"].append(cluster_selling.NO_ROOT)
         roots = {creator} | ({funder} if funder else set())
         paid = {w: b for w, b in cluster_selling.funded_recipients(sent, lo, hi, roots, MIN_LAMPORTS).items()

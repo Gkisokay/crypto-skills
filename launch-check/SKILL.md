@@ -103,9 +103,10 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
   **On Solana** it reads the create transaction and the coin's transactions at the next consecutive transaction
-  indices in the creation slot, up to 5 in all (a Jito bundle's most), when those pay a Jito tip (a SOL transfer to one
-  of Jito's 8 tip accounts) from a single signer: a bundle pays one tip, so buys in the run tipped by 2+ different
-  signers are separate snipers' bundles and stay on the sniper/creation-slot lines. Buys are coin leaving the curve or a pool, counted per owner wallet (not per token
+  indices in the creation slot, up to 5 in all (a Jito bundle's most) and ending at the last one that pays a Jito tip
+  (a SOL transfer to one of Jito's 8 tip accounts; a bundle's tip sits in its last transaction), when the tips come
+  from a single signer: a bundle pays one tip, so tips in the run from 2+ different fee payers (on a create, buy, sell
+  or transfer) are separate snipers' bundles and stay on the sniper/creation-slot lines. Buys are coin leaving the curve or a pool, counted per owner wallet (not per token
   account); coin minted straight to the creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+
   wallets of 0.25%+ each, 5%+ in all, not counting the creator (the create's fee payer); the creator's buys of 0.25%+
   in those 5 transactions (inside the create or after it) are added as their own sentence ("The creator took 17.9% in
@@ -119,9 +120,11 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   of supply in the transaction right after the create, with a Jito tip."), or a note does. Known limits: bundles aren't marked on-chain,
   so one is inferred from consecutive indices plus a tip, and a lone sniper that tips on its own right after the
   create looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
-  coin's migration (program-owned coin moving into a known pool, or the curve emptying into another program
-  account), so a run tipped only by a sniper after the coin
-  migrates isn't counted, and untipped buys signed by several wallets aren't this flag; a second bundle landing right
+  coin's migration (program-owned coin moving into a known pool, or the curve the create left the coin on emptying
+  into another program account), so a run tipped only by a sniper after the coin migrates isn't counted; the
+  known-pool cut only matches where the DexScreener pair address owns the pool's token accounts (PumpSwap does;
+  Raydium v4/CPMM and Meteora hold them under a vault authority), so on those only the curve emptying ends the run;
+  the creator is the create's fee payer, so a relayer or launchpad paying for the create is read as the creator; untipped buys signed by several wallets aren't this flag; a second bundle landing right
   after the first (transactions 6 on) isn't added; the 5-transaction window always starts at the create, so a bundle
   that starts a transaction or more after it is cut short; when the bundle folds into the creation-slot line, that
   line's later buys in the same slot (outside the bundle) aren't shown; it needs Helius

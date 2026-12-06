@@ -236,10 +236,12 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
                             for a in wallets])
     except (OSError, RuntimeError):
         now = [None]
-    return {"pairs": len(pairs), "receivers": len(wallets), "sold_share": sum(p["sold"] for p in pairs) / supply,
+    return {"pairs": len(pairs), "receivers": len(wallets),
+            "sold_share": min(sum(p["sold"] for p in pairs) / supply, 1.0),
             "candidates": len(found), "candidates_read": min(read, len(found)), "read_all": read >= len(found),
             "exact": read >= len(found) and not skipped,
-            "handed_share": handed / supply, "seconds": math.ceil(max(p["block"] - t0 for p in pairs) * block_time),
+            "handed_share": min(handed / supply, 1.0),
+            "seconds": math.ceil(max(p["block"] - t0 for p in pairs) * block_time),
             "held_now": None if None in now else sum(int(v or "0x0", 16) for v in now) / supply,
             "shared_funder": shared, "wallets": wallets, "calls": state["calls"]}, None
 

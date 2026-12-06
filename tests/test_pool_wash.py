@@ -227,6 +227,13 @@ class Rules(unittest.TestCase):
         d["codes"]["0x" + "82" * 20] = None
         self.assertEqual(run(d), (None, "Pool wash handoff: couldn't read 1 receiving wallet, so it wasn't counted."))
 
+    def test_shares_summed_over_relay_loops_never_pass_all_of_supply(self):
+        # the same coin passed A -> pool -> B, B -> pool -> C ... counts in every tx it moves through
+        found, cant = run(self.world([0.6, 0.6]))
+        self.assertIsNone(cant)
+        self.assertEqual((found["handed_share"], found["sold_share"]), (1.0, 1.0))
+        self.assertIn(" handed 100.0% of supply", pw.flag_text(found))
+
     def test_unread_receivers_are_not_said_when_it_fires_anyway(self):
         d = self.world([0.015, 0.016, 0.017])
         d["codes"]["0x" + "83" * 20] = None

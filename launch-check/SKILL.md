@@ -104,17 +104,19 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
   **On Solana** it reads the create transaction and the coin's transactions at the next consecutive transaction
   indices in the creation slot, up to 5 in all (a Jito bundle's most), when those pay a Jito tip (a SOL transfer to one
-  of Jito's 8 tip accounts). Buys are coin leaving the curve or a pool, counted per owner wallet (not per token
+  of Jito's 8 tip accounts) from a single signer: a bundle pays one tip, so buys in the run tipped by 2+ different
+  signers are separate snipers' bundles and stay on the sniper/creation-slot lines. Buys are coin leaving the curve or a pool, counted per owner wallet (not per token
   account); coin minted straight to the creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+
   wallets of 0.25%+ each, 5%+ in all, not counting the creator (the create's fee payer); a creator's buy of 0.25%+
   inside the create is added as its own sentence ("The creator bought 17.9% inside the create transaction."), and a
   tipped creator buy that isn't part of a bundle is named as the creator's.
-  When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line; otherwise the
+  When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line (unless that
+  line says the wallets are mostly sniper bots, which always stays its own line); otherwise the
   atomic line comes first and doesn't repeat the other line's numbers. When the run's tipped buys are fewer than 3
   wallets but reach 5%, the creation-slot or early-buyer line that covers them names them (e.g. "1 wallet took 30.0%
   of supply in the transaction right after the create, with a Jito tip."), or a note does. Known limits: bundles aren't marked on-chain,
-  so one is inferred from consecutive indices plus a tip, and a sniper that tips on its own right after the create
-  looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
+  so one is inferred from consecutive indices plus a tip, and a lone sniper that tips on its own right after the
+  create looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
   coin's migration (the curve's coin moving into an AMM pool), so a run tipped only by a sniper after the coin
   migrates isn't counted, and untipped buys signed by several wallets aren't this flag; a second bundle landing right
   after the first (transactions 6 on) isn't added; it needs Helius

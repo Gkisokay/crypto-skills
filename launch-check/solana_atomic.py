@@ -12,6 +12,7 @@ import collections
 
 import atomic_bundle
 import solana_check
+import verdict
 
 # Jito's 8 mainnet tip accounts, as returned by the block engine's getTipAccounts method (Jito Labs docs, "Tips")
 TIP_ACCOUNTS = frozenset({
@@ -122,6 +123,9 @@ def detect(rows, txs, mint, kinds, total):
     run = creation_run(rows, txs, mint, kinds)[:BUNDLE_MAX_TXS]
     if not total or not any(tipped(tx) for tx in run):
         return None
+    # a bundle pays one tip: buys tipped by different signers are separate bundles (snipers), not the create's
+    if len({solana_check.fee_payer(tx) for tx in run if tipped(tx) and run_buys([tx], mint, kinds)}) > 1:
+        return None
     creator = solana_check.fee_payer(run[0])
     kept = run_buys(run, mint, kinds)
     held = {w: v for w, v in kept.items() if w != creator and v >= atomic_bundle.MIN_SHARE * total}
@@ -204,14 +208,15 @@ def flag_text(found, of_same_slot=False):
 def report_lines(found, same_slot, same_slot_line, suffix):
     """The lines for the atomic bundle and the same-slot buyer flag; the atomic line comes first, so it leads the verdict
     over a same-severity same-slot line. Same wallets: one atomic line carrying the same-slot line's wallet profile
-    (suffix). The bundle a part of the same-slot buyers: both, the atomic line without the same-slot numbers. Otherwise
+    (suffix), unless that line says snipers, which is never folded away. The bundle a part of the same-slot buyers: both, the atomic line without the same-slot numbers. Otherwise
     each line as it is."""
     if not found:
         return [same_slot_line] if same_slot_line else []
     if not same_slot_line:
         return [flag_text(found)]
     wallets, same = set(found["wallets"]), set(same_slot)
-    if wallets == same:
+    snipers = any(c["code"] == "SNIPER_CLUSTER" for c in verdict.flag_codes([same_slot_line + suffix]))
+    if wallets == same and not snipers:
         return [flag_text(found) + suffix]
     if wallets < same:
         return [flag_text(found, of_same_slot=True), same_slot_line]

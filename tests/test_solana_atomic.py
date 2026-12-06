@@ -133,6 +133,17 @@ class Rule(unittest.TestCase):
         self.assertAlmostEqual(found["share"], 0.06)
         self.assertEqual(found["txs"], 5)
 
+    def test_separately_tipped_snipers_dont_fire(self):
+        # untipped create, then A, B and C each pay their own Jito tip: separate bundles, not one with the create
+        txs = [create(0.0), buy(A, 0.02, 1.0, tip=True), buy(B, 0.02, 0.98, tip=True), buy(C, 0.02, 0.96, tip=True)]
+        self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2, 3]), txs, MINT, KINDS, TOTAL))
+
+    def test_one_signer_tipping_twice_is_still_one_tipper(self):
+        txs = [create(0.0), buy(A, 0.02, 1.0, tip=True), buy(A, 0.02, 0.98, acct="AtaA2", tip=True),
+               buy(B, 0.02, 0.96), buy(C, 0.02, 0.94)]
+        found = sa.detect(rows_for(txs, [0, 1, 2, 3, 4]), txs, MINT, KINDS, TOTAL)
+        self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
+
     def test_same_buys_without_a_tip_dont_fire(self):
         txs = bundled_launch(tip_last=False)
         self.assertIsNone(sa.detect(rows_for(txs, [10, 11, 12, 13]), txs, MINT, KINDS, TOTAL))
@@ -248,6 +259,13 @@ class Wording(unittest.TestCase):
         self.assertEqual(lines, [sa.flag_text(self.found()), same])
         self.assertEqual(verdict.primary_flag(lines)["code"], "ATOMIC_LAUNCH_BUNDLE")
 
+    def test_mostly_sniper_same_slot_line_is_never_folded_away(self):
+        same = "Snipers: 4 wallets took 7.0% in the launch block; 3 of the 4 profiled are sniper bots (1,000+ txs)."
+        suffix = " They are mostly sniper bots: 3 of the 4 profiled have 1,000+ txs."
+        lines = sa.report_lines(self.found(), self.found()["wallets"], same, suffix)
+        self.assertEqual(lines, [sa.flag_text(self.found()), same])
+        self.assertEqual([c["code"] for c in verdict.flag_codes(lines)], ["ATOMIC_LAUNCH_BUNDLE", "SNIPER_CLUSTER"])
+
     def test_no_same_slot_line_leaves_the_atomic_line_alone(self):
         self.assertEqual(sa.report_lines(self.found(), [], "", ""), [sa.flag_text(self.found())])
 
@@ -344,6 +362,8 @@ class RealChain(unittest.TestCase):
     def test_bear_fires(self):
         # create, then four single-signer curve buys at the next four indices; the last one tips Jito
         d, kinds, total = self.load("bear")
+        run = sa.creation_run(d["rows"], d["txs"], d["mint"], kinds)
+        self.assertEqual([k for k, t in enumerate(run) if sa.tipped(t)], [4])
         found = sa.detect(d["rows"], d["txs"], d["mint"], kinds, total)
         self.assertIsNotNone(found)
         self.assertEqual(found["recipients"], 4)

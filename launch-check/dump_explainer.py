@@ -417,7 +417,8 @@ def _block_at(budget, timestamp, head, head_ts, block_time):
     lo, hi = block_grid.bracket(floor, head)
     while lo < hi:
         middle = (lo + hi + 1) // 2
-        if middle < floor or (middle <= head and _block_timestamp(budget, middle) <= timestamp):
+        if middle < floor or (middle < head and _block_timestamp(budget, middle) <= timestamp) or (
+                middle == head and head_ts <= timestamp):  # the head isn't probed: a lagging node can return null
             lo = middle
         else:
             hi = middle - 1

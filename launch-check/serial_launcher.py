@@ -345,7 +345,7 @@ def _blocks_at(rpc, targets, head, head_ts, block_time_s, stop):
     floors = {target: max(min(int(head - (head_ts - target) / block_time_s * 1.5) - 1000, head), 0)
               for target in set(targets)}
     states = {target: list(block_grid.bracket(floor, head)) for target, floor in floors.items()}
-    block_times = {}
+    block_times = {head: head_ts}  # never probed: a lagging node can return null for the head
 
     def before(target, block):
         return block < floors[target] or (block <= head and block_times[block] < target)

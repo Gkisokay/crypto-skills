@@ -117,6 +117,15 @@ class FixedGrid(unittest.TestCase):
                 _, seen = search(target, self.HEAD)
                 self.assertTrue(seen and all(lo <= b <= self.HEAD for b in seen), (search.__name__, back))
 
+    def test_the_head_is_never_probed(self):
+        """Fable, Dec 6: a lagging node can return null for the head; the callers already know head_ts."""
+        rnd = random.Random(11)
+        for _ in range(300):
+            head = rnd.randint(1, 3_000_000)
+            target = chain_ts(head) - rnd.choice([0, 1, 5, 300, 86_400]) + rnd.choice([0, 3, 10 ** 6])
+            for search in (serial_one, dump_one, lambda t, h: serial_many([t, t - 600], h)):
+                self.assertNotIn(head, search(target, head)[1])
+
     def test_runs_minutes_apart_probe_the_same_blocks(self):
         target = chain_ts(self.HEAD) - 3 * 86_400
         for search in (serial_one, dump_one, lambda t, h: serial_many([t], h)):

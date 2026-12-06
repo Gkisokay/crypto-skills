@@ -146,7 +146,12 @@ def _item(n, tx, row, mint, kinds):
     prog_in = sum(x for w, x in net.items() if _program(kinds, w) and x > 0)
     prog_out = sum(-x for w, x in net.items() if _program(kinds, w) and x < 0)
     out = {w: -x for w, x in people.items() if x < 0 and w in signers}
-    sells = {w: x * min(1.0, prog_in / sum(out.values())) for w, x in out.items()} if prog_in > 0 else {}
+    if moves is not None:
+        targets = {o for f, t, _v in moves for o in (f, t) if _program(kinds, o)}
+        into = {w: sum(v for b, v in pool_wash._flow(moves, {w}, targets).items() if b in targets) for w in out}
+        sells = {w: min(into[w], x) for w, x in out.items() if into[w] > 0}
+    else:
+        sells = {w: x * min(1.0, prog_in / sum(out.values())) for w, x in out.items()} if prog_in > 0 else {}
     gains = {w: x for w, x in people.items() if x > 0}
     source = prog_out + sum(-x for x in people.values() if x < 0)
     buys = {}

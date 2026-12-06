@@ -104,6 +104,13 @@ class Rule(unittest.TestCase):
         txs = [create(0.05, tip=True), buy(A, 0.005, 0.95), buy(B, 0.005, 0.945)]
         self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2]), txs, MINT, KINDS, TOTAL))
 
+    def test_a_creator_buy_after_the_create_is_its_share_not_a_wallet(self):
+        txs = [create(0.0), buy(CREATOR, 0.03, 1.0), buy(A, 0.02, 0.97), buy(B, 0.02, 0.95), buy(C, 0.02, 0.93, tip=True)]
+        found = sa.detect(rows_for(txs, range(5)), txs, MINT, KINDS, TOTAL)
+        self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
+        self.assertAlmostEqual(found["creator_share"], 0.03)
+        self.assertTrue(sa.flag_text(found).endswith(" The creator took 3.0% in the bundle."), sa.flag_text(found))
+
     def test_bro_shape_doesnt_fire(self):
         # BRO on mainnet: a tipped create with the creator's 17.88% dev buy, then one untipped two-signer transaction
         # at the next index buying 3.76% and 2.83%
@@ -306,7 +313,7 @@ class Wording(unittest.TestCase):
 
     def test_creator_clause_only_when_the_creator_took_a_share(self):
         text = sa.flag_text(dict(self.found(wallets=(A, B, C)), creator_share=0.05, held_now=None))
-        self.assertTrue(text.endswith("with a Jito tip. The creator bought 5.0% inside the create transaction."), text)
+        self.assertTrue(text.endswith("with a Jito tip. The creator took 5.0% in the bundle."), text)
         self.assertNotIn("creator", sa.flag_text(dict(self.found(wallets=(A, B, C)), creator_share=0.0001)))
 
     def test_unknown_holdings_drop_the_hold_clause(self):
@@ -524,8 +531,7 @@ class CheckSolana(unittest.TestCase):
         self.assertEqual(self.lines(out, "Likely bundle:"), [])
         self.assertEqual(self.lines(out, "Atomic launch bundle:"), [
             "Atomic launch bundle: 3 wallets took 6.0% of supply in the create transaction and the 3 right after it, in "
-            "the creation slot, with a Jito tip; they hold 1.5% now. The creator bought 1.0% inside the create "
-            "transaction."])
+            "the creation slot, with a Jito tip; they hold 1.5% now. The creator took 1.0% in the bundle."])
         self.assertEqual(sum("6.0%" in f for f in out["extra_flags"]), 1, out["extra_flags"])
         self.assertTrue(out["verdict"].startswith("Main risk: a crowd of wallets"), out["verdict"])
 

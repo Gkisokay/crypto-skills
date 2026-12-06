@@ -4,7 +4,7 @@ right after it in the creation slot, when that run pays a Jito tip.
 Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
 on, in the creation slot, with a SOL transfer to a Jito tip account in its first 5 transactions (a bundle's most), is
 read as likely one bundle with the create; only those 5 count. The creator (the create's fee payer) isn't one of the
-wallets: its buy inside the create is reported on its own. The coin's migration (the curve's coin moving into a known pool, or a program-owned sender emptying into another) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+wallets: what it buys in the bundle is reported on its own. The coin's migration (the curve's coin moving into a known pool, or a program-owned sender emptying into another) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
 pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
 thresholds as the EVM check (atomic_bundle.py).
 """
@@ -127,7 +127,7 @@ def creation_run(rows, txs, mint, kinds, pools=()):
 
 def detect(rows, txs, mint, kinds, total, pools=()):
     """The bundle in the first BUNDLE_MAX_TXS transactions of the creation run, or None. The creator never counts
-    toward the wallets; creator_share is its buy inside the create transaction."""
+    toward the wallets; creator_share is what it bought in those transactions."""
     run = creation_run(rows, txs, mint, kinds, pools)[:BUNDLE_MAX_TXS]
     if not total or not any(tipped(tx) for tx in run):
         return None
@@ -141,7 +141,7 @@ def detect(rows, txs, mint, kinds, total, pools=()):
     if len(held) < atomic_bundle.MIN_RECIPIENTS or share < atomic_bundle.MIN_TOTAL:
         return None
     return {"recipients": len(held), "share": share, "txs": len(run), "wallets": sorted(held), "held_now": None,
-            "creator_share": run_buys(run[:1], mint, kinds).get(creator, 0.0) / total}
+            "creator_share": kept.get(creator, 0.0) / total}
 
 
 def tipped_take(rows, txs, mint, kinds, total, pools=()):
@@ -205,7 +205,7 @@ def _where(found):
 def flag_text(found, of_same_slot=False):
     held = f"; they hold {found['held_now']:.1%} now" if found.get("held_now") is not None else ""
     dev = found.get("creator_share") or 0.0
-    dev = f" The creator bought {dev:.1%} inside the create transaction." if dev >= atomic_bundle.MIN_SHARE else ""
+    dev = f" The creator took {dev:.1%} in the bundle." if dev >= atomic_bundle.MIN_SHARE else ""
     if of_same_slot:
         return (f"Atomic launch bundle: {found['recipients']} of the creation-slot buyers took {found['share']:.1%} of "
                 f"supply in {_where(found)}, with a Jito tip{held}.{dev}")

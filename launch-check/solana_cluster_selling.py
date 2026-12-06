@@ -319,7 +319,7 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
         if funded_by:
             payers.setdefault(*funded_by)
         roots = sorted(payers, key=lambda w: (-payers[w], w))[:MAX_EXTRA_ROOTS]
-        if not roots:
+        if not roots and traced:
             result["notes"].append(f"{LABEL}: the creator's funder is unknown, so only the creator was traced.")
         for root in roots:
             txs, count = _window_txs(budget, root, lo, hi)

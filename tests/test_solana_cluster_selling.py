@@ -346,6 +346,15 @@ class SyntheticLaunches(unittest.TestCase):
         self.assertIn("Creator-linked wallets: couldn't check all of the creator's sends: its window pages came back "
                       "short (100 of 150 transactions read), so the linked count is a floor.", result["cant_check"])
 
+    def test_a_busy_creator_with_no_funder_doesnt_claim_it_was_traced(self):
+        chain = Chain()
+        for i in range(scs.MAX_ROOT_WINDOW_TXS + 1):
+            chain.pay(T0 - 3600 + i, CREATOR, person(f"busy{i}"), 1_000)
+        _r, result, _ = run(chain)
+        self.assertEqual(result["notes"], [])
+        self.assertEqual(len(result["cant_check"]), 1)
+        self.assertIn("the creator's own sends weren't traced", result["cant_check"][0])
+
     def test_spent_credits_are_a_cant_check_line_not_silence(self):
         chain = Chain()
         farm(chain)

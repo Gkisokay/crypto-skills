@@ -128,6 +128,9 @@ def creation_run(rows, txs, mint, kinds, pools=()):
     if not isinstance(i, int):
         raise ValueError("no transaction index")
     by_index = {r["transactionIndex"]: tx for r, tx in zip(rows, txs) if r["slot"] == slot0}
+    if not all(isinstance(tx, dict) and isinstance(tx.get("meta"), dict) and isinstance(tx.get("transaction"), dict)
+               for tx in by_index.values()):
+        raise ValueError("missing or malformed transaction")
     curves = launch_curves(by_index[i], mint, kinds) if i in by_index else set()
     run = []
     while i in by_index and not (run and migrates(by_index[i], mint, kinds, pools, curves)):
@@ -166,7 +169,7 @@ def tipped_take(rows, txs, mint, kinds, total, pools=()):
         positions = [k for k, tx in enumerate(run) if tipped(tx)]
         kept = run_buys([run[k] for k in positions], mint, kinds)
         creator = solana_check.fee_payer(run[0]) if run else None
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+    except (ValueError, KeyError, IndexError):
         return None
     held = {w: v for w, v in kept.items() if total and v >= atomic_bundle.MIN_SHARE * total}
     if not held or sum(held.values()) < atomic_bundle.MIN_TOTAL * total:
@@ -207,7 +210,7 @@ def check(rows, txs, mint, kinds, total, pools=()):
     couldn't-check line, and the rest of the report stands."""
     try:
         return detect(rows, txs, mint, kinds, total, pools), []
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+    except (ValueError, KeyError, IndexError):
         return None, [CANT_CHECK]
 
 

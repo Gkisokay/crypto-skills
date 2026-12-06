@@ -369,6 +369,21 @@ class CouldntCheck(unittest.TestCase):
         self.assertEqual(cant, [sa.CANT_CHECK])
         self.assertEqual(sa.check([], [], MINT, KINDS, TOTAL), (None, [sa.CANT_CHECK]))
 
+    def test_a_missing_transaction_says_so(self):
+        txs = bundled_launch()
+        txs[2] = None  # getTransaction found nothing
+        self.assertEqual(sa.check(rows_for(bundled_launch(), [10, 11, 12, 13]), txs, MINT, KINDS, TOTAL),
+                         (None, [sa.CANT_CHECK]))
+        self.assertIsNone(sa.tipped_take(rows_for(bundled_launch(), [10, 11, 12, 13]), txs, MINT, KINDS, TOTAL))
+
+    def test_coding_errors_raise(self):
+        txs = bundled_launch()
+        rows = rows_for(txs, [10, 11, 12, 13])
+        for err in (TypeError, AttributeError):
+            with mock.patch.object(sa, "run_buys", side_effect=err("bug")):
+                self.assertRaises(err, sa.check, rows, txs, MINT, KINDS, TOTAL)
+                self.assertRaises(err, sa.tipped_take, rows, txs, MINT, KINDS, TOTAL)
+
     def test_clean_read_has_no_cant_check(self):
         txs = bundled_launch()
         found, cant = sa.check(rows_for(txs, [10, 11, 12, 13]), txs, MINT, KINDS, TOTAL)

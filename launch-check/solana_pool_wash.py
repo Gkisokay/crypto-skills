@@ -31,6 +31,7 @@ SLOTS = 2
 SECONDS = pool_wash.SECONDS
 READ_CAP = 40
 BUSY_SIGS = 500
+MIN_SELL = 0.01  # share of supply a sell needs before buys near it are looked at
 TOKEN_PROGRAMS = ("spl-token", "spl-token-2022")
 TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
 INIT_ACCOUNT = ("initializeAccount", "initializeAccount2", "initializeAccount3")
@@ -290,13 +291,13 @@ def _loose_line(loose, cands, supply, what):
     return f"Same-transaction handoff: couldn't read {txs} in full, so {it}n't counted."
 
 
-def scan(txs, mint, kinds, rows=None):
+def scan(txs, mint, kinds, rows=None, min_sell=0.0):
     """Everything the rule reads from the launch window, with no reads: {"open": the transaction trading opened in or
     None, "pairs": same-transaction handoffs, "loose": {transaction: what one read without instructions could have
     handed}, "links": distinct-transaction buys near a sell, "window": the transactions in the window}. txs: the coin's
     launch-window transactions (jsonParsed), the create first; rows: signature rows with slot and transactionIndex in
     the same order, for transactions read without an index; kinds: owner -> "person" | "program" (unknown owners are
-    programs, as in solana_check)."""
+    programs, as in solana_check); min_sell: the smallest sell (ui) buys near it are looked at for."""
     items = [_item(n, tx, (rows or [{}] * len(txs))[n] or {}, mint, kinds) for n, tx in enumerate(txs)]
     items.sort(key=lambda it: (it["slot"] or 0, it["index"] is None, it["index"] or 0, it["n"]))
     skip = {0} | _seeds(items, mint, kinds)
@@ -321,6 +322,8 @@ def scan(txs, mint, kinds, rows=None):
     rank = {True: 2, None: 1, False: 0}
     for it in window:
         for seller, sold in it["sells"].items():
+            if sold < min_sell:
+                continue
             for b in buys:
                 if b is it or abs(b["slot"] - it["slot"]) > SLOTS:
                     continue
@@ -368,7 +371,7 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
     full; earlier than WINDOW_S after trading opened makes the counts floors."""
     if funder is not None and busy is None:
         raise TypeError("funder needs busy: a busy funder must never link")
-    s = scan(txs, mint, kinds, rows)
+    s = scan(txs, mint, kinds, rows, min_sell=MIN_SELL * (supply or 0))
     if not supply or s["open"] is None:
         return None, []
     if s["open"]["time"] is None:
@@ -395,21 +398,24 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
              "shared": "unchecked", "pair": p} for p in s["pairs"]]
     near = [{"seller": k["seller"], "receivers": {k["wallet"]: k["amount"]}, "amount": k["amount"],
              "base": k["paid"] is True, "shared": "unchecked", "link": k} for k in s["links"] if k["paid"] is not None]
-    lines = []
-    try:
-        for cands, no_funder, not_found in ((same, NO_FUNDER_SAME, NOT_FOUND), (near, NO_FUNDER, NOT_FOUND_BUYERS)):
-            if funder is not None:
+    lines, out_of_reads = [], False
+    for cands, no_funder, not_found in ((same, NO_FUNDER_SAME, NOT_FOUND), (near, NO_FUNDER, NOT_FOUND_BUYERS)):
+        if funder is not None and not out_of_reads:
+            try:
                 _settle(cands, supply, shared)
-            if _fires(cands, supply):
-                if cands is same:
-                    return _found_same(s, cands, supply, start, complete, holding, budget), []
-                return _found_near(s, cands, supply, start, complete, holding, budget), []
-            if funder is None and _could(cands, supply, ("unchecked",)):
-                lines.append(no_funder)
-            elif _could(cands, supply, ("missing",)):
-                lines.append(not_found)
-    except TimeoutError:
-        return None, [CANT]
+            except TimeoutError:
+                out_of_reads = True
+        if _fires(cands, supply):
+            if cands is same:
+                return _found_same(s, cands, supply, start, complete, holding, budget), []
+            return _found_near(s, cands, supply, start, complete, holding, budget), []
+        if out_of_reads and _could(cands, supply, ("unchecked",)):
+            if CANT not in lines:
+                lines.append(CANT)
+        elif funder is None and _could(cands, supply, ("unchecked",)):
+            lines.append(no_funder)
+        elif _could(cands, supply, ("missing",)):
+            lines.append(not_found)
     unread = {f"a{n}": v for n, v in s["loose"].items()}
     unread.update({f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "read"})
     unordered = {f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "order"}

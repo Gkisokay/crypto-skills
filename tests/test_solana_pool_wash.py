@@ -325,6 +325,17 @@ class SameTransaction(unittest.TestCase):
                            clock=lambda: next(ticks))
         self.assertEqual(lines, [spw.CANT])
 
+    def test_running_out_of_reads_keeps_the_other_lines_and_findings(self):
+        txs = [create(), handoff(103, 5, "S1", 2.5, "R1")]
+        found, lines = run(txs, ("S1", "R1"), funder=lambda w: None, read_cap=1, read_until=T0 + 120)
+        self.assertIsNone(found)
+        self.assertEqual(lines, [spw.CANT, "Same-transaction handoff: only the first 120 s after trading opened were "
+                                           "read, so later sells weren't checked."])
+        # the paid buys need no reads, so they still fire after the same-transaction lookups ran out
+        txs += [paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        found, lines = run(txs, ("S1", "R1", "S", "B1", "B2"), funder=lambda w: None, read_cap=1)
+        self.assertEqual((found["rule"], found["handoffs"], lines), ("paid", 2, []))
+
     def test_transactions_read_without_instructions_are_said_when_they_could_fire_it(self):
         bare = [handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")]
         for t in bare:
@@ -374,6 +385,15 @@ class DistinctTransactions(unittest.TestCase):
         self.assertEqual(spw.flag_text(found), "Same-transaction handoff: the seller's own transaction paid 2 wallets "
                                                "that bought 3.5% of supply within 2 slots of its sell of 5.0%, within "
                                                "3 s of launch.")
+
+    def test_only_sells_of_1_percent_or_more_anchor(self):
+        for share, fires in ((0.9, False), (1.0, True)):
+            txs = [create(), paid_sell(110, 4, "S", share, ["B1", "B2"]), buy(110, 5, "B1", 2.0),
+                   buy(111, 0, "B2", 1.5)]
+            found, lines = run(txs, ("S", "B1", "B2"))
+            self.assertEqual(found is not None, fires, share)
+            if not fires:
+                self.assertEqual(lines, [])
 
     def test_rent_alone_or_quote_alone_is_a_payment(self):
         for quote, rent_paid in ((True, False), (False, True)):

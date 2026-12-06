@@ -4,7 +4,7 @@ right after it in the creation slot, when that run pays a Jito tip.
 Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
 on, in the creation slot, with a SOL transfer to a Jito tip account in its first 5 transactions (a bundle's most), is
 read as likely one bundle with the create; only those 5 count. The creator (the create's fee payer) isn't one of the
-wallets: what it buys in the bundle is reported on its own. The coin's migration (the curve's coin moving into a known pool, or a program-owned sender emptying into another) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+wallets: what it buys in the bundle is reported on its own. The coin's migration (the curve's coin moving into a known pool, or the curve it launched on emptying into another program account) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
 pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
 thresholds as the EVM check (atomic_bundle.py).
 """
@@ -72,21 +72,31 @@ def _net(tx, mint):
     return {w: d.get(w, 0.0) - minted.get(w, 0.0) for w in set(d) | set(minted) if w}
 
 
-def migrates(tx, mint, kinds, pools=()):
+def _held_after(tx, mint):
+    held = collections.Counter()
+    for b in tx["meta"].get("postTokenBalances") or []:
+        if b.get("mint") == mint and b.get("owner"):
+            held[b["owner"]] += float(b["uiTokenAmount"]["amount"])
+    return held
+
+
+def launch_curves(create_tx, mint, kinds):
+    """The program-owned owners holding the coin after the create transaction: the curve (or pool) it launched on."""
+    return {w for w, x in _held_after(create_tx, mint).items() if x > 0 and kinds.get(w, "program") != "person"}
+
+
+def migrates(tx, mint, kinds, pools=(), curves=()):
     """True when the coin moves mostly from program-owned accounts to other program-owned accounts and either goes into a
-    known pool or empties the sender (a curve's coin into an AMM pool when it graduates): not a buy, and the end of the
-    creation run. pools: the coin's known pool owners."""
+    known pool or empties the curve it launched on (into an AMM pool when it graduates): not a buy, and the end of the
+    creation run. pools: the coin's known pool owners; curves: launch_curves() of the create transaction."""
     net = _net(tx, mint)
     prog_out = sum(-x for w, x in net.items() if kinds.get(w, "program") != "person" and x < 0)
     prog_in = sum(x for w, x in net.items() if kinds.get(w, "program") != "person" and x > 0)
     people_in = sum(x for w, x in net.items() if kinds.get(w, "program") == "person" and x > 0)
     if not (prog_out > 0 and prog_in > people_in):
         return False
-    held = collections.Counter()
-    for b in tx["meta"].get("postTokenBalances") or []:
-        if b.get("mint") == mint and b.get("owner"):
-            held[b["owner"]] += float(b["uiTokenAmount"]["amount"])
-    emptied = any(x < 0 and kinds.get(w, "program") != "person" and held[w] == 0 for w, x in net.items())
+    held = _held_after(tx, mint)
+    emptied = any(x < 0 and w in curves and held[w] == 0 for w, x in net.items())
     return emptied or any(net.get(p, 0.0) > 0 for p in pools)
 
 
@@ -118,8 +128,9 @@ def creation_run(rows, txs, mint, kinds, pools=()):
     if not isinstance(i, int):
         raise ValueError("no transaction index")
     by_index = {r["transactionIndex"]: tx for r, tx in zip(rows, txs) if r["slot"] == slot0}
+    curves = launch_curves(by_index[i], mint, kinds) if i in by_index else set()
     run = []
-    while i in by_index and not (run and migrates(by_index[i], mint, kinds, pools)):
+    while i in by_index and not (run and migrates(by_index[i], mint, kinds, pools, curves)):
         run.append(by_index[i])
         i += 1
     return run

@@ -218,6 +218,17 @@ class Rule(unittest.TestCase):
         self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
         self.assertEqual(found["txs"], 5)
 
+    def test_a_program_wallet_selling_out_to_the_curve_isnt_the_migration(self):
+        # a smart-wallet PDA (labelled program) sells all it holds back to the curve at +2; the curve doesn't empty
+        bot = "BotPda11111111111111111111111111111111111111"
+        sell = tx([(bot, "BotAta", ui(0.01), 0.0), (CURVE, "CurveAta", ui(0.98), ui(0.99))], payer=A)
+        kinds = dict(KINDS, **{bot: "program"})
+        txs = [create(0.0), buy(A, 0.02, 1.0), sell, buy(B, 0.02, 0.99), buy(C, 0.02, 0.97, tip=True)]
+        self.assertFalse(sa.migrates(sell, MINT, kinds, curves={CURVE}))
+        found = sa.detect(rows_for(txs, range(5)), txs, MINT, kinds, TOTAL)
+        self.assertIsNotNone(found)
+        self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
+
     def test_coin_moving_into_a_known_pool_is_the_migration(self):
         # the curve sends part of its coin to the pool without emptying: a migration only because the pool is known
         move = tx([(CURVE, "CurveAta", ui(0.9), ui(0.1)), (POOL, "PoolAta", None, ui(0.8))], payer=A)
@@ -420,9 +431,11 @@ class RealChain(unittest.TestCase):
         # create, two two-signer curve buys that empty the curve, the PumpSwap migration, then the migrator's tipped buy
         d, kinds, total = self.load("ninu")
         migration = d["txs"][3]
-        self.assertTrue(sa.migrates(migration, d["mint"], kinds))
+        curves = sa.launch_curves(d["txs"][0], d["mint"], kinds)
+        self.assertEqual(len(curves), 1)
+        self.assertTrue(sa.migrates(migration, d["mint"], kinds, curves=curves))
         self.assertEqual(sa.run_buys([migration], d["mint"], kinds), {})
-        self.assertFalse(any(sa.migrates(t, d["mint"], kinds) for t in d["txs"][:3] + d["txs"][4:]))
+        self.assertFalse(any(sa.migrates(t, d["mint"], kinds, curves=curves) for t in d["txs"][:3] + d["txs"][4:]))
         self.assertEqual(len(sa.creation_run(d["rows"], d["txs"], d["mint"], kinds)), 3)
 
     def test_ninu_doesnt_fire(self):

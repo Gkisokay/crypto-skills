@@ -279,7 +279,8 @@ class SameTransaction(unittest.TestCase):
                                               (seller, MINT, 0): (pct(share + 0.05), 0.0),
                                               (receiver, MINT, 0): (None, pct(share)),
                                               ("Vault", MINT, 0): (None, pct(0.05))},
-                      [swap([xfer(seller, "Pool", pct(share + 0.05)), xfer("Pool", receiver, pct(share), authority="Pool"),
+                      [swap([xfer(seller, "Pool", pct(share + 0.05)),
+                             xfer("Pool", receiver, pct(share), authority="Pool"),
                              xfer("Pool", "Vault", pct(0.05), authority="Pool")])])
         found, _ = run([create(), with_fee(103, 5, "S1", 2.0, "R1"), with_fee(106, 2, "S2", 1.5, "R2")],
                        ("S1", "S2", "R1", "R2"))
@@ -506,6 +507,26 @@ class DistinctTransactions(unittest.TestCase):
         self.assertIsNone(found)
         self.assertEqual(lines, ["Same-transaction handoff: couldn't tell the order of 2 transactions in their slot, "
                                  "so they weren't counted."])
+
+    def test_unknown_order_counts_transactions_not_buyers(self):
+        two = tx(110, 5, ["B1"], {("Pool", MINT, 0): (pct(50), pct(46.5)), ("B1", MINT, 0): (None, pct(2.0)),
+                                  ("B2", MINT, 0): (None, pct(1.5))},
+                 [swap([xfer("Pool", "B1", pct(2.0), authority="Pool"),
+                        xfer("Pool", "B2", pct(1.5), authority="Pool")])])
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), two]
+        for t in txs[1:]:
+            del t["transactionIndex"]
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None),
+                         (None, ["Same-transaction handoff: couldn't tell the order of 1 transaction in its slot, "
+                                 "so it wasn't counted."]))
+
+    def test_an_unread_payer_transaction_is_counted_once(self):
+        unread = tx(105, 0, ["S"], {("S", MINT, 0): (pct(5), pct(5))}, [sol("S", "B1"), sol("S", "B2")])
+        del unread["transaction"]["message"]["instructions"]
+        txs = [create(), unread, sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None),
+                         (None, ["Same-transaction handoff: couldn't read 1 transaction in full, so it wasn't "
+                                 "counted."]))
 
     def test_indices_from_signature_rows_order_the_slot(self):
         txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(110, 6, "B2", 1.5)]

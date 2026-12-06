@@ -223,9 +223,10 @@ def _pays(it, payer, wallet):
 
 
 def _paid(items, seller, buy, wallet):
-    """(True, paying transaction) when a transaction the seller signed, at or before the buy, paid the wallet; (None,
-    "read" | "order") when one couldn't be read or placed in its slot; (False, None) otherwise."""
-    unsure = None
+    """(True, paying transaction, ()) when a transaction the seller signed, at or before the buy, paid the wallet;
+    (None, "read" | "order", the n of the transactions that couldn't be read) when one couldn't be read or placed in its
+    slot; (False, None, ()) otherwise."""
+    unsure, unread = None, set()
     for it in items:
         if seller not in it["signers"]:
             continue
@@ -234,11 +235,12 @@ def _paid(items, seller, buy, wallet):
             continue
         if it["ixs"] is None:
             unsure = unsure or "read"
+            unread.add(it["n"])
         elif _pays(it, seller, wallet):
             if before:
-                return True, it
+                return True, it, ()
             unsure = "order"
-    return (None, unsure) if unsure else (False, None)
+    return (None, unsure, unread) if unsure else (False, None, ())
 
 
 class _Budget:
@@ -282,15 +284,16 @@ def _settle(cands, supply, shared):
             c["shared"] = "missing" if found is None else found
 
 
-def _loose_line(loose, cands, supply, what):
-    """The couldn't-check line for candidates that couldn't be read, when counting them could make it fire."""
+def _loose_line(loose, n, cands, supply, what):
+    """The couldn't-check line for candidates that couldn't be read, when counting them could make it fire. n: how many
+    transactions that is."""
     if not loose or not _fires(cands + [{"amount": v, "base": True, "shared": True} for v in loose.values()], supply):
         return None
-    n = len(loose)
     txs = f"{n} transaction{'' if n == 1 else 's'}"
     it = "it was" if n == 1 else "they were"
     if what == "order":
-        return f"Same-transaction handoff: couldn't tell the order of {txs} in their slot, so {it}n't counted."
+        slot = "its slot" if n == 1 else "their slot"
+        return f"Same-transaction handoff: couldn't tell the order of {txs} in {slot}, so {it}n't counted."
     return f"Same-transaction handoff: couldn't read {txs} in full, so {it}n't counted."
 
 
@@ -333,12 +336,12 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
                 for wallet, amount in b["buys"].items():
                     if wallet == seller or not _person(kinds, wallet) or amount <= 0:
                         continue
-                    paid, how = _paid(items, seller, b, wallet)
+                    paid, how, unread = _paid(items, seller, b, wallet)
                     old = links.get((b["n"], wallet))
                     if old is None or rank[paid] > rank[old["paid"]]:
                         links[(b["n"], wallet)] = {"sell": it, "seller": seller, "sold": sold, "buy": b,
                                                    "wallet": wallet, "amount": amount, "paid": paid,
-                                                   "how": how if paid is None else None,
+                                                   "how": how if paid is None else None, "unread": unread,
                                                    "payer": how if paid is True else None}
     out["links"] = list(links.values())
     return out
@@ -369,9 +372,9 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
           seconds=SECONDS, read_cap=READ_CAP, clock=time.monotonic):
     """(found or None, couldn't-check lines). supply: the launch denominator (solana_check.launch_supply).
     funder(wallet) -> its first funder or None, raising pool_wash.FunderNotFound when it can't be found;
-    busy(wallet) -> True when it has BUSY_SIGS signatures or more (an exchange, a faucet, a bot), required with funder:
-    a busy funder never links; holding(wallet) -> the coin it holds now (ui). read_until: the time up to which the launch window was read in
-    full; earlier than WINDOW_S after trading opened makes the counts floors."""
+    busy(wallet) -> True when it has BUSY_SIGS signatures or more (an exchange, a faucet, a bot), required with
+    funder: a busy funder never links; holding(wallet) -> the coin it holds now (ui). read_until: the time up to
+    which the launch window was read in full; earlier than WINDOW_S after trading opened makes the counts floors."""
     if funder is not None and busy is None:
         raise TypeError("funder needs busy: a busy funder must never link")
     s = scan(txs, mint, kinds, rows, min_sell=MIN_SELL * (supply or 0))
@@ -422,8 +425,11 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
     unread = {f"a{n}": v for n, v in s["loose"].items()}
     unread.update({f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "read"})
     unordered = {f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "order"}
-    for loose, cands, what in ((unread, same + near, "read"), (unordered, near, "order")):
-        line = _loose_line(loose, cands, supply, what)
+    unread_txs = set(s["loose"]) | {n for k in s["links"] if k["how"] == "read" for n in k["unread"]}
+    unordered_txs = {k["buy"]["n"] for k in s["links"] if k["how"] == "order"}
+    for loose, n, cands, what in ((unread, len(unread_txs), same + near, "read"),
+                                  (unordered, len(unordered_txs), near, "order")):
+        line = _loose_line(loose, n, cands, supply, what)
         if line:
             lines.append(line)
     if not complete:

@@ -586,6 +586,33 @@ class SyntheticLaunches(unittest.TestCase):
         self.assertEqual((row[0], row[1], first), (1, 7.0, (tx["slot"], 0)))
 
 
+class MissingMethod(unittest.TestCase):
+    def requests_for(self, error):
+        rpc = cc.Rpc("u", 100, 1)
+        sent = []
+
+        def request(url, body, deadline=None, retry_hook=None):
+            sent.append(body)
+            return {"jsonrpc": "2.0", "id": 1, "error": error}
+
+        rpc._request = request
+        with mock.patch.object(rpc, "_retry_sleep"), self.assertRaises(RuntimeError) as raised:
+            rpc.call("getTransactionsForAddress", [CREATOR, {}])
+        return len(sent), str(raised.exception)
+
+    def test_a_missing_method_fails_at_once(self):
+        for error in ({"code": -32601, "message": "Method not found"}, {"code": -32600, "message": "method not found"}):
+            with self.subTest(error=error):
+                count, message = self.requests_for(error)
+                self.assertEqual(count, 1)
+                self.assertTrue(scs._no_history_method(RuntimeError(message)))
+
+    def test_other_errors_still_retry(self):
+        for error in ({"code": -32000, "message": "throttled"}, {"code": -32603, "message": "internal error"}):
+            with self.subTest(error=error):
+                self.assertEqual(self.requests_for(error)[0], 6)
+
+
 class RecordedNegatives(unittest.TestCase):
     def real(self):
         with gzip.open(FIX / "solana_cluster_selling_negatives.json.gz", "rt", encoding="utf-8") as handle:

@@ -498,6 +498,14 @@ class Rpc:
         return response
 
     @staticmethod
+    def _is_missing_method(err):
+        """The RPC doesn't serve this method (JSON-RPC -32601): asking again gets the same answer."""
+        if isinstance(err, dict) and err.get("code") == -32601:
+            return True
+        msg = (err.get("message") if isinstance(err, dict) else str(err)) or ""
+        return "method not found" in msg.lower()
+
+    @staticmethod
     def _is_rate_limit(err):
         if isinstance(err, dict) and err.get("code") in (429, -32005):
             return True
@@ -543,6 +551,8 @@ class Rpc:
                 raise PrunedState(f"{method}: {err}")
             msg = (err.get("message") if isinstance(err, dict) else str(err)) or ""
             if method == "eth_getLogs" and (self._is_logs_range_error(msg) or self._is_logs_max_results_error(msg)):
+                raise RuntimeError(f"{method}: {err}")
+            if self._is_missing_method(err):
                 raise RuntimeError(f"{method}: {err}")
             if i == 5:
                 raise RuntimeError(f"{method}: {err}")

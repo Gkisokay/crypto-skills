@@ -377,5 +377,57 @@ class RecordedNegatives(unittest.TestCase):
                 self.assertFalse(found["fires"])
 
 
+class Wiring(unittest.TestCase):
+    def test_check_solana_runs_the_stage_and_reports_its_lines(self):
+        creator = CREATOR
+        create = {"slot": SLOT0, "blockTime": T0, "transaction": {"signatures": ["s0"], "message": {
+            "accountKeys": [{"pubkey": creator, "signer": True}], "instructions": []}},
+            "meta": {"err": None, "preTokenBalances": [], "postTokenBalances": []}}
+
+        class Rpc:
+            url = URL
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def call(self, method, params):
+                if method == "getAccountInfo":
+                    return {"value": {"owner": TOKEN, "data": {"parsed": {"info": {"supply": "1000", "decimals": 0}}}}}
+                if method == "getTransaction":
+                    return create
+                if method in ("getTokenLargestAccounts", "getMultipleAccounts", "getTokenAccountsByOwner"):
+                    return {"value": []}
+                raise AssertionError((method, params))
+
+        seen = {}
+
+        def stage(call, url, r, mint, token_program, supply, **kwargs):
+            seen.update(url=url, mint=mint, token_program=token_program, supply=supply, creator=r.get("creator"))
+            r["extra_flags"].append("Creator-linked wallets: 3 linked wallets (test).")
+            r["cluster_selling"] = {"notes": ["cluster note"], "cant_check": ["cluster cant"]}
+            return r["cluster_selling"]
+
+        import creator as creator_checks
+        import creator_network
+        with mock.patch.object(cc, "Rpc", Rpc), \
+                mock.patch.object(cc, "gt_holders", return_value=None), \
+                mock.patch.object(sc, "launch_sigs", return_value=([{"signature": "s0", "blockTime": T0}], False)), \
+                mock.patch.object(sc, "launch_txs", return_value=[create]), \
+                mock.patch.object(sc.solana_traps, "mint_trap_findings", return_value=([], [], [])), \
+                mock.patch.object(sc.solana_liquidity, "apply_solana_checks",
+                                  return_value={"flags": [], "notes": [], "cant_check": []}), \
+                mock.patch.object(creator_checks, "add_solana_creator_checks", return_value=[]), \
+                mock.patch.object(sc.holder_patterns, "solana_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(creator_network, "add_solana_creator_network"), \
+                mock.patch.object(scs, "add_solana_cluster_selling", side_effect=stage):
+            out = sc.check_solana(cc, MINT, None)
+
+        self.assertEqual(seen, {"url": URL, "mint": MINT, "token_program": TOKEN, "supply": 1000.0,
+                                "creator": creator})
+        self.assertIn("cluster note", out["notes"])
+        self.assertIn("cluster cant", out["cant_check"])
+        self.assertIn("CREATOR_CLUSTER_SELLING", [x["code"] for x in out["flag_codes"]])
+
+
 if __name__ == "__main__":
     unittest.main()

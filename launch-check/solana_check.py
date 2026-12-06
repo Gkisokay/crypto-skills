@@ -390,6 +390,11 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             r["clusters"].append({"funder": f, "wallets": ws, "bought_share": bought_share,
                                   "held_share": held / launch_total if launch_total else 0})
         r["creator_share"] = holding(call, creator, mint) / total
+        import solana_cluster_selling
+        timer.stage("cluster_selling")
+        cluster = solana_cluster_selling.add_solana_cluster_selling(call, rpc.url, r, mint, acct.get("owner"),
+                                                                    launch_total)
+        r["notes"].extend(cluster.get("notes") or [])
         bundle_wallets = sorted({w for g in groups for w in g.get("wallets", [])})
         timer.stage("lp_control_liquidity_pulls")
         sol_checks = solana_liquidity.apply_solana_checks(
@@ -457,6 +462,8 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
     r["cant_check"] += [x for x in creator_cant if x not in r["cant_check"]]
     creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
     r["cant_check"] += [x for x in creator_network_cant if x not in r["cant_check"]]
+    cluster_cant = (r.get("cluster_selling") or {}).get("cant_check") or []
+    r["cant_check"] += [x for x in cluster_cant if x not in r["cant_check"]]
     dump_cant = (r.get("dump_explainer") or {}).get("cant_check") or []
     r["cant_check"] += [x for x in dump_cant if x not in r["cant_check"]]
     timer.finish()

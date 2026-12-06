@@ -28,7 +28,7 @@ import verdict  # noqa: E402
 
 FIX = Path(__file__).parent / "fixtures"
 MINT = "Coin" + "1" * 40
-QUOTE = "Quote" + "1" * 39
+QUOTE = "So11111111111111111111111111111111111111112"  # wrapped SOL
 POOL = "Pool" + "1" * 40
 SUPPLY = 1_000_000_000.0
 DEC = 6
@@ -58,7 +58,7 @@ def xfer(src, dst, amount, authority=None, mint=MINT, src_n=0, dst_n=0, fee=None
     return {"program": "spl-token", "programId": "Tokenz", "parsed": {"type": kind, "info": info}}
 
 
-def sol(src, dst, lamports=2_000_000):
+def sol(src, dst, lamports=50_000_000):
     return {"program": "system", "programId": "11111111111111111111111111111111",
             "parsed": {"type": "transfer", "info": {"source": src, "destination": dst, "lamports": lamports}}}
 
@@ -423,17 +423,61 @@ class DistinctTransactions(unittest.TestCase):
             if not fires:
                 self.assertEqual(lines, [])
 
-    def test_rent_alone_or_quote_alone_is_a_payment(self):
-        for quote, rent_paid in ((True, False), (False, True)):
+    def test_wrapped_sol_alone_is_a_payment_and_rent_alone_is_not(self):
+        for quote, rent_paid, fires in ((True, False, True), (False, True, False)):
             txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"], quote=quote, rent_paid=rent_paid),
                    buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
-            self.assertIsNotNone(run(txs, ("S", "B1", "B2"))[0], (quote, rent_paid))
+            self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None)[0] is not None, fires,
+                             (quote, rent_paid))
 
-    def test_a_token_2022_payment_links(self):
-        txs = token_2022([create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"], rent_paid=False), buy(110, 5, "B1", 2.0),
-                          buy(111, 0, "B2", 1.5)])
-        found, _ = run(txs, ("S", "B1", "B2"))
-        self.assertEqual((found["rule"], found["handoffs"]), ("paid", 2))
+    def payments(self, pays, people=("S", "B1", "B2")):
+        quote = {(b, QUOTE, 0): (None, 1.0) for b in ("B1", "B2")}
+        txs = [create(), sell(110, 4, "S", 5.0, [p("B1") for p in pays] + [p("B2") for p in pays], balances=quote),
+               buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        return run(txs, people, funder=lambda w: None)[0]
+
+    def test_sol_and_wrapped_sol_link_from_0_003_sol(self):
+        for lamports, fires in ((2_999_999, False), (3_000_000, True)):
+            self.assertEqual(self.payments([lambda b: sol("S", b, lamports)]) is not None, fires, lamports)
+            wrapped = [lambda b: xfer("S", b, lamports / 10 ** DEC, mint=QUOTE)]
+            self.assertEqual(self.payments(wrapped) is not None, fires, lamports)
+
+    def test_an_account_opened_with_more_than_rent_links(self):
+        # the seller opens the buyer's wrapped SOL account holding 10 SOL more than its rent
+        def opened(b, lamports):
+            ixs = rent("S", b)
+            ixs[0]["parsed"]["info"]["lamports"] = lamports
+            return ixs
+        for lamports, fires in ((2_039_280, False), (10_002_039_280, True)):
+            txs = [create(), sell(110, 4, "S", 5.0, opened("B1", lamports) + opened("B2", lamports)),
+                   buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+            self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None)[0] is not None, fires, lamports)
+
+    def test_closing_the_sellers_wrapped_sol_account_to_the_buyer_links(self):
+        # how wrapped SOL proceeds usually move: the seller closes its wSOL account with the buyer as the destination
+        def close(b, lamports):
+            ix = {"program": "spl-token", "parsed": {"type": "closeAccount", "info": {
+                "account": acct("S", QUOTE, 1), "destination": b, "owner": "S"}}}
+            return ix, lamports
+        for lamports, fires in ((2_039_280, False), (8_000_000_000, True)):
+            closes = [close("B1", lamports), close("B2", lamports)]
+            t = sell(110, 4, "S", 5.0, [c[0] for c in closes], balances={("S", QUOTE, 1): (0.0, None)})
+            keys = t["transaction"]["message"]["accountKeys"]
+            keys += [{"pubkey": "B1", "signer": False}, {"pubkey": "B2", "signer": False}]
+            t["meta"]["preBalances"] = [0] * len(keys)
+            t["meta"]["postBalances"] = [0] * (len(keys) - 2) + [lamports, lamports]
+            txs = [create(), t, buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+            self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None)[0] is not None, fires, lamports)
+
+    def test_a_token_2022_coin_payment_links_and_another_token_does_not(self):
+        for mint, amount, fires in ((MINT, pct(0.1), True), ("Spam" + "1" * 40, 1000.0, False)):
+            balances = {("S", mint, 1): (2 * amount, 0.0), ("B1", mint, 2): (None, amount),
+                        ("B2", mint, 2): (None, amount)}
+            pays = [xfer("S", b, amount, mint=mint, src_n=1, dst_n=2) for b in ("B1", "B2")]
+            txs = token_2022([create(), sell(110, 4, "S", 5.0, pays, balances=balances), buy(110, 5, "B1", 2.0),
+                              buy(111, 0, "B2", 1.5)])
+            found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: None)
+            self.assertEqual(found and (found["rule"], found["handoffs"]), ("paid", 2) if fires else None, mint)
 
     def test_dip_buyers_the_seller_did_not_pay_do_not_fire(self):
         txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "Bot1", 2.0), buy(111, 0, "Bot2", 1.5),
@@ -580,16 +624,34 @@ class BearAndNinu(unittest.TestCase):
             self.assertEqual(self.check("solana_pool_wash_bear.json.gz", lambda w: "Hub", busy), (None, partial))
 
     def test_ninu_sells_that_pay_the_next_buyers_fire(self):
-        # 12 wallets sell and, in the same transactions, open accounts for and send wrapped SOL to fresh wallets that
-        # buy at the next indices
+        # 5 wallets that bought in the opening slot sell in 9 chunks, and each sell transaction sends 0.7-41 SOL of
+        # wrapped SOL to 1 or 2 fresh wallets that buy at the next indices. The other buyers those sells opened an
+        # account for (rent alone) aren't paid, and neither are the later sells by the paid wallets, which only paid
+        # rent.
+        d = load("solana_pool_wash_ninu.json.gz")
+        sells, buys = (22, 35, 48, 51, 59, 63, 67, 70, 80), (23, 36, 37, 49, 52, 53, 60, 64, 65, 68, 71, 72, 81)
+
+        def delta(n):
+            # the signer's (sell) or the one wallet's (buy) change in the coin, from the raw token balances
+            meta, change = d["txs"][n]["meta"], {}
+            for side, sign in (("preTokenBalances", -1), ("postTokenBalances", 1)):
+                for bal in meta[side]:
+                    if bal["mint"] == d["mint"] and d["owner_kinds"].get(bal["owner"]) == "person":
+                        ui = float(bal["uiTokenAmount"]["uiAmount"] or 0)
+                        change[bal["owner"]] = change.get(bal["owner"], 0) + sign * ui
+            (x,) = [v for v in change.values() if abs(v) > 0]
+            return abs(x) / d["supply_ui"]
+
         found, lines = self.check("solana_pool_wash_ninu.json.gz")
         self.assertEqual(lines, [])
-        self.assertEqual((found["rule"], found["sellers"], found["sells"], found["receivers"]), ("paid", 12, 16, 25))
+        self.assertEqual((found["rule"], found["sellers"], found["sells"], found["receivers"]), ("paid", 5, 9, 13))
         self.assertTrue(found["paid_all"] and found["from_sell_tx"])
-        self.assertAlmostEqual(found["handed_share"], 0.958, places=3)
+        self.assertAlmostEqual(found["handed_share"], sum(map(delta, buys)), places=6)
+        self.assertAlmostEqual(found["sold_share"], sum(map(delta, sells)), places=6)
+        self.assertEqual((round(sum(map(delta, buys)), 3), round(sum(map(delta, sells)), 3)), (0.539, 0.870))
         self.assertEqual(spw.flag_text(found),
-                         "Paid handoff: 12 sellers' own transactions paid at least 25 wallets that bought "
-                         "at least 95.8% of supply within 2 slots of their sells of 98.7%, within 43 s of launch.")
+                         "Paid handoff: 5 sellers' own transactions paid at least 13 wallets that bought at least "
+                         "53.9% of supply within 2 slots of their sells of 87.0%, within 37 s of launch.")
 
 
 class ExistingSolanaFixtures(unittest.TestCase):

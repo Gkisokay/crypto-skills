@@ -12,11 +12,12 @@ Token-2022 fee withheld on the way doesn't count.
 
 Distinct transactions ("Paid handoff:", Solana only): the seller sells MIN_SELL of supply or more into the curve or a
 pool, and other people buy from it in their own transactions within SLOTS slots of the sell, summed over the buyers. A
-buy counts when a launch-window transaction the seller signed, at or before the buy, paid that buyer: SOL, any token, or
-the rent of an account the buyer owns. Only transactions touching the coin are read, so a payment sent in one that
-doesn't (a plain SOL send before the buy) isn't seen. The payment is usually inside the sell transaction itself, so it
-costs no reads. A buyer whose first funder is the seller, the creator or the first funder of either counts too, unless
-that funder is busy (BUSY_SIGS signatures or more).
+buy counts when a launch-window transaction the seller signed, at or before the buy, paid that buyer: MIN_LAMPORTS
+(0.003 SOL) or more, sent, wrapped, or in an account opened for or closed to the buyer, or any of the coin or of the
+token the curve or pool trades it against. Opening an account for the buyer (its rent alone) isn't paying it. Only
+transactions touching the coin are read, so a payment sent in one that doesn't (a plain SOL send before the buy) isn't
+seen. The payment is usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is the
+seller, the creator or the first funder of either counts too, unless that funder is busy (BUSY_SIGS signatures or more).
 
 Same thresholds as the EVM check: MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one of MIN_SINGLE or
 more to a wallet sharing a funder with the seller or creator. The data is the launch window solana_check already reads;
@@ -27,6 +28,7 @@ import time
 
 import pool_wash
 import solana_check
+import solana_liquidity
 
 WINDOW_S = 180  # launch_check.LAUNCH_WINDOW_S, the window solana_check reads (passed in as cc there, never imported)
 SLOTS = 2
@@ -35,6 +37,9 @@ READ_CAP = 40
 BUSY_SIGS = 500
 SEED_SHARE = 0.5  # a new program owner taking this much of the coin moved makes a transaction a seeding
 MIN_SELL = 0.01  # share of supply a sell needs before buys near it are looked at
+MIN_LAMPORTS = 3_000_000  # 0.003 SOL, above a token account's rent: opening an account for a wallet isn't paying it
+RENT_LAMPORTS = 2_039_280  # a token account's rent
+WSOL = solana_liquidity.SOL_MINT
 TOKEN_PROGRAMS = ("spl-token", "spl-token-2022")
 TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
 INIT_ACCOUNT = ("initializeAccount", "initializeAccount2", "initializeAccount3")
@@ -145,10 +150,13 @@ def _item(n, tx, row, mint, kinds):
     if prog_out > 0 and gains:
         matched = min(sum(gains.values()), source)
         buys = {w: matched * x / sum(gains.values()) * prog_out / source for w, x in gains.items()}
+    meta = tx.get("meta") or {}
+    quotes = {b.get("mint") for b in (meta.get("preTokenBalances") or []) + (meta.get("postTokenBalances") or [])
+              if _program(kinds, b.get("owner"))}
     opened = bool(buys) or any(_program(kinds, f) and _person(kinds, t) for f, t, _v in moves or [])
     return {"n": n, "slot": tx.get("slot", row.get("slot")), "index": index if isinstance(index, int) else None,
             "time": tx.get("blockTime"), "keys": keys, "signers": signers, "ixs": ixs, "accounts": accounts,
-            "net": net, "moves": moves, "sells": sells, "buys": buys, "opened": opened, "tx": tx}
+            "net": net, "quotes": quotes, "moves": moves, "sells": sells, "buys": buys, "opened": opened, "tx": tx}
 
 
 def _seeds(items, mint, kinds):
@@ -203,8 +211,10 @@ def _at_or_before(a, b):
     return a["index"] <= b["index"]
 
 
-def _pays(it, payer, wallet):
-    """True when this transaction moved SOL, a token or an account's rent from payer to wallet."""
+def _pays(it, payer, wallet, mint):
+    """True when this transaction moved MIN_LAMPORTS of SOL or wrapped SOL, or any of the coin or of a token the curve
+    or a pool holds in it (the quote), from payer to wallet. Opening an account for the wallet pays only when it holds
+    more than rent; closing the payer's account to the wallet pays when the wallet's SOL rose by MIN_LAMPORTS."""
     def owner(account):
         return it["accounts"].get(account, (account, None))[0]
 
@@ -212,19 +222,34 @@ def _pays(it, payer, wallet):
         kind, info = _parsed(ix)
         if ix.get("program") == "system":
             if (kind in ("transfer", "transferWithSeed") and info.get("source") == payer
-                    and info.get("destination") == wallet and int(info.get("lamports") or 0) > 0):
+                    and info.get("destination") == wallet and int(info.get("lamports") or 0) >= MIN_LAMPORTS):
                 return True
             if (kind in ("createAccount", "createAccountWithSeed") and info.get("source") == payer
-                    and wallet in (info.get("newAccount"), owner(info.get("newAccount")))):
+                    and wallet in (info.get("newAccount"), owner(info.get("newAccount")))
+                    and int(info.get("lamports") or 0) >= MIN_LAMPORTS + RENT_LAMPORTS):
                 return True
         elif ix.get("program") in TOKEN_PROGRAMS and kind in TOKEN_MOVES:
             by = {info.get("authority"), info.get("multisigAuthority"), owner(info.get("source"))}
-            if payer in by and owner(info.get("destination")) == wallet and _raw(info) > 0:
+            src, dst = info.get("source"), info.get("destination")
+            moved = info.get("mint") or it["accounts"].get(src, it["accounts"].get(dst, (None, None)))[1]
+            least = {mint: 1, WSOL: MIN_LAMPORTS}.get(moved, 1 if moved in it["quotes"] else None)
+            if payer in by and owner(dst) == wallet and least is not None and _raw(info) >= least:
                 return True
+        elif (ix.get("program") in TOKEN_PROGRAMS and kind == "closeAccount" and info.get("destination") == wallet
+              and payer in (info.get("owner"), info.get("multisigOwner"), owner(info.get("account")))
+              and _sol_gain(it, wallet) >= MIN_LAMPORTS):
+            return True
     return False
 
 
-def _paid(items, seller, buy, wallet):
+def _sol_gain(it, wallet):
+    meta = it["tx"].get("meta") or {}
+    pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
+    gains = [post[n] - pre[n] for n, k in enumerate(it["keys"]) if k == wallet and n < min(len(pre), len(post))]
+    return max(gains, default=0)
+
+
+def _paid(items, seller, buy, wallet, mint):
     """(True, paying transaction, ()) when a transaction the seller signed, at or before the buy, paid the wallet;
     (None, "read" | "order", the n of the transactions that couldn't be read) when one couldn't be read or placed in its
     slot; (False, None, ()) otherwise."""
@@ -238,7 +263,7 @@ def _paid(items, seller, buy, wallet):
         if it["ixs"] is None:
             unsure = unsure or "read"
             unread.add(it["n"])
-        elif _pays(it, seller, wallet):
+        elif _pays(it, seller, wallet, mint):
             if before:
                 return True, it, ()
             unsure = "order"
@@ -338,7 +363,7 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
                 for wallet, amount in b["buys"].items():
                     if wallet == seller or not _person(kinds, wallet) or amount <= 0:
                         continue
-                    paid, how, unread = _paid(items, seller, b, wallet)
+                    paid, how, unread = _paid(items, seller, b, wallet, mint)
                     old = links.get((b["n"], wallet))
                     if old is None or rank[paid] > rank[old["paid"]]:
                         links[(b["n"], wallet)] = {"sell": it, "seller": seller, "sold": sold, "buy": b,

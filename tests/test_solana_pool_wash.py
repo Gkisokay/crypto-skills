@@ -959,6 +959,24 @@ class CheckSolana(unittest.TestCase):
         self.assertNotIn("POOL_WASH_HANDOFF", [c["code"] for c in out["flag_codes"]])
         self.assertNotIn("handed", out["verdict"])
 
+    def test_a_seller_first_transaction_the_rpc_cant_return_is_a_funder_not_found(self):
+        d, seller = self.unpaid_launch()
+        looked_up = []
+        real = solana_check.first_funders
+
+        def call(method, params, **kw):
+            if method == "getSignaturesForAddress":
+                return [{"signature": "first:" + params[0]}]
+            wallet = params[0].split(":", 1)[1]
+            looked_up.append(wallet)
+            return None if wallet == seller else {"transaction": {"message": {"accountKeys": [seller]}}}
+
+        out = self.run_check(d, first_funders=lambda _, ws: real(call, ws))
+        self.assertIn(seller, looked_up)
+        (line,) = self.handoffs(out)
+        self.assertTrue(line.startswith("Paid handoff: at least 1 wallet paid by the seller"), line)
+        self.assertEqual(real(call, [seller]), ([], 1))
+
     def test_couldnt_check_lines_never_give_a_main_risk(self):
         from unittest import mock
         lines = [spw.CANT, spw.CANT_PAID, spw.NO_FUNDER_SAME, spw.NOT_FOUND_BUYERS]

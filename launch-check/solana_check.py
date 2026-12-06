@@ -549,6 +549,8 @@ def first_funders(call, wallets):
         if len(page) >= 1000:
             return None
         tx = call("getTransaction", [page[-1]["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
+        if not ((tx or {}).get("transaction") or {}).get("message", {}).get("accountKeys"):
+            return None  # an RPC without full history returns null for old transactions
         payer = fee_payer(tx)
         return (payer, w) if payer != w else ("", w)
     with ThreadPoolExecutor(WORKERS) as ex:

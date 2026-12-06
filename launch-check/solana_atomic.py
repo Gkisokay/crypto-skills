@@ -134,8 +134,8 @@ def detect(rows, txs, mint, kinds, total, pools=()):
         return None
     # a bundle's tip sits in its last transaction, so untipped ones after the last tip aren't evidence of it
     run = run[:tips[-1] + 1]
-    # a bundle pays one tip: buys tipped by different signers are separate bundles (snipers), not the create's
-    if len({solana_check.fee_payer(tx) for tx in run if tipped(tx) and run_buys([tx], mint, kinds)}) > 1:
+    # a bundle pays one tip: tips from different signers are separate bundles (snipers), not the create's
+    if len({solana_check.fee_payer(run[k]) for k in tips}) > 1:
         return None
     creator = solana_check.fee_payer(run[0])
     kept = run_buys(run, mint, kinds)

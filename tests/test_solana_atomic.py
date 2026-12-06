@@ -150,6 +150,16 @@ class Rule(unittest.TestCase):
         txs = [create(0.0), buy(A, 0.02, 1.0, tip=True), buy(B, 0.02, 0.98, tip=True), buy(C, 0.02, 0.96, tip=True)]
         self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2, 3]), txs, MINT, KINDS, TOTAL))
 
+    def test_a_tipped_create_without_a_buy_is_a_second_tipper(self):
+        # the creator tips a create it buys nothing in; B and C buy untipped; A tips its own buy at +3
+        txs = [create(0.0, tip=True), buy(B, 0.02, 1.0), buy(C, 0.02, 0.98), buy(A, 0.02, 0.96, tip=True)]
+        self.assertIsNone(sa.detect(rows_for(txs, range(4)), txs, MINT, KINDS, TOTAL))
+
+    def test_a_tipped_sell_by_another_signer_is_a_second_tipper(self):
+        sell = tx([(D, "BuyerDAta", ui(0.001), 0.0), (CURVE, "CurveAta", ui(0.98), ui(0.981))], tip=True, payer=D)
+        txs = [create(0.0), buy(A, 0.02, 1.0), sell, buy(B, 0.02, 0.981), buy(C, 0.02, 0.961, tip=True)]
+        self.assertIsNone(sa.detect(rows_for(txs, range(5)), txs, MINT, KINDS, TOTAL))
+
     def test_one_signer_tipping_twice_is_still_one_tipper(self):
         txs = [create(0.0), buy(A, 0.02, 1.0, tip=True), buy(B, 0.02, 0.98), buy(C, 0.02, 0.96),
                buy(A, 0.02, 0.94, acct="AtaA2", tip=True)]

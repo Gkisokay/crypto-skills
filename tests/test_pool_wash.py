@@ -179,11 +179,15 @@ class Rules(unittest.TestCase):
         self.assertEqual(run(d, seed_tx=h), (None, None))
 
     def test_a_later_sell_by_whoever_seeded_the_pool_still_counts(self):
-        d = self.world([0.015, 0.016])
-        seed, logs = self.sell(0, self.CREATOR, self.POOL, int(0.6 * self.SUPPLY), 0, block=self.T0 - 1)
-        d["logs"] = logs[:1] + d["logs"]
+        # the creator seeds the pool inside the window, then sells with a handoff in a later transaction of its own
+        d = self.world([0.015])
+        seed, logs = self.sell(0, self.CREATOR, self.POOL, int(0.6 * self.SUPPLY), 0, block=self.T0)
+        later, sold = self.sell(2, self.CREATOR, "0x" + "82" * 20, int(0.017 * self.SUPPLY), int(0.016 * self.SUPPLY))
+        d["logs"] = logs[:1] + d["logs"] + sold
+        d["tx"][later], d["codes"][self.CREATOR], d["codes"]["0x" + "82" * 20] = {"from": self.CREATOR}, "0x", "0x"
         self.assertEqual(pw.first_pool_tx(d["logs"], d["targets"]), seed)
-        self.assertEqual(run(d, seed_tx=seed)[0]["pairs"], 2)
+        found, cant = run(d, seed_tx=seed)
+        self.assertEqual((found["pairs"], found["wallets"], cant), (2, ["0x" + "81" * 20, "0x" + "82" * 20], None))
 
     def test_after_the_window_is_not_counted(self):
         d = self.world([0.02])

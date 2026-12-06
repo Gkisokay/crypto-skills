@@ -680,6 +680,13 @@ class DistinctTransactions(unittest.TestCase):
         self.assertEqual(head, "Main risk: a wallet sold into the pool while wallets it paid or shares a funder with "
                                "bought within 2 slots")
 
+    def test_the_verdict_and_couldnt_check_lines_say_the_rules_slot_count(self):
+        (rule,) = [r for r in verdict.RULES if r.pattern.pattern == r"^paid handoff:"]
+        within = f"within {spw.SLOTS} slots"
+        self.assertTrue(rule.verdict.endswith(within))
+        for line in (spw.NO_FUNDER, spw.NOT_FOUND_BUYERS):
+            self.assertIn(f"{within} of a sell", line)
+
     def test_buyer_funder_lookups_out_of_budget_say_so_as_paid_handoff(self):
         txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 1.6), buy(111, 0, "B2", 1.5)]
         found, lines = run(txs, ("S", "B1", "B2"), funder=lambda w: None, read_cap=1)

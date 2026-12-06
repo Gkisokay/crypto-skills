@@ -53,9 +53,9 @@ NO_OPEN = pool_wash.NO_OPEN
 NOT_FOUND = pool_wash.NOT_FOUND
 NO_FUNDER_SAME = ("Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the same "
                   "transaction, but who funded that wallet wasn't checked.")
-NO_FUNDER = ("Paid handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but who "
+NO_FUNDER = (f"Paid handoff: other wallets bought 2% of supply or more within {SLOTS} slots of a sell, but who "
              "funded them wasn't checked.")
-NOT_FOUND_BUYERS = ("Paid handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but who "
+NOT_FOUND_BUYERS = (f"Paid handoff: other wallets bought 2% of supply or more within {SLOTS} slots of a sell, but who "
                     "funded them couldn't be found, so it wasn't checked.")
 
 

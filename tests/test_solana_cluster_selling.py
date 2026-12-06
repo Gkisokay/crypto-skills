@@ -1,0 +1,381 @@
+"""CREATOR_CLUSTER_SELLING on Solana.
+
+No live Solana positive has been found yet (Dec 6 2026: the $LAUNCH, FOOD and NINU creators paid none of their launch
+buyers), so the positives are synthetic jsonParsed transactions; those three launches and the BRO and SPIN fixtures
+are the real negatives.
+"""
+import hashlib
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
+import cluster_selling as cs  # noqa: E402
+import launch_check as cc  # noqa: E402
+import solana_check as sc  # noqa: E402
+import solana_cluster_selling as scs  # noqa: E402
+import verdict  # noqa: E402
+
+FIX = Path(__file__).parent / "fixtures"
+MINT = sc.b58encode(hashlib.sha256(b"mint").digest())
+TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+PUMP_PROGRAM = sc.PUMP
+CURVE = sc.pda([b"bonding-curve", sc.b58decode(MINT)], PUMP_PROGRAM)
+T0 = 1_800_000_000
+SLOT0 = 400_000_000
+SUPPLY = 1_000_000_000.0
+NOW = T0 + 3 * 86400
+URL = "https://mainnet.helius-rpc.com/?api-key=x"
+
+
+def person(name):
+    """A deterministic on-curve address."""
+    n = 0
+    while True:
+        raw = hashlib.sha256(f"{name}:{n}".encode()).digest()
+        if sc.on_curve(raw):
+            return sc.b58encode(raw)
+        n += 1
+
+
+def ata(wallet):
+    return sc.pda([sc.b58decode(wallet), sc.b58decode(TOKEN), sc.b58decode(MINT)], scs.ATA_PROGRAM)
+
+
+CREATOR, FUNDER = person("creator"), person("funder")
+KIDS = [person(f"kid{i}") for i in range(4)]
+
+
+class Chain:
+    """A tiny ledger: transactions in order, each a jsonParsed object with the addresses it touches."""
+
+    def __init__(self):
+        self.txs = []
+        self.holdings = {}
+        self.owners = {}  # address -> account owner for getMultipleAccounts; default System
+
+    def _tx(self, ts, slot, signer, instructions, keys=(), balances=None):
+        n = len(self.txs)
+        sig = f"sig{n}"
+        pre, post = [], []
+        for owner, account, before, after in balances or []:
+            pre.append({"mint": MINT, "owner": owner, "uiTokenAmount": {"uiAmount": before}})
+            post.append({"mint": MINT, "owner": owner, "uiTokenAmount": {"uiAmount": after}})
+        tx = {"slot": slot, "transactionIndex": n, "blockTime": ts,
+              "transaction": {"signatures": [sig], "message": {
+                  "accountKeys": [{"pubkey": signer, "signer": True}] + [{"pubkey": k, "signer": False} for k in keys],
+                  "instructions": instructions}},
+              "meta": {"err": None, "innerInstructions": [], "preTokenBalances": pre, "postTokenBalances": post}}
+        tx["_touch"] = {signer, *keys} | {b[1] for b in balances or []}
+        self.txs.append(tx)
+        return tx
+
+    def pay(self, ts, src, dst, lamports, extra_program=None):
+        ins = [{"programId": sc.SYSTEM, "program": "system",
+                "parsed": {"type": "transfer", "info": {"source": src, "destination": dst, "lamports": lamports}}}]
+        if extra_program:
+            ins.append({"programId": extra_program, "data": "x"})
+        return self._tx(ts, SLOT0 + ts - T0, src, ins, keys=[dst])
+
+    def trade(self, ts, wallet, amount, pool=CURVE, slot=None):
+        """amount > 0 buys from the pool, < 0 sells into it."""
+        held = self.holdings.get(wallet, 0.0)
+        pool_held = self.holdings.get(pool, SUPPLY)
+        self.holdings[wallet] = held + amount
+        self.holdings[pool] = pool_held - amount
+        return self._tx(ts, slot if slot is not None else SLOT0 + ts - T0, wallet,
+                        [{"programId": PUMP_PROGRAM, "data": "x"}],
+                        balances=[(wallet, ata(wallet), held, held + amount),
+                                  (pool, "pool-vault", pool_held, pool_held - amount)])
+
+    def send_coin(self, ts, src, dst, amount):
+        a, b = self.holdings.get(src, 0.0), self.holdings.get(dst, 0.0)
+        self.holdings[src], self.holdings[dst] = a - amount, b + amount
+        return self._tx(ts, SLOT0 + ts - T0, src, [{"programId": TOKEN, "data": "x"}],
+                        balances=[(src, ata(src), a, a - amount), (dst, ata(dst), b, b + amount)])
+
+    def of(self, address, lo=None, hi=None):
+        return [t for t in self.txs if address in t["_touch"]
+                and (lo is None or t["blockTime"] >= lo) and (hi is None or t["blockTime"] <= hi)]
+
+
+class FakeCall:
+    def __init__(self, chain):
+        self.chain = chain
+        self.counts = {}
+
+    def __call__(self, method, params):
+        self.counts[method] = self.counts.get(method, 0) + 1
+        if method == "getTransactionsForAddress":
+            address, opts = params
+            span = (opts.get("filters") or {}).get("blockTime") or {}
+            txs = self.chain.of(address, span.get("gte"), span.get("lte"))
+            start = int(opts.get("paginationToken") or 0)
+            page = txs[start:start + opts["limit"]]
+            token = str(start + opts["limit"]) if start + opts["limit"] < len(txs) else None
+            if opts["transactionDetails"] == "signatures":
+                page = [{"signature": t["transaction"]["signatures"][0], "slot": t["slot"],
+                         "blockTime": t["blockTime"], "err": None} for t in page]
+            return {"data": page, "paginationToken": token}
+        if method == "getSignaturesForAddress":
+            return [{"signature": t["transaction"]["signatures"][0], "err": None}
+                    for t in reversed(self.chain.of(params[0]))][:params[1]["limit"]]
+        if method == "getTransaction":
+            return next(t for t in self.chain.txs if t["transaction"]["signatures"][0] == params[0])
+        if method == "getMultipleAccounts":
+            return {"value": [{"owner": self.chain.owners.get(w, sc.SYSTEM)} for w in params[0]]}
+        if method == "getTokenAccountsByOwner":
+            amount = self.chain.holdings.get(params[0], 0.0)
+            return {"value": [{"account": {"data": {"parsed": {"info": {"tokenAmount": {"uiAmount": amount}}}}}}]}
+        raise AssertionError(method)
+
+
+def farm(chain, payer=FUNDER, lamports=40_000_000, extra_program=None):
+    """The funder pays the creator first, then pays four kids 200 s before launch; each buys 3% at launch, two sell
+    1% each a day later."""
+    chain.pay(T0 - 86400 * 5, payer if payer != CREATOR else FUNDER, CREATOR, 1_000_000_000)
+    for kid in KIDS:
+        chain.pay(T0 - 200, payer, kid, lamports, extra_program)
+    for kid in KIDS:
+        chain.trade(T0, kid, 30_000_000.0)
+    for kid in KIDS[:2]:
+        chain.trade(T0 + 86400, kid, -10_000_000.0)
+
+
+def report(early=()):
+    return {"creator": CREATOR, "launch": {"ts": T0, "block": SLOT0, "early_buyer_wallets": sorted(early)},
+            "extra_flags": [], "notes": []}
+
+
+def run(chain, r=None, **kwargs):
+    r = r or report()
+    call = FakeCall(chain)
+    result = scs.add_solana_cluster_selling(call, kwargs.pop("url", URL), r, MINT, TOKEN, SUPPLY, now=NOW, **kwargs)
+    return r, result, call
+
+
+class SyntheticLaunches(unittest.TestCase):
+    def test_a_funder_farm_that_bought_and_sold_fires(self):
+        chain = Chain()
+        farm(chain)
+        r, result, _ = run(chain)
+        self.assertTrue(result["fires"], result)
+        self.assertEqual((result["funded"], result["wallets"], result["market_wallets"]), (4, 4, 4))
+        self.assertAlmostEqual(result["net"], 0.10)
+        self.assertAlmostEqual(result["held"], 0.10)
+        self.assertEqual(r["extra_flags"], [
+            "Creator-linked wallets: 4 linked wallets (paid by the creator or its funder before they first got the "
+            "coin) took 10.0% of supply net of their sells and sold 17% of their take within 24 h of launch; they "
+            "hold 10.0% now. No sells in the last 24 h; last sell 48 h ago. This looks like one operator spreading "
+            "supply over several wallets."])
+        self.assertEqual(verdict.flag_codes(r["extra_flags"])[0]["code"], "CREATOR_CLUSTER_SELLING")
+        self.assertEqual(result["cant_check"], [])
+        self.assertLessEqual(result["credits"], scs.CREDIT_CAP)
+
+    def test_the_creator_paying_the_farm_fires_too(self):
+        chain = Chain()
+        farm(chain, payer=CREATOR)
+        _r, result, _ = run(chain)
+        self.assertTrue(result["fires"])
+
+    def test_rent_sized_sends_arent_funding(self):
+        chain = Chain()
+        farm(chain, lamports=2_039_280)
+        _r, result, call = run(chain)
+        self.assertEqual((result["funded"], result["fires"]), (0, False))
+        self.assertNotIn("getSignaturesForAddress", call.counts)
+
+    def test_sol_moved_inside_a_program_call_isnt_funding(self):
+        # pump.fun creator rewards, fees, tips inside swaps and migrations all ride on another program's call
+        chain = Chain()
+        farm(chain, extra_program=PUMP_PROGRAM)
+        _r, result, _ = run(chain)
+        self.assertEqual((result["funded"], result["fires"]), (0, False))
+
+    def test_program_owned_and_off_curve_recipients_arent_people(self):
+        chain = Chain()
+        farm(chain)
+        chain.owners[KIDS[0]] = PUMP_PROGRAM
+        off = sc.pda([b"vault"], PUMP_PROGRAM)
+        chain.pay(T0 - 100, FUNDER, off, 40_000_000)
+        _r, result, _ = run(chain)
+        self.assertEqual(result["funded"], 3)
+
+    def test_two_wallets_dont_fire(self):
+        chain = Chain()
+        farm(chain)
+        for kid in KIDS[2:]:
+            chain.owners[kid] = PUMP_PROGRAM
+        _r, result, _ = run(chain)
+        self.assertEqual((result["market_wallets"], result["fires"]), (2, False))
+
+    def test_a_wallet_paid_after_it_first_got_the_coin_isnt_linked(self):
+        chain = Chain()
+        chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        for kid in KIDS:
+            chain.trade(T0, kid, 30_000_000.0)
+        for kid in KIDS:
+            chain.pay(T0 + 600, FUNDER, kid, 40_000_000)
+        r, result, _ = run(chain)
+        self.assertEqual((result["paid_after"], result["wallets"], result["fires"]), (4, 0, False))
+        self.assertIn("got the coin before the creator's side paid them", " ".join(result["notes"]))
+
+    def test_coin_got_directly_isnt_a_buy(self):
+        chain = Chain()
+        chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        chain.trade(T0, CREATOR, 200_000_000.0)
+        for kid in KIDS:
+            chain.pay(T0 - 200, FUNDER, kid, 40_000_000)
+            chain.send_coin(T0 + 10, CREATOR, kid, 30_000_000.0)
+        _r, result, _ = run(chain)
+        self.assertEqual((result["market_wallets"], result["fires"]), (0, False))
+        self.assertAlmostEqual(result["held_direct"], 0.12)
+
+    def test_sends_outside_the_window_dont_count(self):
+        chain = Chain()
+        farm(chain)
+        early = Chain()
+        early.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        for kid in KIDS:
+            early.pay(T0 - cs.WINDOW_BEFORE_S - 60, FUNDER, kid, 40_000_000)
+        early.txs += [t for t in chain.txs if t["blockTime"] >= T0]
+        early.holdings = chain.holdings
+        _r, result, _ = run(early)
+        self.assertEqual(result["funded"], 0)
+
+    def test_a_busy_root_counts_only_its_window(self):
+        # the funder was busy long ago (a serial deployer is busy for life) but quiet inside the window: still traced
+        chain = Chain()
+        for i in range(scs.MAX_ROOT_WINDOW_TXS + 50):
+            chain.pay(T0 - 30 * 86400 + i, FUNDER, person(f"old{i}"), 40_000_000)
+        farm(chain)
+        _r, result, _ = run(chain)
+        self.assertTrue(result["fires"])
+
+    def test_a_root_busy_inside_the_window_isnt_traced(self):
+        chain = Chain()
+        farm(chain)
+        for i in range(scs.MAX_ROOT_WINDOW_TXS):
+            chain.pay(T0 - 3600 + i, FUNDER, person(f"busy{i}"), 1_000)
+        _r, result, call = run(chain)
+        self.assertFalse(result["fires"])
+        self.assertIn("the funder has 504 transactions between 48 h before launch and 24 h after (over 500), so its "
+                      "sends weren't traced.", " ".join(result["notes"]))
+        self.assertLessEqual(result["credits"], 60)
+
+    def test_spent_credits_are_a_cant_check_line_not_silence(self):
+        chain = Chain()
+        farm(chain)
+        with mock.patch.object(scs, "CREDIT_CAP", 45):
+            _r, result, _ = run(chain)
+        self.assertTrue(result["capped"])
+        self.assertTrue(any("credit Helius budget for this check ran out" in x for x in result["cant_check"]),
+                        result["cant_check"])
+        self.assertLessEqual(result["credits"], 45)
+
+    def test_a_drip_seller_is_cut_short_with_a_note(self):
+        chain = Chain()
+        farm(chain)
+        for i in range(scs.MAX_WALLET_PAGES * scs.PAGE + 5):
+            chain.trade(T0 + 2 * 86400 + i, KIDS[0], -1.0)
+        _r, result, _ = run(chain)
+        self.assertTrue(result["fires"])
+        self.assertIn("1 linked wallet had more than 300 coin transactions", " ".join(result["notes"]))
+
+    def test_a_deadline_is_a_cant_check_line(self):
+        chain = Chain()
+        farm(chain)
+        ticks = iter(range(0, 10_000, 100))
+        _r, result, _ = run(chain, clock=lambda: next(ticks))
+        self.assertIn(scs.OUT_OF_TIME, result["cant_check"])
+
+    def test_an_rpc_error_is_a_cant_check_line(self):
+        chain = Chain()
+        farm(chain)
+
+        class Broken(FakeCall):
+            def __call__(self, method, params):
+                if method == "getMultipleAccounts":
+                    raise RuntimeError("boom")
+                return super().__call__(method, params)
+
+        r = report()
+        result = scs.add_solana_cluster_selling(Broken(chain), URL, r, MINT, TOKEN, SUPPLY, now=NOW)
+        self.assertIn("Creator-linked wallets: couldn't finish the creator/funder trace (RuntimeError).",
+                      result["cant_check"])
+
+    def test_no_helius_no_creator_or_no_launch_say_so(self):
+        chain = Chain()
+        _r, result, call = run(chain, url="https://api.mainnet-beta.solana.com")
+        self.assertEqual((result["cant_check"], call.counts), ([scs.NO_HELIUS], {}))
+        r = report()
+        r["creator"] = None
+        _r, result, _ = run(chain, r=r)
+        self.assertEqual(result["cant_check"], [cs.NO_ROOT])
+        r = report()
+        r["launch"] = {}
+        _r, result, _ = run(chain, r=r)
+        self.assertEqual(result["cant_check"], [cs.NO_LAUNCH])
+
+    def test_an_unknown_funder_is_a_note(self):
+        chain = Chain()
+        chain.trade(T0 - 86400, CREATOR, 1.0)  # its first transaction is its own
+        for kid in KIDS:
+            chain.pay(T0 - 200, CREATOR, kid, 40_000_000)
+            chain.trade(T0, kid, 30_000_000.0)
+        _r, result, _ = run(chain)
+        self.assertIn("Creator-linked wallets: the creator's funder is unknown, so only the creator was traced.",
+                      result["notes"])
+        self.assertTrue(result["fires"])
+
+    def test_trades_are_counted_by_owner(self):
+        chain = Chain()
+        wallet = KIDS[0]
+        tx = chain.trade(T0, wallet, 5.0)
+        tx["meta"]["preTokenBalances"].append({"mint": MINT, "owner": wallet, "uiTokenAmount": {"uiAmount": 0.0}})
+        tx["meta"]["postTokenBalances"].append({"mint": MINT, "owner": wallet, "uiTokenAmount": {"uiAmount": 2.0}})
+        row, first = scs.wallet_trades([tx], wallet, MINT, T0)
+        self.assertEqual((row[0], row[1], first), (1, 7.0, (tx["slot"], 0)))
+
+
+class RecordedNegatives(unittest.TestCase):
+    def test_launch_food_and_ninu_creators_paid_no_launch_buyer(self):
+        d = json.loads((FIX / "solana_cluster_selling_negatives.json").read_text())
+        for name, coin in d.items():
+            with self.subTest(name=name):
+                sends = [{"to": to, "value": value, "ts": ts, "block": (slot, 0)}
+                         for to, value, ts, slot in coin["sends"]]
+                lo, hi = coin["t0"] - cs.WINDOW_BEFORE_S, coin["t0"] + cs.WINDOW_AFTER_S
+                funded = cs.funded_recipients(sends, lo, hi, {coin["creator"]}, scs.MIN_LAMPORTS)
+                self.assertFalse(set(funded) & set(coin["buyers"]))
+                trades = cs.TradeStats(set(), 0)
+                found = cs.assess(funded, trades, {}, coin["supply"], set(coin["buyers"]))
+                self.assertEqual((found["wallets"], found["fires"]), (0, False))
+
+    def test_bro_and_spin_stay_silent(self):
+        for name in ("solana_bro.json", "solana_spin.json"):
+            with self.subTest(name=name):
+                d = json.loads((FIX / name).read_text())
+                kinds = {w: k for w, k in d["owner_kinds"].items()}
+                txs = d["txs"]
+                creator = sc.fee_payer(txs[0])
+                t0 = txs[0]["blockTime"]
+                launch_total = sc.launch_supply(d["supply_ui"], txs, d["mint"], kinds)
+                bought, _, _, _, _, _ = sc.early_flows(txs, d["mint"], kinds, t0)
+                early = {w for w, x in bought.items() if x > 0}
+                sends = [row for row in scs.plain_sends(txs, creator)]
+                funded = cs.funded_recipients(sends, t0 - cs.WINDOW_BEFORE_S, t0 + cs.WINDOW_AFTER_S, {creator},
+                                              scs.MIN_LAMPORTS)
+                rows, first = {}, {}
+                for w in funded:
+                    rows[w], first[w] = scs.wallet_trades(txs, w, d["mint"], t0)
+                trades = cs.TradeStats(set(), 0)
+                trades.rows, trades.first_receive = rows, {w: f for w, f in first.items() if f}
+                found = cs.assess(funded, trades, {}, launch_total, early)
+                self.assertFalse(found["fires"])
+
+
+if __name__ == "__main__":
+    unittest.main()

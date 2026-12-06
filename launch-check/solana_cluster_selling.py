@@ -1,0 +1,275 @@
+"""CREATOR_CLUSTER_SELLING on Solana: wallets the creator or its funder paid SOL around launch that bought, hold or
+sold the coin. Same rule and wording as the EVM check (cluster_selling.assess and flag_text); only the data differs.
+
+Trace: the creator and its funder (the payer of the creator's first transaction). A root with more than
+MAX_ROOT_WINDOW_TXS transactions inside the window is not traced: serial deployers are busy for life, so the cap counts
+the window, not the wallet's whole history. A send counts when it is a System-program transfer of MIN_LAMPORTS or more
+from the root, in a transaction that calls nothing but the System, Compute Budget and Memo programs (so pump.fun
+creator rewards, fees, tips inside swaps and migrations drop out), to an on-curve wallet that is empty or
+System-owned. Each paid wallet's trades come from the history of its associated token account for the mint, counted by
+owner: a buy is the wallet gaining coin while an off-curve owner (a curve, pool or route) loses it; a sell is the
+reverse. Every read is charged against a CREDIT_CAP-credit Helius budget; when it runs out the check says so.
+"""
+import time
+
+import cluster_selling
+from cluster_selling import LABEL
+import solana_check
+
+MIN_LAMPORTS = 3_000_000  # 0.003 SOL, above a token account's rent (0.00203928 SOL): account-opening payments drop out
+MAX_ROOT_WINDOW_TXS = 500
+CREDIT_CAP = 600
+TRACE_SECONDS = 120
+SINGLE_READS_MAX = 10  # a token account with this many transactions or fewer is read one transaction at a time
+MAX_WALLET_PAGES = 3   # 100 transactions a page: a drip seller's later sells are cut short
+PAGE = 100
+CREDITS = {"getTransactionsForAddress": 10, "getProgramAccounts": 10}  # everything else costs 1
+ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+PLAIN_PROGRAMS = {
+    solana_check.SYSTEM,
+    "ComputeBudget111111111111111111111111111111",
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+}
+NO_HELIUS = f"{LABEL}: couldn't check: tracing the creator's sends on Solana needs a Helius RPC."
+OUT_OF_CREDITS = (f"{LABEL}: couldn't finish: the {CREDIT_CAP}-credit Helius budget for this check ran out, so the "
+                  "linked count is a floor.")
+OUT_OF_TIME = f"{LABEL}: couldn't finish the creator/funder trace (time ran out), so the linked count is a floor."
+
+
+class OutOfCredits(RuntimeError):
+    pass
+
+
+class Budget:
+    def __init__(self, call, cap, deadline, clock):
+        self._call, self.cap, self.deadline, self.clock = call, cap, deadline, clock
+        self.credits = self.calls = 0
+
+    def __call__(self, method, params):
+        cost = CREDITS.get(method, 1)
+        if self.credits + cost > self.cap:
+            raise OutOfCredits(method)
+        if self.clock() >= self.deadline:
+            raise TimeoutError(method)
+        self.credits += cost
+        self.calls += 1
+        return self._call(method, params)
+
+
+def _instructions(tx):
+    out = list(((tx.get("transaction") or {}).get("message") or {}).get("instructions") or [])
+    for inner in (tx.get("meta") or {}).get("innerInstructions") or []:
+        out.extend(inner.get("instructions") or [])
+    return [i for i in out if isinstance(i, dict)]
+
+
+def _key(tx):
+    return (tx.get("slot") or 0, tx.get("transactionIndex") or 0)
+
+
+def _is_program(address):
+    try:
+        return not solana_check.on_curve(solana_check.b58decode(address))
+    except ValueError:
+        return False
+
+
+def plain_sends(txs, root):
+    """SOL the root sent in plain transfer transactions: rows of to, value (lamports), ts and block ((slot, index))."""
+    rows = []
+    for tx in txs:
+        instructions = _instructions(tx)
+        if any(i.get("programId") not in PLAIN_PROGRAMS for i in instructions):
+            continue
+        for i in instructions:
+            parsed = i.get("parsed") if isinstance(i.get("parsed"), dict) else {}
+            info = parsed.get("info") or {}
+            if (i.get("programId") == solana_check.SYSTEM and parsed.get("type") in ("transfer", "transferWithSeed")
+                    and info.get("source") == root and info.get("destination")):
+                rows.append({"to": info["destination"], "value": int(info.get("lamports") or 0),
+                             "ts": tx.get("blockTime") or 0, "block": _key(tx)})
+    return rows
+
+
+def wallet_trades(txs, wallet, mint, recent_from_ts):
+    """The wallet's row for cluster_selling.assess ([buys, bought, sells, sold, sells and sold since recent_from_ts,
+    last sell time]) and the (slot, index) it first got the coin, from transactions touching its token account."""
+    row, first = [0, 0.0, 0, 0.0, 0, 0.0, None], None
+    for tx in sorted(txs, key=_key):
+        d = solana_check.owner_deltas(tx, mint)
+        x = d.get(wallet, 0.0)
+        if not x:
+            continue
+        pools = [v for o, v in d.items() if o != wallet and _is_program(o)]
+        ts = tx.get("blockTime") or 0
+        if x > 0:
+            first = first or _key(tx)
+            if any(v < 0 for v in pools):
+                row[0] += 1
+                row[1] += x
+        elif any(v > 0 for v in pools):
+            row[2] += 1
+            row[3] += -x
+            if ts >= recent_from_ts:
+                row[4] += 1
+                row[5] += -x
+            row[6] = ts if row[6] is None else max(row[6], ts)
+    return row, first
+
+
+def _first_funder(call, creator):
+    page = call("getTransactionsForAddress", [creator, {
+        "transactionDetails": "full", "sortOrder": "asc", "limit": 1, "encoding": "jsonParsed",
+        "maxSupportedTransactionVersion": 1, "filters": {"status": "succeeded"}}]) or {}
+    data = page.get("data") or []
+    if not data:
+        return None
+    for i in _instructions(data[0]):
+        info = (i.get("parsed") or {}).get("info") or {} if isinstance(i.get("parsed"), dict) else {}
+        if i.get("programId") == solana_check.SYSTEM and info.get("destination") == creator and info.get("source"):
+            return info["source"] if info["source"] != creator else None
+    payer = solana_check.fee_payer(data[0])
+    return payer if payer != creator else None
+
+
+def _window_txs(call, root, lo, hi):
+    """The root's transactions between lo and hi, or None when there are more than MAX_ROOT_WINDOW_TXS."""
+    filters = {"blockTime": {"gte": lo, "lte": hi}, "status": "succeeded"}
+    sigs = call("getTransactionsForAddress", [root, {"transactionDetails": "signatures", "sortOrder": "asc",
+                                                     "limit": 1000, "filters": filters}]) or {}
+    count = len(sigs.get("data") or [])
+    if count > MAX_ROOT_WINDOW_TXS:
+        return None, count
+    out, token = [], None
+    for _ in range(-(-count // PAGE)):
+        opts = {"transactionDetails": "full", "sortOrder": "asc", "limit": PAGE, "encoding": "jsonParsed",
+                "maxSupportedTransactionVersion": 1, "filters": filters}
+        if token:
+            opts["paginationToken"] = token
+        page = call("getTransactionsForAddress", [root, opts]) or {}
+        out += page.get("data") or []
+        token = page.get("paginationToken")
+        if not token:
+            break
+    return out, count
+
+
+def _token_account_txs(call, account):
+    """Transactions touching a token account, oldest first, and whether the read was cut short."""
+    sigs = [s for s in call("getSignaturesForAddress", [account, {"limit": 1000}]) or [] if not s.get("err")]
+    if not sigs:
+        return [], False
+    opts = {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}
+    if len(sigs) <= SINGLE_READS_MAX:
+        return [tx for tx in (call("getTransaction", [s["signature"], opts]) for s in reversed(sigs)) if tx], False
+    out, token = [], None
+    for _ in range(MAX_WALLET_PAGES):
+        page_opts = dict(opts, transactionDetails="full", sortOrder="asc", limit=PAGE,
+                         filters={"status": "succeeded"})
+        if token:
+            page_opts["paginationToken"] = token
+        page = call("getTransactionsForAddress", [account, page_opts]) or {}
+        out += page.get("data") or []
+        token = page.get("paginationToken")
+        if not token:
+            return out, False
+    return out, True
+
+
+def _count(n, noun):
+    return f"{n:,} {noun}{'' if n == 1 else 's'}"
+
+
+def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=None, clock=time.monotonic):
+    """Trace, assess and (when it fires) add the flag to r["extra_flags"]. Returns r["cluster_selling"]; a failure or
+    a spent budget is a cant_check line, never silence."""
+    started = clock()
+    now = time.time() if now is None else now
+    result = {"funded": 0, "fires": False, "calls": 0, "credits": 0, "seconds": 0.0, "capped": False, "notes": [],
+              "cant_check": []}
+    r["cluster_selling"] = result
+    launch = r.get("launch") or {}
+    creator = r.get("creator")
+    if not creator:
+        result["cant_check"].append(cluster_selling.NO_ROOT)
+        return result
+    if launch.get("ts") is None:
+        result["cant_check"].append(cluster_selling.NO_LAUNCH)
+        return result
+    if "helius" not in (url or "").lower():
+        result["cant_check"].append(NO_HELIUS)
+        return result
+    budget = Budget(call, CREDIT_CAP, started + TRACE_SECONDS, clock)
+    t0 = launch["ts"]
+    lo, hi = t0 - cluster_selling.WINDOW_BEFORE_S, t0 + cluster_selling.WINDOW_AFTER_S
+    early = set(launch.get("early_buyer_wallets") or [])
+    people, rows, first, balances = {}, {}, {}, {}
+    cut_short = 0
+    try:
+        funder = _first_funder(budget, creator)
+        if funder and _is_program(funder):
+            funder = None
+        if not funder:
+            result["notes"].append(f"{LABEL}: the creator's funder is unknown, so only the creator was traced.")
+        sent, traced = [], 0
+        for root, who in ((funder, "funder"), (creator, "creator")):
+            if not root:
+                continue
+            txs, count = _window_txs(budget, root, lo, hi)
+            if txs is None:
+                more = "+" if count >= 1000 else ""
+                result["notes"].append(f"{LABEL}: the {who} has {count:,}{more} transactions between 48 h before "
+                                       f"launch and 24 h after (over {MAX_ROOT_WINDOW_TXS}), so its sends weren't "
+                                       "traced.")
+                continue
+            sent += plain_sends(txs, root)
+            traced += 1
+        if not traced:
+            result["cant_check"].append(cluster_selling.NO_ROOT)
+        roots = {creator} | ({funder} if funder else set())
+        paid = {w: b for w, b in cluster_selling.funded_recipients(sent, lo, hi, roots, MIN_LAMPORTS).items()
+                if w != mint and not _is_program(w)}
+        kinds = solana_check.account_kinds(budget, sorted(paid))
+        people = {w: b for w, b in paid.items() if kinds.get(w) == "person"}
+        result["funded"] = len(people)
+        mint_ata = solana_check.b58decode(mint)
+        program = solana_check.b58decode(token_program or "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+        for wallet in sorted(people, key=lambda w: people[w]):
+            ata = solana_check.pda([solana_check.b58decode(wallet), program, mint_ata], ATA_PROGRAM)
+            txs, capped = _token_account_txs(budget, ata)
+            if not txs:
+                continue
+            rows[wallet], got = wallet_trades(txs, wallet, mint, now - 86400)
+            if got is not None:
+                first[wallet] = got
+            cut_short += capped
+            balances[wallet] = solana_check.holding(budget, wallet, mint)
+    except OutOfCredits:
+        result["capped"] = True
+        result["cant_check"].append(OUT_OF_CREDITS)
+    except TimeoutError:
+        result["capped"] = True
+        result["cant_check"].append(OUT_OF_TIME)
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        result["cant_check"].append(f"{LABEL}: couldn't finish the creator/funder trace ({type(error).__name__}).")
+    trades = cluster_selling.TradeStats(set(), 0)
+    trades.rows, trades.first_receive = rows, first
+    found = cluster_selling.assess(people, trades, balances, supply, early)
+    result.update(found)
+    if cut_short:
+        result["notes"].append(f"{LABEL}: {_count(cut_short, 'linked wallet')} had more than "
+                               f"{MAX_WALLET_PAGES * PAGE} coin transactions; only the first {MAX_WALLET_PAGES * PAGE} "
+                               "were read, so their sells are a floor.")
+    if found["paid_after"]:
+        result["notes"].append(f"{LABEL}: {_count(found['paid_after'], 'more wallet')} got the coin before the "
+                               "creator's side paid them (a giveaway, KOL payment or wage looks like this), so they "
+                               "aren't counted.")
+    if found["fires"]:
+        last = found["recent"]["last_block"]
+        age = max(now - last, 0) if last is not None else None
+        span = max(last - t0, 0) if last is not None else None
+        r.setdefault("extra_flags", []).append(cluster_selling.flag_text(found, age, span))
+    result["calls"], result["credits"] = budget.calls, budget.credits
+    result["seconds"] = round(max(clock() - started, 0.0), 3)
+    return result

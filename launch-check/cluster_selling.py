@@ -106,12 +106,12 @@ class TradeStats:
         return stats
 
 
-def funded_recipients(sent, lo_ts, hi_ts, roots):
-    """Recipient -> block of its first native send of MIN_NATIVE_RAW or more between lo_ts and hi_ts; roots excluded."""
+def funded_recipients(sent, lo_ts, hi_ts, roots, min_value=MIN_NATIVE_RAW):
+    """Recipient -> block of its first native send of min_value or more between lo_ts and hi_ts; roots excluded."""
     out = {}
     for row in sorted(sent, key=lambda row: row.get("block", 0)):
         to = row.get("to")
-        if (to and to not in roots and to not in out and row.get("value", 0) >= MIN_NATIVE_RAW
+        if (to and to not in roots and to not in out and row.get("value", 0) >= min_value
                 and lo_ts <= row.get("ts", 0) <= hi_ts):
             out[to] = row.get("block", 0)
     return out

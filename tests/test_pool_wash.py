@@ -232,6 +232,8 @@ class Rules(unittest.TestCase):
         d["codes"]["0x" + "83" * 20] = None
         found, cant = run(d)
         self.assertEqual((found["pairs"], cant), (2, None))
+        self.assertTrue(pw.flag_text(found).startswith("Pool wash handoff: at least 2 sells handed at least 3.1% "),
+                        pw.flag_text(found))
 
     def test_one_large_unread_receiver_is_said(self):
         d = self.world([0.025])

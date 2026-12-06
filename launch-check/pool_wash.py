@@ -206,6 +206,7 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
             loose.update(more[1])
             unread = {k: unread[k] + more[2][k] for k in unread}
             read += CHUNK
+        skipped = unread["receivers"] + unread["senders"]
         unread = _unread_line(pairs, loose, unread, supply)
         handed = sum(sum(p["receivers"].values()) for p in pairs)
         shared = False
@@ -237,13 +238,14 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
         now = [None]
     return {"pairs": len(pairs), "receivers": len(wallets), "sold_share": sum(p["sold"] for p in pairs) / supply,
             "candidates": len(found), "candidates_read": min(read, len(found)), "read_all": read >= len(found),
+            "exact": read >= len(found) and not skipped,
             "handed_share": handed / supply, "seconds": math.ceil(max(p["block"] - t0 for p in pairs) * block_time),
             "held_now": None if None in now else sum(int(v or "0x0", 16) for v in now) / supply,
             "shared_funder": shared, "wallets": wallets, "calls": state["calls"]}, None
 
 
 def flag_text(found):
-    floor = "" if found["read_all"] else "at least "
+    floor = "" if found["exact"] else "at least "
     sells = "sell" if found["pairs"] == 1 else "sells"
     wallets = "wallet" if found["receivers"] == 1 else "wallets"
     seconds = found["seconds"] if found["read_all"] else WINDOW_S

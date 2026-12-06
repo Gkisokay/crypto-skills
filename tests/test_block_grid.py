@@ -20,7 +20,7 @@ BT = 2.0
 
 
 def chain_ts(block):
-    return 1_000_000 + int(block // 3 * 3 * BT) + (block % 7 == 0)  # never falls; runs of equal timestamps
+    return 1_000_000 + int(block // 3 * 3 * BT)  # never falls; runs of three equal timestamps
 
 
 def old_first_at_or_after(target, head, head_ts):

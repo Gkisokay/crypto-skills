@@ -143,7 +143,7 @@ class Rules(unittest.TestCase):
         self.assertIn("EIP-7702 self-call", text)
         self.assertIn("they hold 0.8% now", text)
         primary = verdict.primary_flag([text, "Likely bundle: 9 wallets bought 30% of supply within 5 s of trading opening"])
-        self.assertEqual((primary["code"], primary["severity"]), ("ATOMIC_LAUNCH_BUNDLE", 2))
+        self.assertEqual((primary["code"], primary["severity"]), ("ATOMIC_LAUNCH_BUNDLE", 3))  # BUNDLE's tier
         self.assertEqual(verdict.flag_codes([text])[0]["code"], "ATOMIC_LAUNCH_BUNDLE")
 
 
@@ -189,6 +189,12 @@ class Wiring(unittest.TestCase):
             self.assertIsNone(cc.atomic_launch_bundle(FixtureRpc(d), d["token"], d["mint_tx"]["hash"], d["mint_tx"],
                                                       d["supply"], sources(d)), name)
 
+    def test_a_malformed_receipt_log_is_an_error_the_check_reports(self):
+        d = fixture("ice")
+        d["logs"] = d["logs"] + [{"topics": [cc.SWAP_V4]}]  # no address
+        with self.assertRaises((KeyError, TypeError)):
+            cc.atomic_launch_bundle(FixtureRpc(d), d["token"], d["mint_tx"]["hash"], d["mint_tx"], d["supply"], set())
+
     def test_a_pool_that_logged_a_swap_in_the_receipt_is_a_source(self):
         d = fixture("ice")
         manager = cc.V4_POOL_MANAGERS[d["chain"]]
@@ -214,7 +220,8 @@ class Wiring(unittest.TestCase):
         import test_launch_check as tlc
         harness = tlc.RealRpcReplayParity("run_check")
         for error in (RuntimeError("eth_getTransactionReceipt: busy"), TimeoutError("read timed out"),
-                      cc.urllib.error.HTTPError("https://rpc.invalid", 413, "too large", None, None)):
+                      cc.urllib.error.HTTPError("https://rpc.invalid", 413, "too large", None, None),
+                      KeyError("address"), TypeError("'NoneType' object is not subscriptable")):
             with mock.patch.object(cc, "atomic_launch_bundle", side_effect=error):
                 report, _ = harness.run_check(0, streaming=True)
             self.assertIn("Atomic launch bundle: couldn't read the launch transaction, so it wasn't checked.",

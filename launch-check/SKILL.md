@@ -97,6 +97,11 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   together. If the funder is the creator wallet, the creator side likely bought through those wallets as well as
   holding its own share; say that it looks that way, not that it is proven. Watch what those wallets hold now:
   falling to zero means the tokens were sold or moved.
+- **Atomic launch bundle:** wallets or identical bundler contracts that bought a large share from a pool inside the
+  token's mint transaction itself (an EIP-7702 self-call launch, or a bundler fleet); they can dump within seconds, so
+  later holder snapshots miss them. Only tokens that left a swap source count, so a premine or team allocation doesn't
+  fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
+  transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

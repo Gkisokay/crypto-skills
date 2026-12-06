@@ -1975,7 +1975,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     launch_cant = []
     try:
         atomic = atomic_launch_bundle(rpc, addr, mint["transactionHash"], mint_tx, total_raw, swap_from)
-    except (RuntimeError, OSError, http.client.HTTPException, ValueError):  # the rest of the report still stands
+    # an RPC failure or a malformed receipt: the rest of the report still stands
+    except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         atomic = None
         launch_cant.append("Atomic launch bundle: couldn't read the launch transaction, so it wasn't checked.")
     if atomic:

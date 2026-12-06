@@ -428,6 +428,13 @@ class SameTransaction(unittest.TestCase):
         self.assertTrue(spw.flag_text(found).startswith("Same-transaction handoff: at least 2 sells handed at least "
                                                         "3.5% of supply to at least 2 other wallets"))
 
+    def test_a_window_read_only_in_part_keeps_the_holding_exact(self):
+        txs = [create(), handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")]
+        found, _ = run(txs, ("S1", "S2", "R1", "R2"), read_until=T0 + 120, holding=lambda w: 0.0)
+        line = spw.flag_text(found)
+        self.assertIn("to at least 2 other wallets", line)
+        self.assertTrue(line.endswith("; those wallets hold 0.0% now."), line)
+
     def test_trading_open_time_unknown_says_so(self):
         first = create()
         del first["blockTime"]

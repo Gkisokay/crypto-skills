@@ -569,11 +569,11 @@ def _when(found):
     return "in the opening slot" if found["opening_slot"] else f"within {max(found['seconds'], 1)} s of launch"
 
 
-def _held_text(found, floor):
+def _held_text(found):
     if found["held_now"] is None:
         return ""
     return (f"; {'that wallet holds' if found['receivers'] == 1 else 'those wallets hold'} "
-            f"{floor}{found['held_now']:.1%} now")
+            f"{found['held_now']:.1%} now")
 
 
 def flag_text(found):
@@ -584,7 +584,7 @@ def flag_text(found):
         funder = "; a receiving wallet shares a funder with the seller or creator" if found["shared_funder"] else ""
         return (f"Same-transaction handoff: {floor}{found['handoffs']} {sells} handed "
                 f"{floor}{found['handed_share']:.1%} of supply to {floor}{found['receivers']} other {wallets} in the "
-                f"same transaction {_when(found)}{funder}{_held_text(found, floor)}.")
+                f"same transaction {_when(found)}{funder}{_held_text(found)}.")
     one = found["sellers"] == 1
     sold = f"{'sell' if found['sells'] == 1 else 'sells'} of {found['sold_share']:.1%}"
     bought = f"{floor}{found['receivers']} {wallets}"
@@ -602,4 +602,4 @@ def flag_text(found):
     funder = ""
     if found["paid_all"] and found["shared_funder"]:
         funder = "; a buying wallet shares a funder with the seller or creator"
-    return f"Paid handoff: {head}, {_when(found)}{funder}{_held_text(found, floor)}."
+    return f"Paid handoff: {head}, {_when(found)}{funder}{_held_text(found)}."

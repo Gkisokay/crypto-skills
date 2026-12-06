@@ -21,7 +21,8 @@ RULES = [
          r"|^pausable extension is enabled|^default account state is frozen|^freeze authority is still set", 2,
          "selling can fail or be blocked"),
     Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:.*in the create transaction", 3,
-         "a crowd of wallets took a large share in the create transaction and any bundled right after it"),
+         "a crowd of wallets took a large share in the create transaction and the transactions right after it, "
+         "with a Jito tip"),
     Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:", 3,
          "a crowd of wallets took a large share inside the launch transaction itself"),
     Rule("POOL_WASH_HANDOFF", r"^same-transaction handoff:", 3,

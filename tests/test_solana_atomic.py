@@ -299,7 +299,8 @@ class Wording(unittest.TestCase):
 
     def test_verdict_describes_the_solana_run_and_leaves_evm_alone(self):
         import atomic_bundle
-        solana = "a crowd of wallets took a large share in the create transaction and any bundled right after it"
+        solana = ("a crowd of wallets took a large share in the create transaction and the transactions right after it, "
+                  "with a Jito tip")
         for text in (sa.flag_text(self.found()), sa.flag_text(self.found(), of_same_slot=True)):
             primary = verdict.primary_flag([text])
             self.assertEqual((primary["code"], primary["severity"]), ("ATOMIC_LAUNCH_BUNDLE", 3))

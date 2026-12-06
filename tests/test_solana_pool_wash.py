@@ -7,8 +7,9 @@ touching the coin that the seller signed at or before its buy (or sharing a firs
 seller or creator).
 
 $LAUNCH is real chain data (Dec 6 2026, a Raydium LaunchLab coin): the 30% wallet sold it all two slots after the
-create, and its sell transaction paid the three wallets that bought 29.15% at the next three indices; four slots later
-one of those three did the same for a fourth wallet (1.9%). The rest are
+create, and its sell transaction paid the three wallets that bought 29.15% at the next three indices. (Four slots later
+one of those three sold 1.98% and paid a wallet that bought 1.91%; that pair is left out because the buyer's account
+couldn't be confirmed as System-owned.) The rest are
 synthetic transactions in the jsonParsed shape, and the BRO, SPIN and ANTITRUMP launch windows already in fixtures.
 """
 import json
@@ -196,19 +197,11 @@ class LaunchRealChain(unittest.TestCase):
                          "now.")
         self.assertEqual(verdict.flag_codes([spw.flag_text(found)])[0]["code"], "POOL_WASH_HANDOFF")
 
-    def test_one_of_the_paid_buyers_does_it_again_two_slots_later(self):
-        # four slots on, the 9.9% buyer sells 2.0% and its sell pays a new wallet that buys 1.9% at the next index
+    def test_the_whole_window_finds_the_same_three(self):
         found, lines = self.check(holding=lambda wallet: 0.0)
         self.assertEqual(lines, [])
-        self.assertEqual((found["handoffs"], found["receivers"], found["sells"], found["sellers"]), (4, 4, 2, 2))
-        self.assertAlmostEqual(found["handed_share"], 0.31058, places=4)
-        self.assertEqual(spw.flag_text(found),
-                         "Same-transaction handoff: 2 sellers' own transactions paid 4 wallets that bought 31.1% of "
-                         "supply within 2 slots of their sells of 32.0%, within 2 s of launch; those wallets hold 0.0% "
-                         "now.")
-        first = [k for k in spw.scan(self.d["txs"], self.d["mint"], self.d["owner_kinds"])["links"]
-                 if k["paid"] is True and k["sell"]["slot"] == self.d["txs"][0]["slot"] + 2]
-        self.assertAlmostEqual(sum(k["amount"] for k in first) / self.d["supply_ui"], 0.29150, places=4)
+        self.assertEqual((found["handoffs"], found["receivers"], found["sells"], found["sellers"]), (3, 3, 1, 1))
+        self.assertAlmostEqual(found["handed_share"], 0.29150, places=4)
 
     def test_the_same_transaction_rule_alone_finds_nothing(self):
         d = self.d
@@ -219,7 +212,7 @@ class LaunchRealChain(unittest.TestCase):
             raise RuntimeError("rpc down")
         found, lines = self.check(holding=fail)
         self.assertIsNone(found["held_now"])
-        self.assertTrue(spw.flag_text(found).endswith("within 2 s of launch."))
+        self.assertTrue(spw.flag_text(found).endswith("within 1 s of launch."))
 
 
 class SameTransaction(unittest.TestCase):

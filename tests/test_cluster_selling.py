@@ -1,4 +1,4 @@
-"""CREATOR_CLUSTER_SELLING: wallets funded by the creator or its funder around launch that bought, hold or sold the coin.
+"""CREATOR_CLUSTER_SELLING: wallets the creator or its funder paid around launch that bought, hold or sold the coin.
 
 Recorded fixtures are Elysium launches read from chain on Dec 6 2026 (ICE, Troy, POCKET, EVERMOR), trimmed to the
 creator's and funder's native sends, the funded wallets' kinds, their pool trades and their balances.

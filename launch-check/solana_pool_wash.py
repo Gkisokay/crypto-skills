@@ -517,8 +517,10 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
         if line:
             lines.append(line)
     if not complete:
-        lines += [f"{rule}: only the first {max(int(read_until - start), 0)} s after trading opened were read, so later "
-                  "sells weren't checked." for rule in ("Same-transaction handoff", "Paid handoff")]
+        read_s = int(read_until - start)
+        read = f"the first {read_s} s after trading opened were" if read_s > 0 else "the creation slot was"
+        lines += [f"{rule}: only {read} read, so later sells weren't checked."
+                  for rule in ("Same-transaction handoff", "Paid handoff")]
     return None, lines
 
 

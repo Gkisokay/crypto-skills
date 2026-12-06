@@ -920,8 +920,9 @@ class CheckSolana(unittest.TestCase):
         # only the creation slot's 6 transactions read: the sell two slots later isn't seen
         out = self.run_check(load("solana_pool_wash_launch.json"), early_cap=6)
         self.assertEqual(self.handoffs(out), [])
-        self.assertIn("Paid handoff: only the first 0 s after trading opened were read, so later sells weren't "
-                      "checked.", out["cant_check"])
+        for rule in ("Same-transaction handoff", "Paid handoff"):
+            self.assertIn(f"{rule}: only the creation slot was read, so later sells weren't checked.", out["cant_check"])
+        self.assertFalse([x for x in out["cant_check"] if "only the first 0 s" in x])
 
     def unpaid_launch(self):
         # the sell's payments to its three buyers taken out: the buys count only through a shared funder

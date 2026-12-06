@@ -132,7 +132,7 @@ class Rule(unittest.TestCase):
 
     def test_only_the_first_five_transactions_count(self):
         # tip in the 5th; a large buy at +5 is outside a 5-transaction bundle
-        txs = [create(0.0), buy(A, 0.02, 1.0), buy(B, 0.02, 0.98), buy(C, 0.02, 0.96, tip=True), buy(D, 0.001, 0.94),
+        txs = [create(0.0), buy(A, 0.02, 1.0), buy(B, 0.02, 0.98), buy(C, 0.02, 0.96), buy(D, 0.001, 0.94, tip=True),
                buy("Late111111111111111111111111111111111111111", 0.3, 0.939)]
         kinds = dict(KINDS, Late111111111111111111111111111111111111111="person")
         found = sa.detect(rows_for(txs, range(6)), txs, MINT, kinds, TOTAL)
@@ -140,14 +140,19 @@ class Rule(unittest.TestCase):
         self.assertAlmostEqual(found["share"], 0.06)
         self.assertEqual(found["txs"], 5)
 
+    def test_untipped_buys_after_the_last_tip_arent_the_bundle(self):
+        # the creator tips its own create with a 2% dev buy; untipped 2% snipers follow at +1..+3
+        txs = [create(0.02, tip=True), buy(A, 0.02, 0.98), buy(B, 0.02, 0.96), buy(C, 0.02, 0.94)]
+        self.assertIsNone(sa.detect(rows_for(txs, range(4)), txs, MINT, KINDS, TOTAL))
+
     def test_separately_tipped_snipers_dont_fire(self):
         # untipped create, then A, B and C each pay their own Jito tip: separate bundles, not one with the create
         txs = [create(0.0), buy(A, 0.02, 1.0, tip=True), buy(B, 0.02, 0.98, tip=True), buy(C, 0.02, 0.96, tip=True)]
         self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2, 3]), txs, MINT, KINDS, TOTAL))
 
     def test_one_signer_tipping_twice_is_still_one_tipper(self):
-        txs = [create(0.0), buy(A, 0.02, 1.0, tip=True), buy(A, 0.02, 0.98, acct="AtaA2", tip=True),
-               buy(B, 0.02, 0.96), buy(C, 0.02, 0.94)]
+        txs = [create(0.0), buy(A, 0.02, 1.0, tip=True), buy(B, 0.02, 0.98), buy(C, 0.02, 0.96),
+               buy(A, 0.02, 0.94, acct="AtaA2", tip=True)]
         found = sa.detect(rows_for(txs, [0, 1, 2, 3, 4]), txs, MINT, KINDS, TOTAL)
         self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
 
@@ -236,8 +241,8 @@ class Rule(unittest.TestCase):
         self.assertIsNone(sa.detect(rows_for(txs, [0, 1, 2, 3]), txs, MINT, KINDS, TOTAL))
 
     def test_a_sale_inside_the_run_lowers_what_is_kept(self):
-        sell = tx([(A, "BuyerAAta", ui(0.04), ui(0.02)), (CURVE, "CurveAta", ui(0.92), ui(0.94))], payer=A)
-        txs = [create(0.0), buy(A, 0.04, 1.0), buy(B, 0.02, 0.96), buy(C, 0.02, 0.94, tip=True), sell]
+        sell = tx([(A, "BuyerAAta", ui(0.04), ui(0.02)), (CURVE, "CurveAta", ui(0.96), ui(0.98))], payer=A)
+        txs = [create(0.0), buy(A, 0.04, 1.0), sell, buy(B, 0.02, 0.98), buy(C, 0.02, 0.96, tip=True)]
         found = sa.detect(rows_for(txs, [10, 11, 12, 13, 14]), txs, MINT, KINDS, TOTAL)
         self.assertEqual(sorted(found["wallets"]), sorted([A, B, C]))
         self.assertAlmostEqual(found["share"], 0.06)

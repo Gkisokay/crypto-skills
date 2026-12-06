@@ -126,11 +126,14 @@ def creation_run(rows, txs, mint, kinds, pools=()):
 
 
 def detect(rows, txs, mint, kinds, total, pools=()):
-    """The bundle in the first BUNDLE_MAX_TXS transactions of the creation run, or None. The creator never counts
-    toward the wallets; creator_share is what it bought in those transactions."""
+    """The bundle in the first BUNDLE_MAX_TXS transactions of the creation run, up to the last tipped one, or None. The
+    creator never counts toward the wallets; creator_share is what it bought in those transactions."""
     run = creation_run(rows, txs, mint, kinds, pools)[:BUNDLE_MAX_TXS]
-    if not total or not any(tipped(tx) for tx in run):
+    tips = [k for k, tx in enumerate(run) if tipped(tx)]
+    if not total or not tips:
         return None
+    # a bundle's tip sits in its last transaction, so untipped ones after the last tip aren't evidence of it
+    run = run[:tips[-1] + 1]
     # a bundle pays one tip: buys tipped by different signers are separate bundles (snipers), not the create's
     if len({solana_check.fee_payer(tx) for tx in run if tipped(tx) and run_buys([tx], mint, kinds)}) > 1:
         return None

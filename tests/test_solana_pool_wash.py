@@ -131,7 +131,7 @@ def handoff(slot, index, seller, share, receiver, got=None, fee=None, t=None):
                      xfer("Pool", receiver, pct(sent), authority="Pool", fee=pct(fee) if fee else None)])], t=t)
 
 
-KINDS = {"Pool": "program", "Router": "program"}
+KINDS = {"Pool": "program", "Router": "program", "Vault": "program"}
 
 
 def kinds(*people):
@@ -277,6 +277,19 @@ class SameTransaction(unittest.TestCase):
         k["Pool2"] = "program"
         found, _ = spw.check([create(), seed, handoff(106, 2, "S2", 1.5, "R2")], MINT, k, SUPPLY, read_until=T0 + 300)
         self.assertIsNone(found)
+
+    def test_a_fee_to_a_new_program_account_does_not_make_a_sell_a_seeding(self):
+        # each sell pays 0.05% to a fee vault the coin hasn't reached before; the vault takes far less than half
+        def with_fee(slot, index, seller, share, receiver):
+            return tx(slot, index, [seller], {("Pool", MINT, 0): (pct(50), pct(50 - 0.05)),
+                                              (seller, MINT, 0): (pct(share + 0.05), 0.0),
+                                              (receiver, MINT, 0): (None, pct(share)),
+                                              ("Vault", MINT, 0): (None, pct(0.05))},
+                      [swap([xfer(seller, "Pool", pct(share + 0.05)), xfer("Pool", receiver, pct(share), authority="Pool"),
+                             xfer("Pool", "Vault", pct(0.05), authority="Pool")])])
+        found, _ = run([create(), with_fee(103, 5, "S1", 2.0, "R1"), with_fee(106, 2, "S2", 1.5, "R2")],
+                       ("S1", "S2", "R1", "R2"))
+        self.assertEqual((found["rule"], found["handoffs"]), ("same_tx", 2))
 
     def test_the_create_transaction_is_not_a_handoff(self):
         launch = tx(100, 0, ["Creator"], {("Pool", MINT, 0): (None, pct(90)), ("Creator", MINT, 0): (None, pct(5)),

@@ -1,8 +1,8 @@
 """POOL_WASH_HANDOFF on Solana: sells in the first minutes whose coin ends up with other wallets the seller is tied to.
 
 Two shapes, both in the first WINDOW_S seconds after trading opens (the first coin out of the curve or a pool to a
-wallet), leaving out the create transaction and the transaction that first fills each curve or pool (seeding or
-migration):
+wallet), leaving out the create transaction and any transaction where a program owner the coin hadn't reached before
+takes half or more of the coin that moved (seeding a pool or a migration; a fee to a new vault doesn't count):
 
 Same transaction (the EVM rule, pool_wash.py): a transaction signed by the seller where the seller's coin goes into the
 curve or a pool and the curve or pool hands coin to a different person (an on-curve, System-owned wallet). Coin moves
@@ -31,6 +31,7 @@ SLOTS = 2
 SECONDS = pool_wash.SECONDS
 READ_CAP = 40
 BUSY_SIGS = 500
+SEED_SHARE = 0.5  # a new program owner taking this much of the coin moved makes a transaction a seeding
 MIN_SELL = 0.01  # share of supply a sell needs before buys near it are looked at
 TOKEN_PROGRAMS = ("spl-token", "spl-token-2022")
 TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
@@ -147,20 +148,20 @@ def _item(n, tx, row, mint, kinds):
 
 
 def _seeds(items, mint, kinds):
-    """The transaction where each curve or pool first gets the coin: the create, a seeding or a migration."""
+    """Seedings and migrations: transactions where a program owner the coin hadn't reached before takes half or more
+    of the coin that moved (a fee to a new vault doesn't count). The create is left out by its position."""
     seen, out = set(), set()
     for it in items:
-        meta = it["tx"].get("meta") or {}
-        bal = {"pre": collections.Counter(), "post": collections.Counter()}
-        for side, key in (("pre", "preTokenBalances"), ("post", "postTokenBalances")):
-            for b in meta.get(key) or []:
-                if b.get("mint") == mint and b.get("owner"):
-                    bal[side][b["owner"]] += float(b["uiTokenAmount"].get("uiAmount") or 0)
-        for owner in bal["post"]:
-            if _program(kinds, owner) and owner not in seen and bal["post"][owner] > 0:
-                seen.add(owner)
-                if bal["pre"][owner] <= 0:
-                    out.add(it["n"])
+        net = it["net"]
+        moved = sum(x for x in net.values() if x > 0)
+        held = collections.Counter()
+        for b in (it["tx"].get("meta") or {}).get("postTokenBalances") or []:
+            if b.get("mint") == mint and b.get("owner"):
+                held[b["owner"]] += float(b["uiTokenAmount"].get("uiAmount") or 0)
+        new = {o for o, v in held.items() if v > 0 and _program(kinds, o) and o not in seen}
+        if moved > 0 and any(net.get(o, 0.0) >= SEED_SHARE * moved for o in new):
+            out.add(it["n"])
+        seen |= new
     return out
 
 

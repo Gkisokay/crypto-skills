@@ -37,11 +37,17 @@ UNREAD = "Pool wash handoff: couldn't read the first 300 s of trades, so it wasn
 NO_OPEN = "Pool wash handoff: couldn't tell when trading opened, so it wasn't checked."
 NO_HISTORY = ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same transaction, but "
               "this RPC keeps no balance history, so who funded that wallet wasn't checked.")
+NOT_FOUND = ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same transaction, but "
+             "who funded that wallet couldn't be found, so it wasn't checked.")
 
 
 class NoBalanceHistory(Exception):
     """A funder lookup found nothing because the RPC can't read old balances."""
 
+
+class FunderNotFound(Exception):
+    """A funder lookup found nothing, but the wallet was funded at some point (it sent a transaction) or the balance
+    search failed."""
 
 
 def _address(topic):
@@ -163,9 +169,22 @@ def _open(pairs, rest, supply):
 
 
 def _shared_funder(rpc, funder, pair, creator):
+    """True when a receiver was first funded by the seller, the creator or the first funder of either; None when not,
+    but a funder that could have matched couldn't be found."""
+    missing = []
+
+    def find(wallet, receiver=False):
+        try:
+            return funder(rpc, wallet, receiver=receiver)
+        except FunderNotFound:
+            missing.append(wallet)
+            return None
+
     linked = {pair["seller"], creator} - {None}
-    linked |= {funder(rpc, a) for a in list(linked)} - {None}
-    return any(funder(rpc, a, receiver=True) in linked for a in pair["receivers"])
+    linked |= {find(a) for a in list(linked)} - {None}
+    if any(find(a, receiver=True) in linked for a in pair["receivers"]):
+        return True
+    return None if missing else False
 
 
 def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=None, funder=None, seed_tx=None,
@@ -197,12 +216,17 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
             if funder is None:
                 return None, ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same "
                               "transaction, but who funded that wallet wasn't checked.")
+            seen = []
             try:
-                shared = any(_shared_funder(budget, funder, p, (creator or "").lower() or None) for p in large)
+                for p in large:
+                    seen.append(_shared_funder(budget, funder, p, (creator or "").lower() or None))
+                    if seen[-1]:
+                        break
             except NoBalanceHistory:
                 return None, NO_HISTORY
+            shared = any(seen)
             if not shared:
-                return None, unread
+                return None, NOT_FOUND if None in seen else unread
     except TimeoutError:
         return None, CANT
     wallets = sorted({a for p in pairs for a in p["receivers"]})

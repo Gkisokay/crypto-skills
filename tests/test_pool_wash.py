@@ -49,15 +49,19 @@ class FakeRpc:
 
 
 class FundedRpc(FakeRpc):
-    """funded: {wallet: (block, funder)}, the block each wallet first got native coin and who sent it."""
-    def __init__(self, d, funded):
+    """funded: {wallet: (block, funder)}, the block each wallet first got native coin and who sent it. sent: {wallet:
+    [blocks]}, the blocks of the transactions it sent; its native coin is gone from the last of them on when swept."""
+    def __init__(self, d, funded, sent=None, swept=()):
         super().__init__(d)
-        self.funded = funded
+        self.funded, self.sent, self.swept = funded, sent or {}, swept
 
     def _one(self, method, params):
         if method == "eth_getBalance":
-            block = self.funded.get(params[0], (None, None))[0]
-            return "0x1" if block is not None and int(params[1], 16) >= block else "0x0"
+            block, n = self.funded.get(params[0], (None, None))[0], int(params[1], 16)
+            gone = params[0] in self.swept and n >= max(self.sent[params[0]])
+            return "0x1" if block is not None and n >= block and not gone else "0x0"
+        if method == "eth_getTransactionCount":
+            return hex(sum(b <= int(params[1], 16) for b in self.sent.get(params[0], [])))
         if method == "eth_getBlockByNumber":
             n = int(params[0], 16)
             return {"transactions": [{"from": f, "to": w, "value": "0x1", "blockNumber": hex(n)}
@@ -312,6 +316,44 @@ class Rules(unittest.TestCase):
                                d["block_time"], creator=d["creator"], funder=funder)
         self.assertIsNone(cant)
         self.assertEqual((found["pairs"], found["shared_funder"]), (1, True))
+
+    def receiver_funded(self, rpc_class=FundedRpc, call_cap=pw.CALL_CAP, **kwargs):
+        """One 2.5% handoff; the receiver got native coin from the creator's funder 1,000 blocks after trading opened
+        (or never, with funded=False); the chain head is 5,000 blocks after it."""
+        d, receiver = self.world([0.025]), "0x" + "81" * 20
+        funded = {self.CREATOR: (500, self.FUNDER), "0x" + "11" * 20: (400, "0x" + "98" * 20)}
+        if kwargs.pop("funded", True):
+            funded[receiver] = (self.T0 + 1_000, self.FUNDER)
+        rpc = rpc_class(d, funded, **kwargs)
+        funder = cc.pool_wash_funder(self.T0, self.T0 + 300, self.T0 + 5_000, 1.0)
+        return pw.check(rpc, d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"], d["t0"],
+                        d["block_time"], creator=d["creator"], funder=funder, call_cap=call_cap)
+
+    def test_a_receiver_swept_before_the_head_is_still_traced(self):
+        # funded at T0+1000, all of it sent on at T0+1300: no native coin at the head
+        found, cant = self.receiver_funded(sent={"0x" + "81" * 20: [self.T0 + 1_300]}, swept={"0x" + "81" * 20})
+        self.assertIsNone(cant)
+        self.assertEqual((found["pairs"], found["shared_funder"]), (1, True))
+
+    def test_a_receiver_that_sent_transactions_without_a_funder_found_says_so(self):
+        # it sent a transaction (gas paid by someone else, or a funding this lookup can't see) and holds nothing now
+        found, cant = self.receiver_funded(funded=False, sent={"0x" + "81" * 20: [self.T0 + 1_300]})
+        self.assertEqual((found, cant), (None, pw.NOT_FOUND))
+        self.assertEqual(cant, "Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same "
+                               "transaction, but who funded that wallet couldn't be found, so it wasn't checked.")
+
+    def test_a_receiver_that_never_held_native_coin_is_quiet(self):
+        # no native coin at the head and it never sent a transaction, so none ever left it: it was never funded
+        self.assertEqual(self.receiver_funded(funded=False), (None, None))
+
+    def test_a_balance_search_error_says_so_instead_of_reading_as_no_funder(self):
+        class Busy(FundedRpc):
+            def _one(self, method, params):
+                if method == "eth_getBalance" and params[0] == "0x" + "81" * 20:
+                    raise RuntimeError("eth_getBalance: upstream busy")
+                return super()._one(method, params)
+
+        self.assertEqual(self.receiver_funded(Busy, call_cap=100_000), (None, pw.NOT_FOUND))
 
     def test_a_funder_on_an_rpc_without_balance_history_says_so(self):
         class Pruned(FundedRpc):

@@ -2428,15 +2428,51 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 def pool_wash_funder(t0, end, head, bt):
     """funder(rpc, wallet, receiver=False) for pool_wash.check: the wallet's first native funder or None, searched up
     to end, or up to head for a receiving wallet (a waiting wallet is often funded later). first_funder reads a lookup
-    that ran out of budget, or found nothing on an RPC without old balances, as no funder; this raises instead, so the
-    check says it wasn't checked."""
-    def funder(rpc, wallet, receiver=False):
-        hit = first_funder(rpc, wallet, t0, head if receiver else end, bt, budget_s=pool_wash.SECONDS)
+    that ran out of budget, found nothing on an RPC without old balances, or whose balance search failed, as no
+    funder; this raises instead, so the check says it wasn't checked.
+
+    The balance search assumes the wallet still holds native coin at the end of its range. When it holds none there,
+    only a wallet that never sent a transaction is unfunded (native coin leaves a wallet only by a transaction it
+    signed or authorized); one that sent some is searched again up to the block before its last one, when it last
+    held coin for gas, and if that finds nothing either, its funder couldn't be found."""
+    lo0 = max(t0 - int(FUNDING_LOOKBACK_DAYS * 86400 / bt), 1)
+
+    def lookup(rpc, wallet, stop):
+        """(funder or None, whether it held no native coin at stop)."""
+        scratch = {"launch": {}, "notes": []}
+        sends, _ = first_funders(rpc, [wallet], t0, stop, bt, scratch, budget_s=pool_wash.SECONDS)
+        detail = scratch["launch"].get("funding_details", {}).get(wallet)
+        hit = detail["funder"] if detail else (sends[0][0] if sends else None)
         if hit is None and getattr(rpc, "_funding_balance_pruned", False):
             raise pool_wash.NoBalanceHistory(wallet)
         if hit is None and (rpc.state["capped"] or MONO() >= rpc.deadline):
             raise TimeoutError("pool wash funder lookups ran out of budget")
-        return hit and hit["funder"]
+        if hit is None and not scratch["launch"]["funding_method"].startswith("first-funded block"):
+            raise pool_wash.FunderNotFound(wallet)  # the balance search failed and the block scan found nothing
+        return hit, bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
+
+    def nonce(rpc, wallet, block):
+        return int(rpc.call("eth_getTransactionCount", [wallet, hex(block)]), 16)
+
+    def funder(rpc, wallet, receiver=False):
+        stop = head if receiver else end
+        hit, empty = lookup(rpc, wallet, stop)
+        if hit or not empty:
+            return hit
+        sent = nonce(rpc, wallet, stop)
+        if not sent:
+            return None
+        lo, hi = lo0, stop  # the block of its last transaction: the first where its nonce is already sent
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if nonce(rpc, wallet, mid) >= sent:
+                hi = mid
+            else:
+                lo = mid + 1
+        hit = lookup(rpc, wallet, lo - 1)[0] if lo > lo0 else None
+        if hit is None:
+            raise pool_wash.FunderNotFound(wallet)
+        return hit
     return funder
 
 

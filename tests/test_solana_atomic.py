@@ -259,7 +259,7 @@ class ExistingFixtures(unittest.TestCase):
         txs = d["txs"]
         rows = rows_for(txs, list(range(len(txs))))
         total = sc.launch_supply(d["supply_ui"], txs, d["mint"], kinds)
-        return sa.detect(rows, txs, d["mint"], kinds, total), sa.creation_run(rows, txs)
+        return sa.detect(rows, txs, d["mint"], kinds, total), sa.creation_run(rows, txs, d["mint"], kinds)
 
     def test_bro_doesnt_fire(self):
         found, run = self.run_fixture("bro")
@@ -300,6 +300,20 @@ class RealChain(unittest.TestCase):
         self.assertEqual(sa.flag_text(dict(found, held_now=None)),
                          "Atomic launch bundle: 4 wallets took 65.0% of supply in the create transaction and the 4 right "
                          "after it, in the creation slot, with a Jito tip.")
+
+    def test_ninu_migration_isnt_a_buy_and_ends_the_run(self):
+        # create, two two-signer curve buys that empty the curve, the PumpSwap migration, then the migrator's tipped buy
+        d, kinds, total = self.load("ninu")
+        migration = d["txs"][3]
+        self.assertTrue(sa.migrates(migration, d["mint"], kinds))
+        self.assertEqual(sa.run_buys([migration], d["mint"], kinds), {})
+        self.assertFalse(any(sa.migrates(t, d["mint"], kinds) for t in d["txs"][:3] + d["txs"][4:]))
+        self.assertEqual(len(sa.creation_run(d["rows"], d["txs"], d["mint"], kinds)), 3)
+
+    def test_ninu_doesnt_fire(self):
+        # the run is the create and the two untipped buys; the only tip is the migrator's, after the run ends
+        d, kinds, total = self.load("ninu")
+        self.assertIsNone(sa.detect(d["rows"], d["txs"], d["mint"], kinds, total))
 
 
 class CheckSolana(unittest.TestCase):

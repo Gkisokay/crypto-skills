@@ -109,7 +109,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line; otherwise the
   atomic line comes first and doesn't repeat the other line's numbers. Known limits: bundles aren't marked on-chain,
   so one is inferred from consecutive indices plus a tip, and a sniper that tips on its own right after the create
-  looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; it needs Helius
+  looks the same; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
+  coin's migration (the curve's coin moving into an AMM pool), so a run tipped only by a sniper after the coin
+  migrates isn't counted, and untipped buys signed by several wallets aren't this flag; it needs Helius
   (transaction order inside the slot), and on other RPCs it is listed under "Couldn't check".
 - **Same-transaction handoff (EVM only; flag ID POOL_WASH_HANDOFF, a historical name):** in the first 300 s after
   trading opens, a wallet sells into the pool and, in a transaction it sent itself, the pool hands the coin to a

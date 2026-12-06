@@ -3,7 +3,7 @@ right after it in the creation slot, when that run pays a Jito tip.
 
 Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
 on, in the creation slot, with a SOL transfer to a Jito tip account somewhere in it, is read as likely one bundle with
-the create. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+the create. The coin's migration (the curve's coin moving into an AMM pool) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
 pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
 thresholds as the EVM check (atomic_bundle.py).
 """
@@ -62,14 +62,29 @@ def minted_to(tx, mint):
     return out
 
 
+def _net(tx, mint):
+    """owner -> coin change in this transaction, leaving out coin minted to it."""
+    minted = minted_to(tx, mint)
+    d = solana_check.owner_deltas(tx, mint)
+    return {w: d.get(w, 0.0) - minted.get(w, 0.0) for w in set(d) | set(minted) if w}
+
+
+def migrates(tx, mint, kinds):
+    """True when the coin moves mostly from program-owned accounts to other program-owned accounts (a curve's coin into
+    an AMM pool when it graduates): not a buy, and the end of the creation run."""
+    net = _net(tx, mint)
+    prog_out = sum(-x for w, x in net.items() if kinds.get(w, "program") != "person" and x < 0)
+    prog_in = sum(x for w, x in net.items() if kinds.get(w, "program") != "person" and x > 0)
+    people_in = sum(x for w, x in net.items() if kinds.get(w, "program") == "person" and x > 0)
+    return prog_out > 0 and prog_in > people_in
+
+
 def run_buys(run, mint, kinds):
     """owner -> coin bought from program-owned accounts (curve, pools) in these transactions and still held at the end of
     them. kinds: owner -> "person" | "program"; unknown owners are programs, as in solana_check.early_flows."""
     kept = collections.Counter()
     for tx in run:
-        minted = minted_to(tx, mint)
-        d = solana_check.owner_deltas(tx, mint)
-        net = {w: d.get(w, 0.0) - minted.get(w, 0.0) for w in set(d) | set(minted) if w}
+        net = _net(tx, mint)
         people = {w: x for w, x in net.items() if kinds.get(w, "program") == "person"}
         gains = {w: x for w, x in people.items() if x > 0}
         prog_out = sum(-x for w, x in net.items() if kinds.get(w, "program") != "person" and x < 0)
@@ -85,15 +100,15 @@ def run_buys(run, mint, kinds):
     return kept
 
 
-def creation_run(rows, txs):
-    """The create transaction (rows[0]) and the transactions at the next consecutive indices in its slot. rows: signature
-    rows with slot and transactionIndex, in the same order as txs."""
+def creation_run(rows, txs, mint, kinds):
+    """The create transaction (rows[0]) and the transactions at the next consecutive indices in its slot, up to the
+    coin's migration. rows: signature rows with slot and transactionIndex, in the same order as txs."""
     slot0, i = rows[0]["slot"], rows[0]["transactionIndex"]
     if not isinstance(i, int):
         raise ValueError("no transaction index")
     by_index = {r["transactionIndex"]: tx for r, tx in zip(rows, txs) if r["slot"] == slot0}
     run = []
-    while i in by_index:
+    while i in by_index and not (run and migrates(by_index[i], mint, kinds)):
         run.append(by_index[i])
         i += 1
     return run
@@ -101,7 +116,7 @@ def creation_run(rows, txs):
 
 def detect(rows, txs, mint, kinds, total):
     """The bundle in the creation run, or None."""
-    run = creation_run(rows, txs)
+    run = creation_run(rows, txs, mint, kinds)
     if not total or not any(tipped(tx) for tx in run):
         return None
     kept = run_buys(run, mint, kinds)

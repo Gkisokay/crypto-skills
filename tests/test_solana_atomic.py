@@ -277,6 +277,31 @@ class ExistingFixtures(unittest.TestCase):
         self.assertEqual(len(run), 1)
 
 
+class RealChain(unittest.TestCase):
+    """Creation slots read from Solana mainnet, trimmed to the coin's first transactions (see each fixture's source)."""
+
+    def load(self, name):
+        d = json.loads((FIX / f"solana_atomic_{name}.json").read_text())
+        kinds = dict(d["owner_kinds"])
+        total = sc.launch_supply(d["supply_ui"], d["txs"], d["mint"], kinds)
+        return d, kinds, total
+
+    def test_bear_fires(self):
+        # create, then four single-signer curve buys at the next four indices; the last one tips Jito
+        d, kinds, total = self.load("bear")
+        found = sa.detect(d["rows"], d["txs"], d["mint"], kinds, total)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["recipients"], 4)
+        self.assertEqual(found["txs"], 5)
+        self.assertAlmostEqual(found["share"], 0.6500, places=4)
+        kept = sa.run_buys(d["txs"], d["mint"], kinds)
+        shares = sorted(round(kept[w] / total * 100, 2) for w in found["wallets"])
+        self.assertEqual(shares, [11.31, 15.39, 16.09, 22.22])
+        self.assertEqual(sa.flag_text(dict(found, held_now=None)),
+                         "Atomic launch bundle: 4 wallets took 65.0% of supply in the create transaction and the 4 right "
+                         "after it, in the creation slot, with a Jito tip.")
+
+
 class CheckSolana(unittest.TestCase):
     """check_solana end to end with the RPC and the other stages stubbed: the atomic line lands in the report, folds with
     the same-slot buyer line, and a run it can't read is a couldn't-check line with the rest of the report intact."""

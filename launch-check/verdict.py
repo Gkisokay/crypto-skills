@@ -20,6 +20,10 @@ RULES = [
     Rule("HONEYPOT_OR_SELL_BLOCKED", r"^selling reverts in simulation|^permanent delegate is set|^transfer hook is enabled"
          r"|^pausable extension is enabled|^default account state is frozen|^freeze authority is still set", 2,
          "selling can fail or be blocked"),
+    # anchored on the flag's own clause: a tipped-take sentence appended to a longer run's line also says "create transaction,"
+    Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle: \d+ (?:wallets|of the creation-slot buyers) took [\d.]+% of "
+         r"supply in the create transaction,", 3,
+         "a crowd of wallets took a large share in the create transaction, with a Jito tip"),
     Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:.*in the create transaction", 3,
          "a crowd of wallets took a large share in the create transaction and the transactions right after it, "
          "with a Jito tip"),

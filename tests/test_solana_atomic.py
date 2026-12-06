@@ -344,6 +344,18 @@ class Wording(unittest.TestCase):
         self.assertEqual(primary["verdict"],
                          f"Main risk: a crowd of wallets took a large share inside the launch transaction itself ({evm})")
 
+    def test_verdict_for_a_create_only_run_names_only_the_create(self):
+        one = dict(self.found(), txs=1)
+        for text in (sa.flag_text(one), sa.flag_text(one, of_same_slot=True)):
+            primary = verdict.primary_flag([text])
+            self.assertEqual((primary["code"], primary["severity"]), ("ATOMIC_LAUNCH_BUNDLE", 3))
+            self.assertEqual(primary["verdict"], "Main risk: a crowd of wallets took a large share in the create "
+                                                 f"transaction, with a Jito tip ({text})")
+        take = {"wallets": [A], "share": 0.03, "positions": [0], "by_creator": False}
+        multi = f"{sa.flag_text(self.found())} {sa.take_text(take)}"
+        self.assertIn("in the create transaction, with a Jito tip", multi)
+        self.assertIn("and the transactions right after it", verdict.primary_flag([multi])["verdict"])
+
     def test_creator_clause_only_when_the_creator_took_a_share(self):
         text = sa.flag_text(dict(self.found(), creator_share=0.05, held_now=None))
         self.assertTrue(text.endswith("with a Jito tip. The creator took 5.0% in the tipped run."), text)

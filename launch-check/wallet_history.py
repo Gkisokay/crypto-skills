@@ -5,6 +5,7 @@ import time
 WALLET_TX_CAP = 40
 EVM_NONCE_PROBES = 8
 NO_ARCHIVE = "couldn't check: RPC has no archive nonce history"
+NO_NONCE = "no transaction count returned"
 
 
 def _int(value):
@@ -30,7 +31,9 @@ def _cant(state, text):
 
 
 def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap=WALLET_TX_CAP,
-                          clock=time.monotonic):
+                          clock=time.monotonic, since_block=None, until_block=None):
+    """The newest `cap` transactions the wallet sent; with since_block/until_block, only those mined after since_block
+    and up to until_block (both block numbers)."""
     state = _state(state)
     wallet = wallet.lower()
 
@@ -75,13 +78,29 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
         except RuntimeError as error:
             nonce_failure(error)
             return []
+        if nonce_hex is None:
+            nonce_failure(RuntimeError(NO_NONCE))
+            return []
         nonce_count = _int(nonce_hex)
-        first_nonce = max(nonce_count - cap, 0)
-        state["capped"] = state["capped"] or nonce_count > cap
+        counts = {0: 0, head: nonce_count}
+        floor = 0
+        if since_block is not None or until_block is not None:
+            lo = min(max(since_block or 0, 0), head)
+            hi = head if until_block is None else min(max(until_block, lo), head)
+            try:
+                lo_hex, hi_hex = batch([("eth_getTransactionCount", [wallet, hex(b)]) for b in (lo, hi)])
+            except RuntimeError as error:
+                nonce_failure(error)
+                return []
+            if lo_hex is None or hi_hex is None:
+                nonce_failure(RuntimeError(NO_NONCE))
+                return []
+            floor, nonce_count = counts[lo], counts[hi] = _int(lo_hex), _int(hi_hex)
+        first_nonce = max(nonce_count - cap, floor)
+        state["capped"] = state["capped"] or nonce_count - floor > cap
         if first_nonce >= nonce_count:
             return []
 
-        counts = {0: 0, head: nonce_count}
         known_blocks = sorted(counts)
         targets = list(range(first_nonce, nonce_count))
         pinned = {}

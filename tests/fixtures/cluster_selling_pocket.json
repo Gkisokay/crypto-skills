@@ -1,0 +1,58 @@
+{
+"source": "Elysium mainnet via an archive RPC, read Dec 6 2026. sent: [to, wei, ts, block] native sends of the traced roots (creator and its funder when nonce <= 500) in the trace's block window; trades: [buys, bought, sells, sold, sells last 24 h, sold last 24 h, last sell block] against the pair, v4 PoolManager and router; first_receive: block of each paid wallet's first receipt of the coin",
+"token": "0xf0394d1e25be152c9746791f5da3b287743f0e52",
+"chain": "elysium",
+"supply": 1000000000000000000000000000,
+"t0_ts": 1794340519,
+"head": 18474834,
+"recent_from_block": 17667358,
+"roots": [
+"0x7eaece7dd166147831b123b2aaeae6b224d9691a",
+"0x8fbfce7dd166147831b123b2aaeae6b224d97a2b"
+],
+"sent": [
+[
+"0xba876237b0f021a6c6d852d6c26e107997cc5e81",
+"39000000000000000000",
+1794340495,
+4257063
+],
+[
+"0x14ccf1180ce2afc7b063ef0bcf97773b06fb429d",
+"1000000000000000000",
+1794342713,
+4276587
+],
+[
+"0x1b341fdd55d56f8e08409a2c25ddfad93eb03c1a",
+"1221201462002508893",
+1794347243,
+4314779
+]
+],
+"kinds": {
+"0x14ccf1180ce2afc7b063ef0bcf97773b06fb429d": "person",
+"0x1b341fdd55d56f8e08409a2c25ddfad93eb03c1a": 23233,
+"0x63f6a8a8d0257c0363251a50cde8a8b1046e4d19": 23826,
+"0xba876237b0f021a6c6d852d6c26e107997cc5e81": 2202
+},
+"trades": {
+"0x1b341fdd55d56f8e08409a2c25ddfad93eb03c1a": [
+0,
+0,
+18,
+2171178961298830256760679,
+0,
+0,
+12256552
+]
+},
+"first_receive": {
+"0x14ccf1180ce2afc7b063ef0bcf97773b06fb429d": 4257251,
+"0x1b341fdd55d56f8e08409a2c25ddfad93eb03c1a": 4269697
+},
+"balances": {
+"0x14ccf1180ce2afc7b063ef0bcf97773b06fb429d": "435039781018725586643374252"
+},
+"early_buyers": []
+}

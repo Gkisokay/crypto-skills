@@ -102,6 +102,21 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   later holder snapshots miss them. Only tokens that left a swap source count, so a premine or team allocation doesn't
   fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
+- **Creator-linked wallets (EVM only):** plain wallets the creator or its funder paid at least 0.001 of the native
+  coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
+  launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL
+  payments, wages) aren't counted. It fires at 3+ such wallets that bought from a pool or at launch, whose net take
+  (bought minus sold, per wallet) is 5%+ of supply between them or who hold 5%+ now; gross buys and sells, one-way
+  sellers, any group parked just under 1% each and the last 24 hours of selling are context. A sell routed through an
+  aggregator contract in the same transaction is the wallet's sell. Say it looks like one operator, with the numbers;
+  it isn't proof. Known limits: payers with more than 500 transactions, contracts and known routers aren't traced;
+  wallets paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one
+  hop further out are missed; a linked wallet adding or removing pool liquidity counts as a sell or buy; a team that
+  only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
+  the same; a dust transfer sent before the payment makes a wallet look paid after it had the coin (zero-amount
+  transfers are ignored); a pool missing from the pair list isn't counted; a buy that reaches a wallet through an
+  intermediary contract isn't credited to it. A cut-short trace, an RPC without archive nonce history, an unreadable
+  payer or paid wallet, or a launch with no traceable creator or funder says so.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

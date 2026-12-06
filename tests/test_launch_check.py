@@ -1523,6 +1523,50 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertIsNone(holder_calls[0][0])
         self.assertIsNone(holder_calls[0][1])
 
+    def test_cluster_trades_match_streaming_on_the_full_history_path(self):
+        import cluster_selling
+        import contract_traps
+
+        manager, router = cc.V4_POOL_MANAGERS["base"], contract_traps.ROUTER_BY_CHAIN["base"]
+        from_pool, from_manager, from_router, from_creator, from_funder = ("0x" + f"{v:02x}" * 20
+                                                                           for v in range(0xe1, 0xe6))
+        rows = [(cc.ZERO, self.CREATOR, 1_000, self.MINT_BLOCK), (self.CREATOR, self.POOL, 600, self.MINT_BLOCK + 1),
+                (self.CREATOR, manager, 100, self.MINT_BLOCK + 2), (self.CREATOR, router, 100, self.MINT_BLOCK + 3),
+                (self.POOL, from_pool, 10, self.MINT_BLOCK + 10), (manager, from_manager, 20, self.MINT_BLOCK + 11),
+                (router, from_router, 30, self.MINT_BLOCK + 12), (self.CREATOR, from_creator, 40, self.MINT_BLOCK + 13),
+                (self.CREATOR, self.FUNDER, 50, self.MINT_BLOCK + 14),
+                (self.FUNDER, from_funder, 50, self.MINT_BLOCK + 15),
+                (from_pool, self.POOL, 4, 190_000)]
+        history = [self.transfer(frm, to, raw, block, "0x" + f"{60 + i:064x}")
+                   for i, (frm, to, raw, block) in enumerate(rows)]
+        hop = "0x" + "e7" * 20
+        history += [self.transfer(from_manager, hop, 5, 190_001, "0x" + "5e" * 32),
+                    self.transfer(hop, self.POOL, 5, 190_001, "0x" + "5e" * 32),
+                    self.transfer(from_router, hop, 3, 190_002, "0x" + "7a" * 32),
+                    self.transfer(hop, self.POOL, 3, 190_002, "0x" + "7b" * 32)]
+        seen = {}
+
+        def stage(cc_, rpc, r, head, supply_raw, balances, trades, clock=None):
+            seen[streaming] = trades
+            r["cluster_selling"] = {"cant_check": [], "notes": []}
+            return r["cluster_selling"]
+
+        with mock.patch.object(cluster_selling, "add_evm_cluster_selling", side_effect=stage):
+            for streaming in (True, False):
+                self.run_check(0, streaming=streaming, history=history)
+        streamed, full = seen[True], seen[False]
+        self.assertEqual(full.recent_from_block, self.HEAD - 86_400 // 3)
+        self.assertEqual(full.recent_from_block, streamed.recent_from_block)
+        self.assertEqual(full.sources, streamed.sources)
+        self.assertEqual(full.rows, streamed.rows)
+        self.assertEqual(full.first_receive, streamed.first_receive)
+        self.assertEqual(full.rows[from_pool], [1, 10, 1, 4, 1, 4, 190_000])
+        self.assertEqual(full.rows[from_manager], [1, 20, 1, 5, 1, 5, 190_001])  # sold through an intermediary
+        self.assertEqual(full.rows[hop], [0, 0, 1, 3, 1, 3, 190_002])  # a later tx in the same block is the hop's own
+        self.assertEqual(full.rows[from_router], [1, 30, 0, 0, 0, 0, None])
+        for wallet in (from_creator, from_funder, self.FUNDER):
+            self.assertNotIn(wallet, full.rows)
+
     def test_recent_retention_uses_current_not_launch_era_block_time(self):
         seen = []
         original = cc.TransferReplay
@@ -2023,6 +2067,10 @@ class AgeGate(unittest.TestCase):
         self.assertTrue(any("16 days old" in n and "first 7 days" in n for n in r["notes"]), r["notes"])
         self.assertIn("launch checks didn't run", cc.fmt(r))
 
+    def test_quick_old_coin_says_the_creator_linked_check_was_skipped(self):
+        r = cc.check("0x" + "ab" * 20, "base", any_age=False)
+        self.assertIn("Creator-linked wallets: couldn't check: skipped by --quick.", r["cant_check"])
+
     def test_no_serial_records_the_skip_reason(self):
         r = cc.check("0x" + "ab" * 20, "base", any_age=False, serial=False)
         self.assertIn("couldn't check: serial-launcher skipped (--no-serial)", r["cant_check"])
@@ -2464,6 +2512,14 @@ class AnyAge(unittest.TestCase):
         self.assertTrue(any("Couldn't find the mint within 7 days" in n for n in r["notes"]), r["notes"])
         self.assertTrue(any("liquidity checks" in n and "were skipped" in n for n in r["notes"]), r["notes"])
         self.assertEqual(len(self.serial_calls), 1)
+
+    def test_no_mint_says_the_creator_linked_check_had_no_launch_block(self):
+        m = cc.market(self.TOKEN, "base")[1]
+        m["first_pair_ts"] = self.HEAD - 8 * 86400
+        cc.market = lambda addr, chain: ("base", m)
+        r = cc.check(self.TOKEN, "base", any_age=True)
+        self.assertNotIn("launch", r)
+        self.assertIn("Creator-linked wallets: couldn't check: no launch block.", r["cant_check"])
 
     def test_any_age_changes_nothing_on_a_new_coin(self):
         fresh = cc.market(self.TOKEN, "base")[1]

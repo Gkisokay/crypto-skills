@@ -23,6 +23,7 @@ TRACE_SECONDS = 120
 SINGLE_READS_MAX = 10  # a token account with this many transactions or fewer is read one transaction at a time
 MAX_WALLET_PAGES = 3   # 100 transactions a page: a drip seller's later sells are cut short
 PAGE = 100
+LAST_INDEX = 1 << 31
 CREDITS = {"getTransactionsForAddress": 10, "getProgramAccounts": 10}  # everything else costs 1
 ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 PLAIN_PROGRAMS = {
@@ -64,8 +65,11 @@ def _instructions(tx):
     return [i for i in out if isinstance(i, dict)]
 
 
-def _key(tx):
-    return (tx.get("slot") or 0, tx.get("transactionIndex") or 0)
+def _key(tx, missing):
+    """(slot, index in the slot). A plain getTransaction reply has no index: a send reads it as the slot's first
+    transaction and a receipt as its last, so a same-slot fund-then-buy bundle still counts as paid first."""
+    index = tx.get("transactionIndex")
+    return (tx.get("slot") or 0, missing if index is None else index)
 
 
 def _is_program(address):
@@ -88,7 +92,7 @@ def plain_sends(txs, root):
             if (i.get("programId") == solana_check.SYSTEM and parsed.get("type") in ("transfer", "transferWithSeed")
                     and info.get("source") == root and info.get("destination")):
                 rows.append({"to": info["destination"], "value": int(info.get("lamports") or 0),
-                             "ts": tx.get("blockTime") or 0, "block": _key(tx)})
+                             "ts": tx.get("blockTime") or 0, "block": _key(tx, -1)})
     return rows
 
 
@@ -96,7 +100,7 @@ def wallet_trades(txs, wallet, mint, recent_from_ts):
     """The wallet's row for cluster_selling.assess ([buys, bought, sells, sold, sells and sold since recent_from_ts,
     last sell time]) and the (slot, index) it first got the coin, from transactions touching its token account."""
     row, first = [0, 0.0, 0, 0.0, 0, 0.0, None], None
-    for tx in sorted(txs, key=_key):
+    for tx in sorted(txs, key=lambda tx: _key(tx, LAST_INDEX)):
         d = solana_check.owner_deltas(tx, mint)
         x = d.get(wallet, 0.0)
         if not x:
@@ -104,7 +108,7 @@ def wallet_trades(txs, wallet, mint, recent_from_ts):
         pools = [v for o, v in d.items() if o != wallet and _is_program(o)]
         ts = tx.get("blockTime") or 0
         if x > 0:
-            first = first or _key(tx)
+            first = first or _key(tx, LAST_INDEX)
             if any(v < 0 for v in pools):
                 row[0] += 1
                 row[1] += x

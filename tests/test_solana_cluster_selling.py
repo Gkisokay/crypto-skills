@@ -122,8 +122,9 @@ class FakeCall:
         if method == "getSignaturesForAddress":
             return [{"signature": t["transaction"]["signatures"][0], "err": None}
                     for t in reversed(self.chain.of(params[0]))][:params[1]["limit"]]
-        if method == "getTransaction":
-            return next(t for t in self.chain.txs if t["transaction"]["signatures"][0] == params[0])
+        if method == "getTransaction":  # a plain getTransaction reply has no transactionIndex
+            tx = next(t for t in self.chain.txs if t["transaction"]["signatures"][0] == params[0])
+            return {k: v for k, v in tx.items() if k != "transactionIndex"}
         if method == "getMultipleAccounts":
             return {"value": [{"owner": self.chain.owners.get(w, sc.SYSTEM)} for w in params[0]]}
         if method == "getTokenAccountsByOwner":
@@ -221,6 +222,18 @@ class SyntheticLaunches(unittest.TestCase):
         r, result, _ = run(chain)
         self.assertEqual((result["paid_after"], result["wallets"], result["fires"]), (4, 0, False))
         self.assertIn("got the coin before the creator's side paid them", " ".join(result["notes"]))
+
+    def test_a_bundle_that_funds_then_buys_in_one_slot_fires(self):
+        # a Jito bundle: the funder's send and each kid's buy share a slot; the kids' token-account reads are single
+        # getTransaction replies, which carry no transactionIndex
+        chain = Chain()
+        chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+        for kid in KIDS:
+            chain.pay(T0, FUNDER, kid, 40_000_000)
+            chain.trade(T0, kid, 30_000_000.0)
+        _r, result, call = run(chain)
+        self.assertIn("getTransaction", call.counts)
+        self.assertEqual((result["paid_after"], result["wallets"], result["fires"]), (0, 4, True))
 
     def test_coin_got_directly_isnt_a_buy(self):
         chain = Chain()

@@ -203,16 +203,19 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
                 return None, NO_HISTORY
             if not shared:
                 return None, unread
-        wallets = sorted({a for p in pairs for a in p["receivers"]})
-        now = budget.batch([("eth_call", [{"to": token, "data": "0x70a08231" + "0" * 24 + a[2:]}, "latest"])
-                            for a in wallets])
     except TimeoutError:
         return None, CANT
+    wallets = sorted({a for p in pairs for a in p["receivers"]})
+    try:  # it fires either way; holdings that can't be read are left out of the flag
+        now = budget.batch([("eth_call", [{"to": token, "data": "0x70a08231" + "0" * 24 + a[2:]}, "latest"])
+                            for a in wallets])
+    except (OSError, RuntimeError):
+        now = [None]
     return {"pairs": len(pairs), "receivers": len(wallets), "sold_share": sum(p["sold"] for p in pairs) / supply,
             "candidates": len(found), "candidates_read": min(read, len(found)), "read_all": read >= len(found),
             "handed_share": handed / supply, "seconds": math.ceil(max(p["block"] - t0 for p in pairs) * block_time),
-            "held_now": sum(int(v or "0x0", 16) for v in now) / supply, "shared_funder": shared,
-            "wallets": wallets, "calls": state["calls"]}, None
+            "held_now": None if None in now else sum(int(v or "0x0", 16) for v in now) / supply,
+            "shared_funder": shared, "wallets": wallets, "calls": state["calls"]}, None
 
 
 def flag_text(found):
@@ -223,5 +226,11 @@ def flag_text(found):
     funder = "; a receiving wallet shares a funder with the seller or creator" if found["shared_funder"] else ""
     return (f"Pool wash handoff: {floor}{found['pairs']} {sells} handed {floor}{found['handed_share']:.1%} of supply "
             f"to {floor}{found['receivers']} other {wallets} in the same transaction within {seconds} s of launch"
-            f"{funder}; {'that wallet holds' if found['receivers'] == 1 else 'those wallets hold'} "
-            f"{floor}{found['held_now']:.1%} now.")
+            f"{funder}{_held(found, floor)}.")
+
+
+def _held(found, floor):
+    if found["held_now"] is None:
+        return ""
+    return (f"; {'that wallet holds' if found['receivers'] == 1 else 'those wallets hold'} "
+            f"{floor}{found['held_now']:.1%} now")

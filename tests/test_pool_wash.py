@@ -249,6 +249,27 @@ class Rules(unittest.TestCase):
         self.assertEqual(cant, "Pool wash handoff: ran out of time or RPC calls before the sells in the first 300 s "
                                "were checked, so it wasn't checked.")
 
+    def test_a_fired_flag_stands_when_the_holdings_read_runs_out_of_calls(self):
+        # 50 handoffs to 2 wallets each: 150 calls settle that it fires; reading 100 balances would pass the cap
+        d = self.world([0.004] * 50)
+        for log in [log for log in d["logs"] if log["topics"][1] == self.topic(self.POOL)]:
+            second = "0xc0" + log["topics"][2][-38:]
+            topics = [TRANSFER, self.topic(self.POOL), self.topic(second)]
+            d["logs"].append({**log, "topics": topics, "logIndex": "0x5"})
+            d["codes"][second] = "0x"
+        found, cant = run(d)
+        self.assertIsNone(cant)
+        self.assertEqual((found["pairs"], found["receivers"], found["held_now"]), (50, 100, None))
+        self.assertEqual(pw.flag_text(found), "Pool wash handoff: 50 sells handed 40.0% of supply to 100 other wallets "
+                                              "in the same transaction within 50 s of launch.")
+
+    def test_a_balance_that_cant_be_read_drops_the_holdings_clause(self):
+        d = self.world([0.015, 0.016])
+        d["balances"]["0x" + "82" * 20] = None
+        found, cant = run(d)
+        self.assertEqual((found["pairs"], found["held_now"], cant), (2, None, None))
+        self.assertTrue(pw.flag_text(found).endswith("in the same transaction within 2 s of launch."))
+
     def bundled(self, d, count, share):
         """count sells by smart accounts in someone else's transaction, each paying share of supply to a plain wallet
         (a hook paying a fee recipient): candidates from the logs alone that never confirm."""

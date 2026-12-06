@@ -220,6 +220,20 @@ class Wording(unittest.TestCase):
         self.assertEqual(sa.report_lines(None, [A, B, C], self.SAME_SLOT, ""), [self.SAME_SLOT])
         self.assertEqual(sa.report_lines(None, [], "", ""), [])
 
+    def test_verdict_describes_the_solana_run_and_leaves_evm_alone(self):
+        import atomic_bundle
+        solana = "a crowd of wallets took a large share in the create transaction and the ones right after it"
+        for text in (sa.flag_text(self.found()), sa.flag_text(self.found(), of_same_slot=True)):
+            primary = verdict.primary_flag([text])
+            self.assertEqual((primary["code"], primary["severity"]), ("ATOMIC_LAUNCH_BUNDLE", 3))
+            self.assertEqual(primary["verdict"], f"Main risk: {solana} ({text})")
+        evm = atomic_bundle.flag_text({"recipients": 5, "people": 5, "contracts": 0, "share": 0.2,
+                                       "tag": "same-transaction bundle", "held_now": 0.01})
+        primary = verdict.primary_flag([evm])
+        self.assertEqual(primary["code"], "ATOMIC_LAUNCH_BUNDLE")
+        self.assertEqual(primary["verdict"],
+                         f"Main risk: a crowd of wallets took a large share inside the launch transaction itself ({evm})")
+
     def test_unknown_holdings_drop_the_hold_clause(self):
         self.assertNotIn("hold", sa.flag_text(self.found(held_now=None)))
 

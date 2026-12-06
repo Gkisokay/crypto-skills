@@ -32,7 +32,7 @@ RULES = [
     Rule("POOL_WASH_HANDOFF", r"^same-transaction handoff:", 3,
          "launch wallets sold into the pool and handed the coin to other wallets in the same transaction"),
     Rule("POOL_WASH_HANDOFF", r"^paid handoff:", 3,
-         "launch wallets sold into the pool and paid other wallets that bought right after"),
+         "a wallet sold into the pool while wallets it paid or shares a funder with bought within 2 slots"),
     Rule("CREATOR_CLUSTER_SELLING", r"^creator-linked wallets:", 3,
          "wallets paid by the creator's side took or hold a large share"),
     Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),

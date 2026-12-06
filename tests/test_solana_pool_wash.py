@@ -216,7 +216,8 @@ class LaunchRealChain(unittest.TestCase):
         paid = self.check([t for t in self.d["txs"] if t["slot"] <= self.d["txs"][0]["slot"] + 2])[0]
         same = run([create(), handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")],
                    ("S1", "S2", "R1", "R2"))[0]
-        for found, words in ((paid, "paid other wallets that bought right after"),
+        for found, words in ((paid, "a wallet sold into the pool while wallets it paid or shares a funder with "
+                                    "bought within 2 slots"),
                              (same, "handed the coin to other wallets in the same transaction")):
             text = spw.flag_text(found)
             self.assertEqual(verdict.flag_codes([text])[0]["code"], "POOL_WASH_HANDOFF")
@@ -621,6 +622,15 @@ class DistinctTransactions(unittest.TestCase):
         self.assertEqual((found["rule"], found["handoffs"], found["exact"]), ("paid", 2, True))
         self.assertIn("2 wallets paid by the seller or sharing a funder with the seller or creator bought 3.1%",
                       spw.flag_text(found))
+
+    def test_a_shared_funder_alone_is_not_called_a_payment_in_the_verdict(self):
+        # no payment: the seller and B1 share a first funder that isn't busy, and B1 and B2 buy one slot after the sell
+        txs = [create(), sell(110, 4, "S", 5.0), buy(111, 0, "B1", 2.5), buy(111, 1, "B2", 2.5)]
+        found, _ = run(txs, ("S", "B1", "B2"), funder={"S": "Hub", "B1": "Hub"}.get)
+        self.assertFalse(found["paid_all"])
+        head = verdict.primary_flag([spw.flag_text(found)])["verdict"].split(" (")[0]
+        self.assertEqual(head, "Main risk: a wallet sold into the pool while wallets it paid or shares a funder with "
+                               "bought within 2 slots")
 
     def test_buyer_funder_lookups_out_of_budget_say_so_as_paid_handoff(self):
         txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 1.6), buy(111, 0, "B2", 1.5)]

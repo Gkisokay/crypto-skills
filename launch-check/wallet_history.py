@@ -144,6 +144,8 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
                     ("eth_getTransactionCount", [wallet, hex(block)])
                     for block in probe_blocks
                 ])
+                if None in answers:
+                    raise RuntimeError(NO_NONCE)
             except RuntimeError as error:
                 nonce_failure(error)
                 state["capped"] = state["capped"] or archive_confirmed

@@ -338,6 +338,35 @@ class EvmWalletHistory(unittest.TestCase):
         self.assertEqual(state["cant_check"], ["couldn't check: nonce history read failed: nonce backend failed"])
         self.assertTrue(state["capped"])
 
+    class NullProbeRpc(Rpc):
+        def __init__(self, tx_blocks, null_blocks, head=100):
+            super().__init__(tx_blocks, head=head)
+            self.null_blocks = null_blocks
+
+        def call(self, method, params, deadline=None):
+            if method == "eth_getTransactionCount" and params[1] != "latest" and (
+                    self.null_blocks is None or int(params[1], 16) in self.null_blocks):
+                return None
+            return super().call(method, params, deadline=deadline)
+
+    def test_null_nonce_probe_is_not_read_as_zero(self):
+        state = {}
+        rpc = self.NullProbeRpc([2, 50], null_blocks={11})
+        got = wallet_history.evm_sent_transactions(rpc, self.WALLET, state=state)
+        truth = {0: 2, 1: 50}
+        self.assertTrue(all(truth[row["nonce"]] == row["block"] for row in got))
+        self.assertEqual(state["cant_check"],
+                         [f"couldn't check: nonce history read failed: {wallet_history.NO_NONCE}"])
+
+    def test_all_null_nonce_probes_return_a_note(self):
+        state = {}
+        rpc = self.NullProbeRpc([2, 50], null_blocks=None)
+        got = wallet_history.evm_sent_transactions(rpc, self.WALLET, state=state)
+        self.assertEqual(got, [])
+        self.assertEqual(state["cant_check"],
+                         [f"couldn't check: nonce history read failed: {wallet_history.NO_NONCE}"])
+        self.assertFalse(state["capped"])
+
     def test_type_error_is_not_retried_without_deadline(self):
         class TypeErrorRpc(self.Rpc):
             def __init__(self):

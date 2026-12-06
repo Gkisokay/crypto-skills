@@ -197,7 +197,7 @@ class LaunchRealChain(unittest.TestCase):
         self.assertAlmostEqual(found["sold_share"], 0.30000, places=4)
         self.assertTrue(found["exact"] and found["from_sell_tx"])
         self.assertEqual(spw.flag_text(found),
-                         "Same-transaction handoff: the seller's own transaction paid 3 wallets that bought 29.2% of "
+                         "Paid handoff: the seller's own transaction paid 3 wallets that bought 29.2% of "
                          "supply within 2 slots of its sell of 30.0%, within 1 s of launch; those wallets hold 0.0% "
                          "now.")
         self.assertEqual(verdict.flag_codes([spw.flag_text(found)])[0]["code"], "POOL_WASH_HANDOFF")
@@ -211,6 +211,21 @@ class LaunchRealChain(unittest.TestCase):
     def test_the_same_transaction_rule_alone_finds_nothing(self):
         d = self.d
         self.assertEqual(spw.scan(d["txs"], d["mint"], d["owner_kinds"])["pairs"], [])
+
+    def test_both_rules_map_to_the_pool_wash_code_with_their_own_verdict(self):
+        paid = self.check([t for t in self.d["txs"] if t["slot"] <= self.d["txs"][0]["slot"] + 2])[0]
+        same = run([create(), handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")],
+                   ("S1", "S2", "R1", "R2"))[0]
+        for found, words in ((paid, "paid other wallets that bought right after"),
+                             (same, "handed the coin to other wallets in the same transaction")):
+            text = spw.flag_text(found)
+            self.assertEqual(verdict.flag_codes([text])[0]["code"], "POOL_WASH_HANDOFF")
+            primary = verdict.primary_flag(["Creator wallet holds 14.0% of supply.", text])
+            self.assertEqual((primary["code"], primary["severity"]), ("POOL_WASH_HANDOFF", 3))
+            self.assertIn(words, primary["verdict"])
+        self.assertTrue(spw.flag_text(paid).startswith("Paid handoff: "))
+        for line in (spw.NO_FUNDER, spw.NOT_FOUND_BUYERS):
+            self.assertTrue(line.startswith("Paid handoff: "), line)
 
     def test_holdings_that_cant_be_read_are_left_out(self):
         def fail(wallet):
@@ -395,7 +410,7 @@ class DistinctTransactions(unittest.TestCase):
         found, lines = run(txs, ("S", "B1", "B2"))
         self.assertEqual(lines, [])
         self.assertEqual((found["rule"], found["handoffs"], found["receivers"]), ("paid", 2, 2))
-        self.assertEqual(spw.flag_text(found), "Same-transaction handoff: the seller's own transaction paid 2 wallets "
+        self.assertEqual(spw.flag_text(found), "Paid handoff: the seller's own transaction paid 2 wallets "
                                                "that bought 3.5% of supply within 2 slots of its sell of 5.0%, within "
                                                "3 s of launch.")
 
@@ -498,6 +513,13 @@ class DistinctTransactions(unittest.TestCase):
         self.assertIn("2 wallets paid by the seller or sharing a funder with the seller or creator bought 3.1%",
                       spw.flag_text(found))
 
+    def test_buyer_funder_lookups_out_of_budget_say_so_as_paid_handoff(self):
+        txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 1.6), buy(111, 0, "B2", 1.5)]
+        found, lines = run(txs, ("S", "B1", "B2"), funder=lambda w: None, read_cap=1)
+        self.assertEqual((found, lines), (None, [spw.CANT_PAID]))
+        self.assertEqual(spw.CANT_PAID, "Paid handoff: ran out of time or RPC calls before the buys near sells in the "
+                                        "first 180 s were checked, so it wasn't checked.")
+
     def test_a_funder_path_that_stops_once_it_fires_gives_floors(self):
         txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.5), buy(111, 0, "B2", 1.5)]
         found, _ = run(txs, ("S", "B1", "B2"), funder=lambda w: {"B1": "S", "B2": "S"}.get(w))
@@ -510,7 +532,7 @@ class DistinctTransactions(unittest.TestCase):
             del t["transactionIndex"]
         found, lines = run(txs, ("S", "B1", "B2"), funder=lambda w: None)
         self.assertIsNone(found)
-        self.assertEqual(lines, ["Same-transaction handoff: couldn't tell the order of 2 transactions in their slot, "
+        self.assertEqual(lines, ["Paid handoff: couldn't tell the order of 2 transactions in their slot, "
                                  "so they weren't counted."])
 
     def test_unknown_order_counts_transactions_not_buyers(self):
@@ -522,7 +544,7 @@ class DistinctTransactions(unittest.TestCase):
         for t in txs[1:]:
             del t["transactionIndex"]
         self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None),
-                         (None, ["Same-transaction handoff: couldn't tell the order of 1 transaction in its slot, "
+                         (None, ["Paid handoff: couldn't tell the order of 1 transaction in its slot, "
                                  "so it wasn't counted."]))
 
     def test_an_unread_payer_transaction_is_counted_once(self):
@@ -566,7 +588,7 @@ class BearAndNinu(unittest.TestCase):
         self.assertTrue(found["paid_all"] and found["from_sell_tx"])
         self.assertAlmostEqual(found["handed_share"], 0.958, places=3)
         self.assertEqual(spw.flag_text(found),
-                         "Same-transaction handoff: 12 sellers' own transactions paid at least 25 wallets that bought "
+                         "Paid handoff: 12 sellers' own transactions paid at least 25 wallets that bought "
                          "at least 95.8% of supply within 2 slots of their sells of 98.7%, within 43 s of launch.")
 
 
@@ -587,7 +609,7 @@ class ExistingSolanaFixtures(unittest.TestCase):
                 found, lines = self.check(name, funder)
                 self.assertIsNone(found, name)
                 for line in lines:
-                    self.assertTrue(line.startswith("Same-transaction handoff: "), line)
+                    self.assertTrue(line.startswith(("Same-transaction handoff: ", "Paid handoff: ")), line)
 
 
 if __name__ == "__main__":

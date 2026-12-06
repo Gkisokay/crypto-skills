@@ -4,19 +4,19 @@ Two shapes, both in the first WINDOW_S seconds after trading opens (the first co
 wallet), leaving out the create transaction and any transaction where a program owner the coin hadn't reached before
 takes half or more of the coin that moved (seeding a pool or a migration; a fee to a new vault doesn't count):
 
-Same transaction (the EVM rule, pool_wash.py): a transaction signed by the seller where the seller's coin goes into the
-curve or a pool and the curve or pool hands coin to a different person (an on-curve, System-owned wallet). Coin moves
-come from the parsed token instructions (outer and inner), per owner, so a route through the seller's own token
-accounts isn't a handoff, and what a receiver got is capped at its balance change, so a Token-2022 fee withheld on the
-way doesn't count.
+Same transaction ("Same-transaction handoff:", the EVM rule, pool_wash.py): a transaction signed by the seller where the
+seller's coin goes into the curve or a pool and the curve or pool hands coin to a different person (an on-curve,
+System-owned wallet). Coin moves come from the parsed token instructions (outer and inner), per owner, so a route
+through the seller's own token accounts isn't a handoff, and what a receiver got is capped at its balance change, so a
+Token-2022 fee withheld on the way doesn't count.
 
-Distinct transactions (Solana only): the seller sells MIN_SELL of supply or more into the curve or a pool, and other
-people buy from it in their own transactions within SLOTS slots of the sell, summed over the buyers. A buy counts when
-a launch-window transaction the seller signed, at or before the buy, paid that buyer: SOL, any token, or the rent of an
-account the buyer owns. Only transactions touching the coin are read, so a payment sent in one that doesn't (a plain
-SOL send before the buy) isn't seen. The payment is usually inside the sell transaction itself, so it costs no reads.
-A buyer whose first funder is the seller, the creator or the first funder of either counts too, unless that funder is
-busy (BUSY_SIGS signatures or more).
+Distinct transactions ("Paid handoff:", Solana only): the seller sells MIN_SELL of supply or more into the curve or a
+pool, and other people buy from it in their own transactions within SLOTS slots of the sell, summed over the buyers. A
+buy counts when a launch-window transaction the seller signed, at or before the buy, paid that buyer: SOL, any token, or
+the rent of an account the buyer owns. Only transactions touching the coin are read, so a payment sent in one that
+doesn't (a plain SOL send before the buy) isn't seen. The payment is usually inside the sell transaction itself, so it
+costs no reads. A buyer whose first funder is the seller, the creator or the first funder of either counts too, unless
+that funder is busy (BUSY_SIGS signatures or more).
 
 Same thresholds as the EVM check: MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one of MIN_SINGLE or
 more to a wallet sharing a funder with the seller or creator. The data is the launch window solana_check already reads;
@@ -40,14 +40,16 @@ TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
 INIT_ACCOUNT = ("initializeAccount", "initializeAccount2", "initializeAccount3")
 CANT = (f"Same-transaction handoff: ran out of time or RPC calls before the sells in the first {WINDOW_S} s were "
         "checked, so it wasn't checked.")
+CANT_PAID = (f"Paid handoff: ran out of time or RPC calls before the buys near sells in the first {WINDOW_S} s were "
+             "checked, so it wasn't checked.")
 NO_OPEN = pool_wash.NO_OPEN
 NOT_FOUND = pool_wash.NOT_FOUND
 NO_FUNDER_SAME = ("Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the same "
                   "transaction, but who funded that wallet wasn't checked.")
-NO_FUNDER = ("Same-transaction handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but who "
+NO_FUNDER = ("Paid handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but who "
              "funded them wasn't checked.")
-NOT_FOUND_BUYERS = ("Same-transaction handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but "
-                    "who funded them couldn't be found, so it wasn't checked.")
+NOT_FOUND_BUYERS = ("Paid handoff: other wallets bought 2% of supply or more within 2 slots of a sell, but who "
+                    "funded them couldn't be found, so it wasn't checked.")
 
 
 def _person(kinds, owner):
@@ -293,7 +295,7 @@ def _loose_line(loose, n, cands, supply, what):
     it = "it was" if n == 1 else "they were"
     if what == "order":
         slot = "its slot" if n == 1 else "their slot"
-        return f"Same-transaction handoff: couldn't tell the order of {txs} in {slot}, so {it}n't counted."
+        return f"Paid handoff: couldn't tell the order of {txs} in {slot}, so {it}n't counted."
     return f"Same-transaction handoff: couldn't read {txs} in full, so {it}n't counted."
 
 
@@ -405,7 +407,8 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
     near = [{"seller": k["seller"], "receivers": {k["wallet"]: k["amount"]}, "amount": k["amount"],
              "base": k["paid"] is True, "shared": "unchecked", "link": k} for k in s["links"] if k["paid"] is not None]
     lines, out_of_reads = [], False
-    for cands, no_funder, not_found in ((same, NO_FUNDER_SAME, NOT_FOUND), (near, NO_FUNDER, NOT_FOUND_BUYERS)):
+    for cands, no_funder, not_found, cant in ((same, NO_FUNDER_SAME, NOT_FOUND, CANT),
+                                              (near, NO_FUNDER, NOT_FOUND_BUYERS, CANT_PAID)):
         if funder is not None and not out_of_reads:
             try:
                 _settle(cands, supply, shared)
@@ -416,8 +419,7 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
                 return _found_same(s, cands, supply, start, complete, holding, budget), []
             return _found_near(s, cands, supply, start, complete, holding, budget), []
         if out_of_reads and _could(cands, supply, ("unchecked",)):
-            if CANT not in lines:
-                lines.append(CANT)
+            lines.append(cant)
         elif funder is None and _could(cands, supply, ("unchecked",)):
             lines.append(no_funder)
         elif _could(cands, supply, ("missing",)):
@@ -518,4 +520,4 @@ def flag_text(found):
     funder = ""
     if found["paid_all"] and found["shared_funder"]:
         funder = "; a buying wallet shares a funder with the seller or creator"
-    return f"Same-transaction handoff: {head}, {_when(found)}{funder}{_held_text(found, floor)}."
+    return f"Paid handoff: {head}, {_when(found)}{funder}{_held_text(found, floor)}."

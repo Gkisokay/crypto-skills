@@ -170,9 +170,10 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   creators of three Proxima-tagged launches paid none of their launch buyers), so it is tested on synthetic launches.
   Solana limits: funding through an exchange or Proxima's "CEX Funding" isn't seen; wallets funded more than 48 hours
   before launch are missed (Proxima advises funding 24 hours or more ahead); of a creator paid by many wallets at once
-  only the 3 that paid most are traced; SOL sent through any other program (a multisend) isn't counted; coin held
-  outside a wallet's associated token account isn't read; a drip seller's history is read to 300 transactions, so its
-  later sells are cut short.
+  only the 3 that paid most are traced; SOL sent through any other program (a multisend), as the funding of a
+  createAccount or as wrapped SOL isn't counted; receivers aren't checked against exchange wallets; a window whose
+  pages come back short says it was only partly read; coin held outside a wallet's associated token account isn't
+  read; a drip seller's history is read to 300 transactions, so its later sells are cut short.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

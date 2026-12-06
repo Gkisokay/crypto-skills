@@ -323,6 +323,25 @@ class SyntheticLaunches(unittest.TestCase):
                       "between 48 h before launch and 24 h after (over 500).", result["cant_check"])
         self.assertNotIn(cs.NO_ROOT, result["cant_check"])
 
+    def test_short_pages_with_a_token_left_are_a_cant_check_line(self):
+        chain = Chain()
+        farm(chain)
+        for i in range(150):
+            chain.pay(T0 - 3600 + i, CREATOR, person(f"tip{i}"), 1_000)
+
+        class Short(FakeCall):
+            def __call__(self, method, params, deadline=None):
+                reply = super().__call__(method, params, deadline)
+                if method == "getTransactionsForAddress" and params[1]["transactionDetails"] == "full" \
+                        and params[0] == CREATOR and params[1]["limit"] == scs.PAGE:
+                    start = int(params[1].get("paginationToken") or 0)
+                    reply = {"data": reply["data"][:50], "paginationToken": str(start + 50)}
+                return reply
+
+        result = scs.add_solana_cluster_selling(Short(chain), URL, report(), MINT, TOKEN, SUPPLY, now=NOW)
+        self.assertIn("Creator-linked wallets: couldn't check all of the creator's sends: its window pages came back "
+                      "short (100 of 150 transactions read), so the linked count is a floor.", result["cant_check"])
+
     def test_spent_credits_are_a_cant_check_line_not_silence(self):
         chain = Chain()
         farm(chain)

@@ -214,7 +214,8 @@ def paid_in(txs, wallet):
 
 
 def _window_txs(call, root, lo, hi):
-    """The root's transactions between lo and hi, or None when there are more than MAX_ROOT_WINDOW_TXS."""
+    """The root's transactions between lo and hi (None when there are more than MAX_ROOT_WINDOW_TXS) and how many
+    there are."""
     filters = {"blockTime": {"gte": lo, "lte": hi}, "status": "succeeded"}
     sigs, _ = _page("getTransactionsForAddress", call("getTransactionsForAddress", [root, {
         "transactionDetails": "signatures", "sortOrder": "asc", "limit": 1000, "filters": filters}]))
@@ -262,6 +263,13 @@ def _token_account_txs(call, account):
     return out, True
 
 
+def _say_short(result, whose, txs, count):
+    """Pages can come back short while a pagination token remains; the window is then only partly read."""
+    if txs is not None and len(txs) < count:
+        result["cant_check"].append(f"{LABEL}: couldn't check all of {whose} window pages came back short "
+                                    f"({len(txs):,} of {count:,} transactions read), so the linked count is a floor.")
+
+
 def _busy(count):
     more = "+" if count >= 1000 else ""
     return f"{count:,}{more} transactions between 48 h before launch and 24 h after (over {MAX_ROOT_WINDOW_TXS})"
@@ -300,6 +308,7 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
         funded_by = _first_funder(budget, creator)
         sent, traced, payers = [], 0, {}
         txs, count = _window_txs(budget, creator, lo, hi)
+        _say_short(result, "the creator's sends: its", txs, count)
         if txs is None:
             result["cant_check"].append(f"{LABEL}: couldn't check: the creator's own sends weren't traced: "
                                         f"{_busy(count)}.")
@@ -314,6 +323,7 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
             result["notes"].append(f"{LABEL}: the creator's funder is unknown, so only the creator was traced.")
         for root in roots:
             txs, count = _window_txs(budget, root, lo, hi)
+            _say_short(result, "the sends of a wallet that paid the creator: its", txs, count)
             if txs is None:
                 result["notes"].append(f"{LABEL}: a wallet that paid the creator has {_busy(count)}, so its sends "
                                        "weren't traced.")

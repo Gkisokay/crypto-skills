@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import atomic_bundle
+import cluster_selling
 import copycat
 import holder_patterns
 import snipers
@@ -931,6 +932,7 @@ class TransferReplay:
         self.trimmed = False
         self.source_sale = None
         self.any_sale = None
+        self.trades = cluster_selling.TradeStats(swap_sources, recent_from_block)
 
     def _snapshot_before(self, block, source):
         pairs = self._source_pre_pairs if source else self._any_pre_pairs
@@ -1004,6 +1006,7 @@ class TransferReplay:
             amount = int(log.get("data") or "0x0", 16)
             self.balances[frm] -= amount
             self.balances[to] += amount
+            self.trades.add(block, frm, to, amount)
             if to not in self.first_receive_block:
                 self.first_receive_block[to] = block
             sale = frm not in (ZERO, self.creator, self.token) and to not in skip_to
@@ -2590,6 +2593,20 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         finally:
             network_ready.set()
 
+    def cluster_stage():
+        wait_until_ready(post_early_ready)
+        local = copy.deepcopy(r)
+        funding = post_early_value.get("result")
+        if funding and "creator_funding" in funding["report"]:
+            local["creator_funding"] = copy.deepcopy(funding["report"]["creator_funding"])
+        trades = (replay_state.trades if replay_state is not None else cluster_selling.TradeStats.from_logs(
+            logs, pool_targets, head - int(24 * 3600 / ((local.get("launch") or {}).get("block_time_s") or 1.0))))
+        result = cluster_selling.add_evm_cluster_selling(
+            sys.modules[__name__], rpc, local, head, int(round(total * unit)), replay_bal, trades,
+        )
+        local.setdefault("notes", []).extend(result.get("notes") or [])
+        return stage_result(local, result.get("cant_check") or [])
+
     def dump_stage():
         local = copy.deepcopy(r)
 
@@ -2691,6 +2708,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     deep_stages.append(("serial_launcher", lambda: timed_stage("serial_launcher", serial_stage)))
     deep_stages.append(("creator_network", lambda: timed_stage("creator_network", creator_network_stage)))
     deep_stages.append(("dump_explainer", lambda: timed_stage("dump_explainer", dump_stage)))
+    if post_early_stage is not None and complete and creator:
+        deep_stages.append(("cluster_selling", lambda: timed_stage("cluster_selling", cluster_stage)))
     deep_outcomes = run_parallel_stages(
         deep_stages, max_workers=len(deep_stages), rpc=rpc,
         cancel_events=(post_early_ready, network_ready),
@@ -2706,8 +2725,9 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         "creator_network": deep_outcomes["creator_network"],
         "dump_explainer": deep_outcomes["dump_explainer"],
     }
-    if "funder_tracing" in deep_outcomes:
-        stage_outcomes["funder_tracing"] = deep_outcomes["funder_tracing"]
+    for name in ("funder_tracing", "cluster_selling"):
+        if name in deep_outcomes:
+            stage_outcomes[name] = deep_outcomes[name]
     stage_values = {}
     for name, outcome in stage_outcomes.items():
         if isinstance(outcome, dict):
@@ -2723,6 +2743,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         "serial_launcher": "Serial-launcher check couldn't finish",
         "creator_network": "Creator-network check couldn't finish",
         "dump_explainer": "Dump-explainer check couldn't finish",
+        "cluster_selling": "Creator-linked wallets check couldn't finish",
         "lp_control_liquidity_pulls": "LP control and liquidity-pull checks couldn't finish",
         "contract_traps": "Contract trap checks couldn't finish",
     }
@@ -2736,6 +2757,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     serial_value = stage_values.get("serial_launcher") or {}
     network_result = stage_values.get("creator_network") or {}
     dump_value = stage_values.get("dump_explainer") or {}
+    cluster_value = stage_values.get("cluster_selling") or {}
     lp_value = stage_values.get("lp_control_liquidity_pulls") or {}
     contract_value = stage_values.get("contract_traps") or {}
 
@@ -2764,6 +2786,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         + list(funder_value.get("flags") or [])
         + list(creator_value.get("flags") or [])
         + list(network_result.get("flags") or [])
+        + list(cluster_value.get("flags") or [])
         + list(dump_value.get("flags") or [])
         + bundle_flags
         + list(lp_value.get("flags") or [])
@@ -2772,7 +2795,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         + list(contract_value.get("flags") or [])
     )
     r["notes"] = list(initial_notes)
-    for value in (funder_value, creator_value, serial_value, network_result, dump_value):
+    for value in (funder_value, creator_value, serial_value, network_result, cluster_value, dump_value):
         r.setdefault("notes", []).extend(value.get("notes") or [])
     copycat_note = m.get("copycat_note")
     if copycat_note in finish_notes:
@@ -2785,6 +2808,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     for name, key in (
         ("serial_launcher", "serial"),
         ("creator_network", "creator_network"),
+        ("cluster_selling", "cluster_selling"),
         ("dump_explainer", "dump_explainer"),
     ):
         value = stage_values.get(name) or {}
@@ -2796,7 +2820,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
     creator_network_cant = network_result.get("cant") or []
     dump_cant = dump_value.get("cant") or []
     stage_cant = []
-    for value in (funder_value, creator_value, serial_value, lp_value):
+    for value in (funder_value, creator_value, serial_value, cluster_value, lp_value):
         stage_cant.extend(value.get("cant") or [])
     timer.stage("verdict")
     r["flags"] = flags(r)

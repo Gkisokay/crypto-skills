@@ -1,0 +1,18 @@
+{
+"source": "Elysium mainnet via an archive RPC, read Dec 6 2026; sent: [to, wei, ts] native sends of the traced roots (creator and its funder when nonce <= 500); trades: [buys, bought, sells, sold, sells last 24 h, sold last 24 h, last sell block] against the pools, v4 PoolManager and router",
+"token": "0x7f4f3b9770648262fe5133b9cb8a2155173be0d4",
+"chain": "elysium",
+"supply": 1000000000000000000000000000,
+"t0_ts": 1794071024,
+"head": 18462146,
+"recent_from_block": 17710842,
+"roots": [
+"0xc00fb6f84c1caca032382164a41db501fbde1480",
+"0xd120b6f84c1caca032382164a41db501fbde2591"
+],
+"sent": [],
+"kinds": {},
+"trades": {},
+"balances": {},
+"early_buyers": []
+}

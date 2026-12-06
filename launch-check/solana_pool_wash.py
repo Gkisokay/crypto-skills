@@ -11,13 +11,14 @@ through the seller's own token accounts isn't a handoff, and what a receiver got
 Token-2022 fee withheld on the way doesn't count.
 
 Distinct transactions ("Paid handoff:", Solana only): the seller sells MIN_SELL of supply or more into the curve or a
-pool, and other people buy from it in their own transactions within SLOTS slots of the sell, summed over the buyers. A
-buy counts when a launch-window transaction the seller signed, at or before the buy, paid that buyer: MIN_LAMPORTS
-(0.003 SOL) or more, sent, wrapped, or in an account opened for or closed to the buyer, or any of the coin or of the
-token the curve or pool trades it against. Opening an account for the buyer (its rent alone) isn't paying it. Only
-transactions touching the coin are read, so a payment sent in one that doesn't (a plain SOL send before the buy) isn't
-seen. The payment is usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is the
-seller, the creator or the first funder of either counts too, unless that funder is busy (BUSY_SIGS signatures or more).
+pool, and other people buy from it in their own transactions within SLOTS slots of the sell, summed over the buyers: a
+sell's buys count up to what it sold, and coin a counted buyer sells on to the next wallet counts once. A buy counts
+when a launch-window transaction the seller signed, at or before the buy, paid that buyer: MIN_LAMPORTS (0.003 SOL) or
+more, sent, wrapped, or in an account opened for or closed to the buyer, or any of the coin or of the token the curve or
+pool trades it against. Opening an account for the buyer (its rent alone) isn't paying it. Only transactions touching
+the coin are read, so a payment sent in one that doesn't (a plain SOL send before the buy) isn't seen. The payment is
+usually inside the sell transaction itself, so it costs no reads. A buyer whose first funder is the seller, the creator
+or the first funder of either counts too, unless that funder is busy (BUSY_SIGS signatures or more).
 
 Same thresholds as the EVM check: MIN_PAIRS handoffs handing MIN_TOTAL of supply or more in all, or one of MIN_SINGLE or
 more to a wallet sharing a funder with the seller or creator. The data is the launch window solana_check already reads;
@@ -282,9 +283,43 @@ class _Budget:
         return fn(*args)
 
 
+def _order(it):
+    return it["slot"] or 0, it["index"] is None, it["index"] or 0, it["n"]
+
+
+def _distinct(links):
+    """(coin bought, coin sold), each coin counted once: a sell's buys count up to what it sold, and coin a counted
+    buyer sells on (to a wallet its sell paid) isn't counted again, bought or sold."""
+    groups = collections.defaultdict(list)
+    for k in links:
+        groups[(k["sell"]["n"], k["seller"])].append(k)
+    events = []
+    for ks in groups.values():
+        events.append((_order(ks[0]["sell"]), ks))
+        scale = min(1.0, ks[0]["sold"] / sum(k["amount"] for k in ks))
+        events += [(_order(k["buy"]), (k["wallet"], k["amount"] * scale)) for k in ks]
+    held = collections.Counter()
+    bought = sold = 0.0
+    for _o, e in sorted(events, key=lambda e: e[0]):
+        if isinstance(e, tuple):
+            held[e[0]] += e[1]
+            continue
+        seller, amount = e[0]["seller"], e[0]["sold"]
+        again = min(amount, held[seller])
+        held[seller] -= again
+        sold += amount - again
+        bought += max(min(sum(k["amount"] for k in e), amount) - again, 0.0)
+    return bought, sold
+
+
+def _total(cands):
+    links = [c["link"] for c in cands if "link" in c]
+    return sum(c["amount"] for c in cands if "link" not in c) + (_distinct(links)[0] if links else 0.0)
+
+
 def _fires(cands, supply):
     counted = [c for c in cands if c["base"] or c["shared"] is True]
-    total = sum(c["amount"] for c in counted)
+    total = _total(counted)
     return (len(counted) >= pool_wash.MIN_PAIRS and total >= pool_wash.MIN_TOTAL * supply
             or any(c["shared"] is True and c["amount"] >= pool_wash.MIN_SINGLE * supply for c in counted))
 
@@ -332,7 +367,7 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
     the same order, for transactions read without an index; kinds: owner -> "person" | "program" (unknown owners are
     programs, as in solana_check); min_sell: the smallest sell (ui) buys near it are looked at for."""
     items = [_item(n, tx, (rows or [{}] * len(txs))[n] or {}, mint, kinds) for n, tx in enumerate(txs)]
-    items.sort(key=lambda it: (it["slot"] or 0, it["index"] is None, it["index"] or 0, it["n"]))
+    items.sort(key=_order)
     skip = {0} | _seeds(items, mint, kinds)
     out = {"open": next((it for it in items if it["opened"]), None), "pairs": [], "loose": {}, "links": [],
            "window": []}
@@ -367,7 +402,7 @@ def scan(txs, mint, kinds, rows=None, min_sell=0.0):
                     old = links.get((b["n"], wallet))
                     if old is None or rank[paid] > rank[old["paid"]]:
                         links[(b["n"], wallet)] = {"sell": it, "seller": seller, "sold": sold, "buy": b,
-                                                   "wallet": wallet, "amount": amount, "paid": paid,
+                                                   "wallet": wallet, "amount": min(amount, sold), "paid": paid,
                                                    "how": how if paid is None else None, "unread": unread,
                                                    "payer": how if paid is True else None}
     out["links"] = list(links.values())
@@ -492,11 +527,11 @@ def _found_near(s, cands, supply, start, complete, holding, budget):
     counted = [c for c in cands if c["base"] or c["shared"] is True]
     links = [c["link"] for c in counted]
     wallets = sorted({k["wallet"] for k in links})
-    sells = {(k["sell"]["n"], k["seller"]): k["sold"] for k in links}
+    sells = {(k["sell"]["n"], k["seller"]) for k in links}
+    bought, sold = _distinct(links)
     paid = [k for k in links if k["paid"] is True]
     return {"rule": "paid", "handoffs": len(links), "sells": len(sells), "sellers": len({k["seller"] for k in links}),
-            "receivers": len(wallets), "sold_share": min(sum(sells.values()) / supply, 1.0),
-            "handed_share": min(sum(k["amount"] for k in links) / supply, 1.0),
+            "receivers": len(wallets), "sold_share": min(sold / supply, 1.0), "handed_share": min(bought / supply, 1.0),
             "seconds": max(max(k["sell"]["time"] or start, k["buy"]["time"] or start) - start for k in links),
             "opening_slot": all(k["sell"]["slot"] == k["buy"]["slot"] == s["open"]["slot"] for k in links),
             "paid_all": len(paid) == len(links),

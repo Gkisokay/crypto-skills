@@ -414,11 +414,40 @@ class DistinctTransactions(unittest.TestCase):
                                                "that bought 3.5% of supply within 2 slots of its sell of 5.0%, within "
                                                "3 s of launch.")
 
+    def test_coin_a_paid_buyer_sells_on_to_the_next_wallet_is_counted_once(self):
+        # S sells 5% and pays B1 and B2, which buy 3.5%; B1 sells its 2% and pays C, which buys 1.9% of that same coin
+        txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5),
+               paid_sell(120, 3, "B1", 2.0, ["C"]), buy(120, 4, "C", 1.9)]
+        found, lines = run(txs, ("S", "B1", "B2", "C"))
+        self.assertEqual(lines, [])
+        self.assertEqual((found["handoffs"], found["sells"], found["sellers"], found["receivers"]), (3, 2, 2, 3))
+        self.assertAlmostEqual(found["handed_share"], 0.035)
+        self.assertAlmostEqual(found["sold_share"], 0.05)
+        self.assertIn("paid 3 wallets that bought 3.5% of supply within 2 slots of their sells of 5.0%",
+                      spw.flag_text(found))
+
+    def test_the_same_coin_passed_on_twice_does_not_reach_the_3_percent(self):
+        txs = [create(), paid_sell(110, 4, "S", 1.6, ["B1"]), buy(110, 5, "B1", 1.6),
+               paid_sell(120, 3, "B1", 1.6, ["C"]), buy(120, 4, "C", 1.55)]
+        self.assertEqual(run(txs, ("S", "B1", "C"), funder=lambda w: None), (None, []))
+
+    def test_buys_count_up_to_what_the_sell_sold(self):
+        txs = [create(), paid_sell(110, 4, "S", 1.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None), (None, []))
+        txs = [create(), paid_sell(110, 4, "S", 2.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5),
+               paid_sell(112, 4, "S2", 1.2, ["B3"]), buy(112, 5, "B3", 1.5)]
+        found, _ = run(txs, ("S", "S2", "B1", "B2", "B3"))
+        self.assertAlmostEqual(found["handed_share"], 0.032)
+        # one buyer sharing a funder with the seller counts alone from 2%, of what the sell sold
+        txs = [create(), paid_sell(110, 4, "S", 1.5, ["B1"]), buy(110, 5, "B1", 2.5)]
+        self.assertEqual(run(txs, ("S", "B1"), funder=lambda w: {"B1": "Hub", "S": "Hub"}.get(w)), (None, []))
+
     def test_only_sells_of_1_percent_or_more_anchor(self):
         for share, fires in ((0.9, False), (1.0, True)):
-            txs = [create(), paid_sell(110, 4, "S", share, ["B1", "B2"]), buy(110, 5, "B1", 2.0),
-                   buy(111, 0, "B2", 1.5)]
-            found, lines = run(txs, ("S", "B1", "B2"))
+            txs = [create()]
+            for i in range(4):
+                txs += [paid_sell(110 + 10 * i, 4, f"S{i}", share, [f"B{i}"]), buy(110 + 10 * i, 5, f"B{i}", share)]
+            found, lines = run(txs, tuple(f"S{i}" for i in range(4)) + tuple(f"B{i}" for i in range(4)))
             self.assertEqual(found is not None, fires, share)
             if not fires:
                 self.assertEqual(lines, [])

@@ -273,6 +273,23 @@ class Rules(unittest.TestCase):
         self.assertIsNone(cant)
         self.assertEqual((found["pairs"], found["shared_funder"]), (1, True))
 
+    def test_a_funder_on_an_rpc_without_balance_history_says_so(self):
+        class Pruned(FundedRpc):
+            def _one(self, method, params):
+                if method == "eth_getBalance":
+                    raise cc.PrunedState("missing trie node")
+                return super()._one(method, params)
+
+        d = self.world([0.025])
+        rpc = Pruned(d, {self.CREATOR: (500, self.FUNDER), "0x" + "81" * 20: (self.T0 + 1_000, self.FUNDER)})
+        funder = cc.pool_wash_funder(self.T0, self.T0 + 300, self.T0 + 5_000, 1.0)
+        for cap in (pw.CALL_CAP, 5_000):  # whether or not the block scan it falls back to runs out of calls
+            found, cant = pw.check(rpc, d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"],
+                                   d["t0"], d["block_time"], creator=d["creator"], funder=funder, call_cap=cap)
+            self.assertEqual((found, cant), (None, "Pool wash handoff: a sell handed 2% of supply or more to another "
+                                                   "wallet in the same transaction, but this RPC keeps no balance "
+                                                   "history, so who funded that wallet wasn't checked."), cap)
+
     def test_a_funder_lookup_out_of_budget_says_so(self):
         d = self.world([0.025], {"0x" + "81" * 20: self.FUNDER, self.CREATOR: self.FUNDER})
         funder = cc.pool_wash_funder(self.T0, self.T0 + 300, self.T0 + 5_000, 1.0)
@@ -364,7 +381,8 @@ class Wiring(unittest.TestCase):
         for streaming in (True, False):
             for error in (RuntimeError("eth_getLogs: busy"), TimeoutError("read timed out"),
                           cc.urllib.error.HTTPError("https://rpc.invalid", 413, "too large", None, None),
-                          KeyError("from"), TypeError("'NoneType' object is not subscriptable")):
+                          KeyError("from"), TypeError("'NoneType' object is not subscriptable"),
+                          AttributeError("'list' object has no attribute 'lower'")):
                 with mock.patch.object(cc.pool_wash, "check", side_effect=error):
                     report = self.run_check(streaming=streaming, history=self.washed_history())
                 self.assertIn("Pool wash handoff: couldn't read the first 300 s of trades, so it wasn't checked.",

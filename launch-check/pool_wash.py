@@ -35,6 +35,12 @@ CANT = ("Pool wash handoff: ran out of time or RPC calls before the sells in the
 
 UNREAD = "Pool wash handoff: couldn't read the first 300 s of trades, so it wasn't checked."
 NO_OPEN = "Pool wash handoff: couldn't tell when trading opened, so it wasn't checked."
+NO_HISTORY = ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same transaction, but "
+              "this RPC keeps no balance history, so who funded that wallet wasn't checked.")
+
+
+class NoBalanceHistory(Exception):
+    """A funder lookup found nothing because the RPC can't read old balances."""
 
 
 
@@ -191,7 +197,10 @@ def check(rpc, token, logs, targets, launch_tx, supply, t0, block_time, creator=
             if funder is None:
                 return None, ("Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same "
                               "transaction, but who funded that wallet wasn't checked.")
-            shared = any(_shared_funder(budget, funder, p, (creator or "").lower() or None) for p in large)
+            try:
+                shared = any(_shared_funder(budget, funder, p, (creator or "").lower() or None) for p in large)
+            except NoBalanceHistory:
+                return None, NO_HISTORY
             if not shared:
                 return None, unread
         wallets = sorted({a for p in pairs for a in p["receivers"]})

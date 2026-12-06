@@ -40,8 +40,16 @@ NO_HELIUS = f"{LABEL}: couldn't check: tracing the creator's sends on Solana nee
 OUT_OF_CREDITS = (f"{LABEL}: couldn't finish: the {CREDIT_CAP}-credit Helius budget for this check ran out, so the "
                   "linked count is a floor.")
 OUT_OF_TIME = f"{LABEL}: couldn't finish the creator/funder trace (time ran out), so the linked count is a floor."
+NO_HISTORY_METHOD = (f"{LABEL}: couldn't check: tracing the creator's sends needs a Helius plan with "
+                     "getTransactionsForAddress.")
 REQUEST_TIMED_OUT = (f"{LABEL}: couldn't finish the creator/funder trace (an RPC request timed out before the "
                      f"{TRACE_SECONDS} s limit), so the linked count is a floor.")
+
+
+def _no_history_method(error):
+    message = str(error).lower()
+    return message.startswith("gettransactionsforaddress") and any(
+        term in message for term in ("-32601", "method not found", "not available", "does not exist", "plan"))
 
 
 class OutOfCredits(RuntimeError):
@@ -312,7 +320,10 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
         result["capped"] = True
         result["cant_check"].append(OUT_OF_TIME if clock() >= budget.deadline else REQUEST_TIMED_OUT)
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        result["cant_check"].append(f"{LABEL}: couldn't finish the creator/funder trace ({type(error).__name__}).")
+        if _no_history_method(error):
+            result["cant_check"].append(NO_HISTORY_METHOD)
+        else:
+            result["cant_check"].append(f"{LABEL}: couldn't finish the creator/funder trace ({type(error).__name__}).")
     trades = cluster_selling.TradeStats(set(), 0)
     trades.rows, trades.first_receive = rows, first
     found = cluster_selling.assess(people, trades, balances, supply, early)

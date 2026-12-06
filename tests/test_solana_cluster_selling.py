@@ -387,6 +387,23 @@ class SyntheticLaunches(unittest.TestCase):
         self.assertIn("Creator-linked wallets: couldn't finish the creator/funder trace (RuntimeError).",
                       result["cant_check"])
 
+    def test_a_plan_without_the_history_method_says_so(self):
+        for message in ("getTransactionsForAddress: {'code': -32601, 'message': 'Method not found'}",
+                        "getTransactionsForAddress: {'code': -32403, 'message': 'This method is not available on "
+                        "your current plan. Please upgrade.'}"):
+            with self.subTest(message=message):
+                chain = Chain()
+                farm(chain)
+
+                class Free(FakeCall):
+                    def __call__(self, method, params, deadline=None):
+                        if method == "getTransactionsForAddress":
+                            raise RuntimeError(message)
+                        return super().__call__(method, params, deadline)
+
+                result = scs.add_solana_cluster_selling(Free(chain), URL, report(), MINT, TOKEN, SUPPLY, now=NOW)
+                self.assertEqual(result["cant_check"], [scs.NO_HISTORY_METHOD])
+
     def test_no_helius_no_creator_or_no_launch_say_so(self):
         chain = Chain()
         _r, result, call = run(chain, url="https://api.mainnet-beta.solana.com")

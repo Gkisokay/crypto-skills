@@ -52,6 +52,29 @@ def _no_history_method(error):
         term in message for term in ("-32601", "method not found", "not available", "does not exist", "plan"))
 
 
+class BadReply(Exception):
+    """An RPC reply that isn't the shape the method documents."""
+
+
+def _page(method, reply):
+    """A getTransactionsForAddress page: {"data": [objects], "paginationToken": ...}."""
+    reply = {} if reply is None else reply
+    if not isinstance(reply, dict):
+        raise BadReply(method)
+    data = reply.get("data") or []
+    if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+        raise BadReply(method)
+    return data, reply.get("paginationToken")
+
+
+def _rows(method, reply):
+    """A list of objects (getSignaturesForAddress)."""
+    reply = [] if reply is None else reply
+    if not isinstance(reply, list) or any(not isinstance(x, dict) for x in reply):
+        raise BadReply(method)
+    return reply
+
+
 class OutOfCredits(RuntimeError):
     pass
 
@@ -158,10 +181,9 @@ def wallet_trades(txs, wallet, mint, recent_from_ts):
 
 def _first_funder(call, creator):
     """(wallet, lamports) of the System transfer that paid the creator in its first transaction, or None."""
-    page = call("getTransactionsForAddress", [creator, {
+    data, _ = _page("getTransactionsForAddress", call("getTransactionsForAddress", [creator, {
         "transactionDetails": "full", "sortOrder": "asc", "limit": 1, "encoding": "jsonParsed",
-        "maxSupportedTransactionVersion": 1, "filters": {"status": "succeeded"}}]) or {}
-    data = page.get("data") or []
+        "maxSupportedTransactionVersion": 1, "filters": {"status": "succeeded"}}]))
     if not data:
         return None
     for i in _instructions(data[0]):
@@ -194,9 +216,9 @@ def paid_in(txs, wallet):
 def _window_txs(call, root, lo, hi):
     """The root's transactions between lo and hi, or None when there are more than MAX_ROOT_WINDOW_TXS."""
     filters = {"blockTime": {"gte": lo, "lte": hi}, "status": "succeeded"}
-    sigs = call("getTransactionsForAddress", [root, {"transactionDetails": "signatures", "sortOrder": "asc",
-                                                     "limit": 1000, "filters": filters}]) or {}
-    count = len(sigs.get("data") or [])
+    sigs, _ = _page("getTransactionsForAddress", call("getTransactionsForAddress", [root, {
+        "transactionDetails": "signatures", "sortOrder": "asc", "limit": 1000, "filters": filters}]))
+    count = len(sigs)
     if count > MAX_ROOT_WINDOW_TXS:
         return None, count
     out, token = [], None
@@ -205,9 +227,8 @@ def _window_txs(call, root, lo, hi):
                 "maxSupportedTransactionVersion": 1, "filters": filters}
         if token:
             opts["paginationToken"] = token
-        page = call("getTransactionsForAddress", [root, opts]) or {}
-        out += page.get("data") or []
-        token = page.get("paginationToken")
+        data, token = _page("getTransactionsForAddress", call("getTransactionsForAddress", [root, opts]))
+        out += data
         if not token:
             break
     return out, count
@@ -215,21 +236,27 @@ def _window_txs(call, root, lo, hi):
 
 def _token_account_txs(call, account):
     """Transactions touching a token account, oldest first, and whether the read was cut short."""
-    sigs = [s for s in call("getSignaturesForAddress", [account, {"limit": 1000}]) or [] if not s.get("err")]
+    sigs = [s for s in _rows("getSignaturesForAddress", call("getSignaturesForAddress", [account, {"limit": 1000}]))
+            if not s.get("err")]
     if not sigs:
         return [], False
     opts = {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}
     if len(sigs) <= SINGLE_READS_MAX:
-        return [tx for tx in (call("getTransaction", [s["signature"], opts]) for s in reversed(sigs)) if tx], False
+        out = []
+        for s in reversed(sigs):
+            tx = call("getTransaction", [s["signature"], opts])
+            if tx is not None and not isinstance(tx, dict):
+                raise BadReply("getTransaction")
+            out += [tx] if tx else []
+        return out, False
     out, token = [], None
     for _ in range(MAX_WALLET_PAGES):
         page_opts = dict(opts, transactionDetails="full", sortOrder="asc", limit=PAGE,
                          filters={"status": "succeeded"})
         if token:
             page_opts["paginationToken"] = token
-        page = call("getTransactionsForAddress", [account, page_opts]) or {}
-        out += page.get("data") or []
-        token = page.get("paginationToken")
+        data, token = _page("getTransactionsForAddress", call("getTransactionsForAddress", [account, page_opts]))
+        out += data
         if not token:
             return out, False
     return out, True
@@ -316,6 +343,9 @@ def add_solana_cluster_selling(call, url, r, mint, token_program, supply, now=No
     except OutOfCredits:
         result["capped"] = True
         result["cant_check"].append(OUT_OF_CREDITS)
+    except BadReply as error:
+        result["cant_check"].append(f"{LABEL}: couldn't finish the creator/funder trace (a {error} reply had an "
+                                    "unexpected shape), so the linked count is a floor.")
     except (TimeoutError, socket.timeout):  # socket.timeout isn't TimeoutError on Python 3.9
         result["capped"] = True
         result["cant_check"].append(OUT_OF_TIME if clock() >= budget.deadline else REQUEST_TIMED_OUT)

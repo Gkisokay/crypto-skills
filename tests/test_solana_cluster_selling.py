@@ -404,6 +404,28 @@ class SyntheticLaunches(unittest.TestCase):
                 result = scs.add_solana_cluster_selling(Free(chain), URL, report(), MINT, TOKEN, SUPPLY, now=NOW)
                 self.assertEqual(result["cant_check"], [scs.NO_HISTORY_METHOD])
 
+    def test_an_unexpected_reply_shape_is_a_cant_check_line(self):
+        shapes = {"getTransactionsForAddress": [], "getSignaturesForAddress": {"value": []},
+                  "getTransaction": ["not", "a", "transaction"]}
+        for bad_method, reply in shapes.items():
+            with self.subTest(method=bad_method):
+                chain = Chain()
+                chain.pay(T0 - 86400 * 5, FUNDER, CREATOR, 1_000_000_000)
+                for kid in KIDS:
+                    chain.pay(T0 - 200, FUNDER, kid, 40_000_000)
+                    chain.trade(T0, kid, 30_000_000.0)
+
+                class Odd(FakeCall):
+                    def __call__(self, method, params, deadline=None):
+                        if method == bad_method:
+                            return reply
+                        return super().__call__(method, params, deadline)
+
+                result = scs.add_solana_cluster_selling(Odd(chain), URL, report(), MINT, TOKEN, SUPPLY, now=NOW)
+                self.assertEqual(result["cant_check"], [
+                    f"Creator-linked wallets: couldn't finish the creator/funder trace (a {bad_method} reply had an "
+                    "unexpected shape), so the linked count is a floor."])
+
     def test_no_helius_no_creator_or_no_launch_say_so(self):
         chain = Chain()
         _r, result, call = run(chain, url="https://api.mainnet-beta.solana.com")

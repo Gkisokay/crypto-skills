@@ -6,6 +6,7 @@ RPC: $RPC_SOLANA, else Helius with $HELIUS_API_KEY, else the public RPC (rate-li
 import collections
 import hashlib
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 import holder_patterns
 import snipers
@@ -301,7 +302,7 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
 
     creator, txs, groups, bought = None, [], [], {}
     sol_checks = {"flags": [], "notes": [], "cant_check": []}
-    creator_cant, atomic_cant = [], []
+    creator_cant, atomic_cant, wash_cant = [], [], []
     if sigs:
         first = call("getTransaction", [sigs[0]["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
         creator = fee_payer(first)
@@ -391,6 +392,16 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             r["clusters"].append({"funder": f, "wallets": ws, "bought_share": bought_share,
                                   "held_share": held / launch_total if launch_total else 0})
         r["creator_share"] = holding(call, creator, mint) / total
+        import solana_pool_wash
+        timer.stage("pool_wash")
+        read_until = t0 + cc.LAUNCH_WINDOW_S
+        if len(in_window) > MAX_EARLY_TXS:  # transactions in the last read one's second may be unread
+            read_until = t0 + r["launch"]["window_s"] - 1
+        wash, wash_cant = pool_wash_handoff(call, mint, in_window[:MAX_EARLY_TXS], txs, kinds, launch_total, creator,
+                                            sends, read_until)
+        if wash:
+            r["launch"]["pool_wash"] = wash
+            r["extra_flags"].append(solana_pool_wash.flag_text(wash))
         import solana_cluster_selling
         timer.stage("cluster_selling")
         cluster = solana_cluster_selling.add_solana_cluster_selling(call, rpc.url, r, mint, acct.get("owner"),
@@ -460,6 +471,7 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
     ] + sol_checks["cant_check"] + hp_cant + ([m["copycat_cant_check"]] if m and m.get("copycat_cant_check") else [])
     r["cant_check"].extend(trap_cant_check)
     r["cant_check"] += atomic_cant
+    r["cant_check"] += wash_cant
     r["cant_check"] += [x for x in creator_cant if x not in r["cant_check"]]
     creator_network_cant = (r.get("creator_network") or {}).get("cant_check") or []
     r["cant_check"] += [x for x in creator_network_cant if x not in r["cant_check"]]
@@ -469,6 +481,38 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
     r["cant_check"] += [x for x in dump_cant if x not in r["cant_check"]]
     timer.finish()
     return r
+
+
+def pool_wash_handoff(call, mint, rows, txs, kinds, supply, creator, sends, read_until):
+    """solana_pool_wash.check on the launch window already read, with its reads under one deadline. sends: funder
+    tracing's (payer, wallet) pairs, reused as first funders."""
+    import pool_wash
+    import solana_pool_wash
+    deadline = time.monotonic() + solana_pool_wash.SECONDS
+    known = {w: payer for payer, w in sends}
+
+    def timed(method, params):
+        return call(method, params, deadline=deadline)
+
+    def funder(wallet):
+        if wallet in known:
+            return known[wallet]
+        try:
+            found, unresolved = first_funders(timed, [wallet])
+        except RuntimeError:
+            raise pool_wash.FunderNotFound(wallet)
+        if unresolved:
+            raise pool_wash.FunderNotFound(wallet)
+        return found[0][0] if found else None
+
+    def busy(wallet):
+        try:
+            return len(timed("getSignaturesForAddress", [wallet, {"limit": 1000}])) >= solana_pool_wash.BUSY_SIGS
+        except RuntimeError:
+            raise TimeoutError(wallet)
+
+    return solana_pool_wash.check(txs, mint, kinds, supply, rows=rows, creator=creator, funder=funder, busy=busy,
+                                  holding=lambda wallet: holding(timed, wallet, mint), read_until=read_until)
 
 
 def account_kinds(call, wallets):

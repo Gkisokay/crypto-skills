@@ -836,5 +836,132 @@ class ExistingSolanaFixtures(unittest.TestCase):
                     self.assertTrue(line.startswith(("Same-transaction handoff: ", "Paid handoff: ")), line)
 
 
+class CheckSolana(unittest.TestCase):
+    """check_solana end to end with the RPC and the other stages stubbed, on the real $LAUNCH and $NINU windows: a
+    handoff lands in the flags, and a couldn't-check line lands only in cant_check."""
+
+    def run_check(self, d, first_funders=None, early_cap=None):
+        import creator
+        import creator_network
+        import dump_explainer
+        import solana_cluster_selling
+        from unittest import mock
+
+        txs = d["txs"]
+        rows = [{"signature": t["transaction"]["signatures"][0], "slot": t["slot"], "blockTime": t["blockTime"],
+                 "transactionIndex": t["transactionIndex"], "err": None} for t in txs]
+        supply = d["supply_ui"]
+
+        class Rpc:
+            url = "https://mainnet.helius-rpc.com/?api-key=test"
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def call(self, method, params, **kwargs):
+                if method == "getAccountInfo":
+                    return {"value": {"data": {"parsed": {"info": {"supply": str(int(supply * 10 ** DEC)),
+                                                                   "decimals": DEC}}}}}
+                if method == "getTransaction":
+                    return txs[0]
+                if method in ("getTokenLargestAccounts", "getMultipleAccounts"):
+                    return {"value": []}
+                if method == "getSignaturesForAddress":
+                    return []
+                raise AssertionError((method, params))
+
+        kinds = d["owner_kinds"]
+        with mock.patch.object(launch_check, "Rpc", Rpc), \
+                mock.patch.object(launch_check, "gt_holders", return_value=None), \
+                mock.patch.object(solana_check, "MAX_EARLY_TXS", early_cap or solana_check.MAX_EARLY_TXS), \
+                mock.patch.object(solana_check, "launch_sigs", return_value=(rows, False)), \
+                mock.patch.object(solana_check, "launch_txs", side_effect=lambda call, url, mint, early, notes: [
+                    t for t in txs if t["transaction"]["signatures"][0] in {r["signature"] for r in early}]), \
+                mock.patch.object(solana_check, "account_kinds",
+                                  side_effect=lambda call, ws: {w: kinds.get(w, "program") for w in ws}), \
+                mock.patch.object(solana_check, "holding", return_value=0.0), \
+                mock.patch.object(solana_check, "first_funders", side_effect=first_funders or (lambda call, ws: ([], 0))), \
+                mock.patch.object(solana_check.snipers, "solana_wallet_profiles", return_value={}), \
+                mock.patch.object(solana_check.solana_traps, "mint_trap_findings", return_value=([], [], [])), \
+                mock.patch.object(solana_check.solana_liquidity, "apply_solana_checks",
+                                  return_value={"flags": [], "notes": [], "cant_check": []}), \
+                mock.patch.object(solana_check.holder_patterns, "solana_holder_pattern_flags", return_value=([], [])), \
+                mock.patch.object(solana_cluster_selling, "add_solana_cluster_selling", return_value={}), \
+                mock.patch.object(creator, "add_solana_creator_checks", return_value=[]), \
+                mock.patch.object(creator_network, "add_solana_creator_network"), \
+                mock.patch.object(dump_explainer, "add_solana_dump_explainer"):
+            return solana_check.check_solana(launch_check, d["mint"], None)
+
+    def handoffs(self, out):
+        return [f for f in out["extra_flags"] if f.startswith(("Same-transaction handoff:", "Paid handoff:"))]
+
+    def test_launch_paid_handoff_lands_in_the_report(self):
+        out = self.run_check(load("solana_pool_wash_launch.json"))
+        self.assertEqual(self.handoffs(out), [
+            "Paid handoff: the seller's own transaction paid 3 wallets that bought 29.2% of supply within 2 slots of "
+            "its sell of 30.0%, within 1 s of launch; those wallets hold 0.0% now."])
+        self.assertIn("POOL_WASH_HANDOFF", [c["code"] for c in out["flag_codes"]])
+        self.assertEqual(out["launch"]["pool_wash"]["receivers"], 3)
+
+    def test_ninu_paid_handoff_lands_in_the_report(self):
+        out = self.run_check(load("solana_pool_wash_ninu.json.gz"))
+        (line,) = self.handoffs(out)
+        self.assertTrue(line.startswith("Paid handoff: 5 sellers' own transactions paid 13 wallets"), line)
+        self.assertIn("POOL_WASH_HANDOFF", [c["code"] for c in out["flag_codes"]])
+
+    def test_a_window_read_in_part_is_a_cant_check_line(self):
+        # only the creation slot's 6 transactions read: the sell two slots later isn't seen
+        out = self.run_check(load("solana_pool_wash_launch.json"), early_cap=6)
+        self.assertEqual(self.handoffs(out), [])
+        self.assertIn("Paid handoff: only the first 0 s after trading opened were read, so later sells weren't "
+                      "checked.", out["cant_check"])
+
+    def unpaid_launch(self):
+        # the sell's payments to its three buyers taken out: the buys count only through a shared funder
+        d = load("solana_pool_wash_launch.json")
+        sell = next(t for t in d["txs"] if t["transactionIndex"] == 131)
+        ixs = sell["transaction"]["message"]["instructions"]
+        sell["transaction"]["message"]["instructions"] = ixs[:5] + ixs[10:11]
+        sell["meta"]["innerInstructions"] = [g for g in sell["meta"]["innerInstructions"] if g["index"] < 5]
+        seller = solana_check.fee_payer(sell)
+        return d, seller
+
+    def test_buyers_first_funded_by_the_seller_fire(self):
+        d, seller = self.unpaid_launch()
+        out = self.run_check(d, first_funders=lambda call, ws: ([(seller, w) for w in ws], 0))
+        (line,) = self.handoffs(out)
+        # the largest buyer alone fires; the other two are never looked up, so the counts are floors
+        self.assertTrue(line.startswith("Paid handoff: at least 1 wallet paid by the seller or sharing a funder with "
+                                        "the seller or creator bought at least 16.7% of supply"), line)
+
+    def test_funder_reads_that_fail_are_a_cant_check_line_and_never_a_main_risk(self):
+        d, _ = self.unpaid_launch()
+
+        calls = []
+
+        def broken(call, ws):
+            # funder tracing's own read goes through; the handoff stage's reads fail
+            calls.append(ws)
+            if len(calls) > 1:
+                raise RuntimeError("getSignaturesForAddress: rate limited")
+            return [], 0
+
+        out = self.run_check(d, first_funders=broken)
+        self.assertEqual(self.handoffs(out), [])
+        self.assertIn(spw.NOT_FOUND_BUYERS, out["cant_check"])
+        self.assertNotIn("POOL_WASH_HANDOFF", [c["code"] for c in out["flag_codes"]])
+        self.assertNotIn("handed", out["verdict"])
+
+    def test_couldnt_check_lines_never_give_a_main_risk(self):
+        from unittest import mock
+        lines = [spw.CANT, spw.CANT_PAID, spw.NO_FUNDER_SAME, spw.NOT_FOUND_BUYERS]
+        with mock.patch.object(spw, "check", return_value=(None, lines)):
+            out = self.run_check(load("solana_pool_wash_launch.json"))
+        for line in lines:
+            self.assertIn(line, out["cant_check"])
+        self.assertEqual(self.handoffs(out), [])
+        self.assertNotIn("POOL_WASH_HANDOFF", [c["code"] for c in out["flag_codes"]])
+
+
 if __name__ == "__main__":
     unittest.main()

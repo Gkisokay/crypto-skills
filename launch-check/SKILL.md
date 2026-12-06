@@ -122,7 +122,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   coin's migration (program-owned coin moving into a known pool, or the curve emptying into another program
   account), so a run tipped only by a sniper after the coin
   migrates isn't counted, and untipped buys signed by several wallets aren't this flag; a second bundle landing right
-  after the first (transactions 6 on) isn't added; it needs Helius
+  after the first (transactions 6 on) isn't added; the 5-transaction window always starts at the create, so a bundle
+  that starts a transaction or more after it is cut short; when the bundle folds into the creation-slot line, that
+  line's later buys in the same slot (outside the bundle) aren't shown; it needs Helius
   (transaction order inside the slot), and on other RPCs it is listed under "Couldn't check".
 - **Same-transaction handoff (EVM only; flag ID POOL_WASH_HANDOFF, a historical name):** in the first 300 s after
   trading opens, a wallet sells into the pool and, in a transaction it sent itself, the pool hands the coin to a

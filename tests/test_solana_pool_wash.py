@@ -641,8 +641,17 @@ class DistinctTransactions(unittest.TestCase):
         del unread["transaction"]["message"]["instructions"]
         txs = [create(), unread, sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
         self.assertEqual(run(txs, ("S", "B1", "B2"), funder=lambda w: None),
-                         (None, ["Same-transaction handoff: couldn't read 1 transaction in full, so it wasn't "
-                                 "counted."]))
+                         (None, ["Paid handoff: couldn't read 1 transaction in full, so it wasn't counted."]))
+
+    def test_unread_transactions_are_said_per_rule(self):
+        bare = [handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")]
+        unread = tx(105, 0, ["S"], {("S", MINT, 0): (pct(5), pct(5))}, [sol("S", "B1"), sol("S", "B2")])
+        for t in bare + [unread]:
+            del t["transaction"]["message"]["instructions"]
+        txs = [create()] + bare + [unread, sell(110, 4, "S", 5.0), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
+        self.assertEqual(run(txs, ("S1", "S2", "R1", "R2", "S", "B1", "B2"), funder=lambda w: None),
+                         (None, ["Same-transaction handoff: couldn't read 2 transactions in full, so they weren't "
+                                 "counted.", "Paid handoff: couldn't read 1 transaction in full, so it wasn't counted."]))
 
     def test_indices_from_signature_rows_order_the_slot(self):
         txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(110, 6, "B2", 1.5)]

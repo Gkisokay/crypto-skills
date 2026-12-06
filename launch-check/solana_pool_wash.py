@@ -347,17 +347,17 @@ def _settle(cands, supply, shared):
             c["shared"] = "missing" if found is None else found
 
 
-def _loose_line(loose, n, cands, supply, what):
+def _loose_line(loose, n, cands, supply, what, rule):
     """The couldn't-check line for candidates that couldn't be read, when counting them could make it fire. n: how many
-    transactions that is."""
+    transactions that is; rule: the line's prefix."""
     if not loose or not _fires(cands + [{"amount": v, "base": True, "shared": True} for v in loose.values()], supply):
         return None
     txs = f"{n} transaction{'' if n == 1 else 's'}"
     it = "it was" if n == 1 else "they were"
     if what == "order":
         slot = "its slot" if n == 1 else "their slot"
-        return f"Paid handoff: couldn't tell the order of {txs} in {slot}, so {it}n't counted."
-    return f"Same-transaction handoff: couldn't read {txs} in full, so {it}n't counted."
+        return f"{rule}: couldn't tell the order of {txs} in {slot}, so {it}n't counted."
+    return f"{rule}: couldn't read {txs} in full, so {it}n't counted."
 
 
 def scan(txs, mint, kinds, rows=None, min_sell=0.0):
@@ -497,14 +497,14 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
             lines.append(no_funder)
         elif _could(cands, supply, ("missing",)):
             lines.append(not_found)
-    unread = {f"a{n}": v for n, v in s["loose"].items()}
-    unread.update({f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "read"})
-    unordered = {f"b{k['buy']['n']}:{k['wallet']}": k["amount"] for k in s["links"] if k["how"] == "order"}
-    unread_txs = set(s["loose"]) | {n for k in s["links"] if k["how"] == "read" for n in k["unread"]}
+    unread = {(k["buy"]["n"], k["wallet"]): k["amount"] for k in s["links"] if k["how"] == "read"}
+    unordered = {(k["buy"]["n"], k["wallet"]): k["amount"] for k in s["links"] if k["how"] == "order"}
+    unread_txs = {n for k in s["links"] if k["how"] == "read" for n in k["unread"]}
     unordered_txs = {k["buy"]["n"] for k in s["links"] if k["how"] == "order"}
-    for loose, n, cands, what in ((unread, len(unread_txs), same + near, "read"),
-                                  (unordered, len(unordered_txs), near, "order")):
-        line = _loose_line(loose, n, cands, supply, what)
+    for loose, n, cands, what, rule in ((s["loose"], len(s["loose"]), same, "read", "Same-transaction handoff"),
+                                        (unread, len(unread_txs), near, "read", "Paid handoff"),
+                                        (unordered, len(unordered_txs), near, "order", "Paid handoff")):
+        line = _loose_line(loose, n, cands, supply, what, rule)
         if line:
             lines.append(line)
     if not complete:

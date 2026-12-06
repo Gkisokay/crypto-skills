@@ -20,10 +20,19 @@ RULES = [
     Rule("HONEYPOT_OR_SELL_BLOCKED", r"^selling reverts in simulation|^permanent delegate is set|^transfer hook is enabled"
          r"|^pausable extension is enabled|^default account state is frozen|^freeze authority is still set", 2,
          "selling can fail or be blocked"),
+    # anchored on the flag's own clause: a tipped-take sentence appended to a longer run's line also says "create transaction,"
+    Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle: \d+ (?:wallets|of the creation-slot buyers) took [\d.]+% of "
+         r"supply in the create transaction,", 3,
+         "a crowd of wallets took a large share in the create transaction, with a Jito tip"),
+    Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:.*in the create transaction", 3,
+         "a crowd of wallets took a large share in the create transaction and the transactions right after it, "
+         "with a Jito tip"),
     Rule("ATOMIC_LAUNCH_BUNDLE", r"^atomic launch bundle:", 3,
          "a crowd of wallets took a large share inside the launch transaction itself"),
     Rule("POOL_WASH_HANDOFF", r"^same-transaction handoff:", 3,
          "launch wallets sold into the pool and handed the coin to other wallets in the same transaction"),
+    Rule("POOL_WASH_HANDOFF", r"^paid handoff:", 3,
+         "a wallet sold into the pool while wallets it paid or shares a funder with bought within 2 slots"),
     Rule("CREATOR_CLUSTER_SELLING", r"^creator-linked wallets:", 3,
          "wallets paid by the creator's side took or hold a large share"),
     Rule("SNIPER_CLUSTER", r"^snipers:|they are mostly sniper bots", 3, "sniper bots took a large share at launch"),

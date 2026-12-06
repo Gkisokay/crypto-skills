@@ -14,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
 import cluster_selling as cs  # noqa: E402
 import launch_check as cc  # noqa: E402
+import solana_cluster_selling as scs  # noqa: E402
 import verdict  # noqa: E402
 import wallet_history  # noqa: E402
 
@@ -347,6 +348,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(text, "Creator-linked wallets: 3 linked wallets (paid by the creator or its funder before "
                                "they first got the coin) hold 6.0% of supply now. This looks like one operator "
                                "spreading supply over several wallets.")
+
+    def test_solana_wording_names_the_wallets_that_paid_the_creator(self):
+        _wallets, found = self.case(3, held_each=0.02, bought_each=0.001)
+        evm, sol = cs.flag_text(found), cs.flag_text(found, paid_by=scs.PAID_BY)
+        self.assertEqual(sol, evm.replace("the creator or its funder", "the creator or a wallet that paid it"))
+        self.assertNotEqual(sol, evm)
+        for text in (evm, sol):
+            self.assertEqual(verdict.flag_codes([text])[0]["code"], "CREATOR_CLUSTER_SELLING")
 
 
 class FakeRpc:

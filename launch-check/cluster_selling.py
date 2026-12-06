@@ -106,12 +106,12 @@ class TradeStats:
         return stats
 
 
-def funded_recipients(sent, lo_ts, hi_ts, roots):
-    """Recipient -> block of its first native send of MIN_NATIVE_RAW or more between lo_ts and hi_ts; roots excluded."""
+def funded_recipients(sent, lo_ts, hi_ts, roots, min_value=MIN_NATIVE_RAW):
+    """Recipient -> block of its first native send of min_value or more between lo_ts and hi_ts; roots excluded."""
     out = {}
     for row in sorted(sent, key=lambda row: row.get("block", 0)):
         to = row.get("to")
-        if (to and to not in roots and to not in out and row.get("value", 0) >= MIN_NATIVE_RAW
+        if (to and to not in roots and to not in out and row.get("value", 0) >= min_value
                 and lo_ts <= row.get("ts", 0) <= hi_ts):
             out[to] = row.get("block", 0)
     return out
@@ -187,9 +187,9 @@ def _pct(value, places):
     return f"{value:.{places}%}"
 
 
-def flag_text(found, last_sell_age_s=None, sell_span_s=None):
+def flag_text(found, last_sell_age_s=None, sell_span_s=None, paid_by="the creator or its funder"):
     """Measured facts only, and one soft judgment at the end. A selling clause appears only when they sold."""
-    parts = [f"{LABEL}: {_count(found['market_wallets'], 'linked wallet')} (paid by the creator or its funder before they "
+    parts = [f"{LABEL}: {_count(found['market_wallets'], 'linked wallet')} (paid by {paid_by} before they "
              "first got the coin)"]
     if found["net"] >= MIN_SHARE:
         parts.append(f" took {_pct(found['net'], 1)} of supply "

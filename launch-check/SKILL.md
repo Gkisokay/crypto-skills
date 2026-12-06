@@ -102,7 +102,35 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   later holder snapshots miss them. Only tokens that left a swap source count, so a premine or team allocation doesn't
   fire it. Known limit: a presale or fair-launch contract, or market-maker seeding, that swaps inside the deploy
   transaction can fire it too; say what the receipt shows, not that it is proof of one operator.
-- **Same-transaction handoff (EVM only; flag ID POOL_WASH_HANDOFF, a historical name):** in the first 300 s after
+  **On Solana** it reads the create transaction and the coin's transactions at the next consecutive transaction
+  indices in the creation slot, up to 5 in all (a Jito bundle's most) and ending at the last one that pays a Jito tip
+  (a SOL transfer to one of Jito's 8 tip accounts; a bundle's tip sits in its last transaction), when the tips come
+  from a single signer: a bundle pays one tip, so tips in the run from 2+ different fee payers (on a create, buy, sell
+  or transfer) are separate snipers' bundles and stay on the sniper/creation-slot lines. Buys are coin leaving the curve or a pool, counted per owner wallet (not per token
+  account); coin minted straight to the creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+
+  wallets of 0.25%+ each, 5%+ in all, not counting the creator (the create's fee payer); the creator's buys of 0.25%+
+  in those 5 transactions (inside the create or after it) are added as their own sentence ("The creator took 17.9% in
+  the tipped run."), and a
+  tipped creator buy of 5%+ inside the create that isn't part of a bundle is a note ("The creator took 17.9% of supply
+  inside the create transaction, with a Jito tip."), since the early-buyer lines don't count that buy.
+  When the bundle is the same wallets as the creation-slot buyer line, the report shows one atomic line (unless that
+  line says the wallets are mostly sniper bots, which always stays its own line); otherwise the
+  atomic line comes first and doesn't repeat the other line's numbers. When the run's tipped buys are fewer than 3
+  wallets but reach 5%, the creation-slot or early-buyer line that covers them names them (e.g. "1 wallet took 30.0%
+  of supply in the transaction right after the create, with a Jito tip."), or a note does. Known limits: bundles aren't marked on-chain,
+  so one is inferred from consecutive indices plus a tip, and a lone sniper that tips on its own right after the
+  create looks the same, including untipped independent buys right before that lone tipping sniper inside the run,
+  which read as one bundle with it; a tip paid in a separate transaction that doesn't touch the coin isn't seen; the run ends at the
+  coin's migration (program-owned coin moving into a known pool, or the curve the create left the coin on emptying
+  into another program account), so a run tipped only by a sniper after the coin migrates isn't counted; the
+  known-pool cut only matches where the DexScreener pair address owns the pool's token accounts (PumpSwap does;
+  Raydium v4/CPMM and Meteora hold them under a vault authority), so on those only the curve emptying ends the run;
+  the creator is the create's fee payer, so a relayer or launchpad paying for the create is read as the creator; untipped buys signed by several wallets aren't this flag; a second bundle landing right
+  after the first (transactions 6 on) isn't added; the 5-transaction window always starts at the create, so a bundle
+  that starts a transaction or more after it is cut short; when the bundle folds into the creation-slot line, that
+  line's later buys in the same slot (outside the bundle) aren't shown; it needs Helius
+  (transaction order inside the slot), and on other RPCs it is listed under "Couldn't check".
+- **Same-transaction handoff (flag ID POOL_WASH_HANDOFF, a historical name):** on EVM, in the first 300 s after
   trading opens, a wallet sells into the pool and, in a transaction it sent itself, the pool hands the coin to a
   different plain wallet. Two or more of these handing 3%+ of
   supply, or one of 2%+ to a wallet sharing a funder with the seller or creator, fire. The transaction that seeds the
@@ -113,7 +141,16 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   holdings that can't be read are left out of the flag. When the full transfer history was too long to replay, the
   window is read again from the mint, capped like any log read: a launch with more transfers than that cap before the
   window ends says it couldn't read the first 300 s.
-- **Creator-linked wallets (EVM only):** plain wallets the creator or its funder paid at least 0.001 of the native
+  On Solana it runs in the first 180 s after trading opens (EVM stays 300 s), on the launch window the check already
+  reads, with the same thresholds and the same "Same-transaction handoff:" line, plus a Solana-only "Paid handoff:"
+  line: a wallet sells 1%+ of supply and other wallets buy within 2 slots, each paid by a transaction the seller
+  signed (0.003 SOL or more, wrapped SOL, the coin, or the pool's quote token; an account's rent alone isn't paying)
+  or sharing a first funder with the seller or creator. Known limits: only transactions that touch the coin are read,
+  so a payment sent in a separate transaction that doesn't (a plain SOL send before the buy) isn't seen; on a busy
+  launch only the first 150 transactions are read, and the lines say how many seconds that covered; funder lookups
+  stop after 40 reads or 20 s, and a buyer with 1,000+ transactions has no traceable first funder, so those say
+  "couldn't check" instead of counting; a funder with 500+ transactions (an exchange, a faucet, a bot) never links.
+- **Creator-linked wallets:** plain wallets the creator or its funder paid at least 0.001 of the native
   coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
   launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL
   payments, wages) aren't counted. It fires at 3+ such wallets that bought from a pool or at launch, whose net take
@@ -128,6 +165,28 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   transfers are ignored); a pool missing from the pair list isn't counted; a buy that reaches a wallet through an
   intermediary contract isn't credited to it. A cut-short trace, an RPC without archive nonce history, an unreadable
   payer or paid wallet, or a launch with no traceable creator or funder says so.
+  **On Solana** the same rule runs on SOL (the flag says "paid by the creator or a wallet that paid it"): the
+  creator and up to 3 wallets that paid it SOL (plain
+  transfers of 0.003 SOL or more inside the window, plus the one that paid it in its first transaction), most-paid
+  first, are traced from 48 hours before launch to 24 hours after; a send counts when it is a plain SOL transfer of
+  0.003 SOL or more (above a token account's rent) in a transaction that calls nothing but the System, Compute Budget
+  and Memo programs, or one in which the receiver co-signs and buys the coin, to an on-curve wallet that is empty or
+  System-owned, so pump.fun creator rewards and fees, tips inside swaps, migrations and program-owned accounts drop
+  out. A payer with more than 500 transactions inside that window isn't traced (serial deployers are busy for life, so
+  only the window counts); a busy creator is a couldn't-check line. Each paid wallet's trades come from its token
+  account for the coin, counted by owner. It needs a Helius RPC whose plan has getTransactionsForAddress and stops at
+  600 Helius credits a check (credit counts are estimates from Helius's price list, not read back from Helius); a
+  spent budget or time limit says the count is a floor. No live Solana positive has been found yet (Dec 2026: the
+  creators of three Proxima-tagged launches paid none of their launch buyers), so it is tested on synthetic launches.
+  Solana limits: funding through an exchange or Proxima's "CEX Funding" isn't seen; wallets funded more than 48 hours
+  before launch are missed (Proxima advises funding 24 hours or more ahead); of a creator paid by many wallets at once
+  only the 3 that paid most are traced; SOL sent through any other program (a multisend), as the funding of a
+  createAccount or as wrapped SOL isn't counted; receivers aren't checked against exchange wallets; a window whose
+  pages come back short says it was only partly read; coin held outside a wallet's associated token account isn't
+  read; a drip seller's history is read to 300 transactions, so its later sells are cut short. A quiet exchange or
+  OTC wallet (under 500 transactions in the window) that paid the creator is traced as a root and links its withdrawers.
+  A claim from a program-owned distributor (a Streamflow-style PDA) counts as a buy, so a creator that gas-drops
+  community wallets that then claim 5% or more can fire.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

@@ -97,7 +97,7 @@ class RealChain(unittest.TestCase):
         self.assertEqual((primary["code"], primary["severity"]), ("POOL_WASH_HANDOFF", 3))
         self.assertIn("handed the coin to other wallets in the same transaction", primary["verdict"])
         rows = [rule.code for rule in verdict.RULES]
-        self.assertEqual(rows.index("POOL_WASH_HANDOFF"), rows.index("ATOMIC_LAUNCH_BUNDLE") + 1)
+        self.assertEqual(rows.index("POOL_WASH_HANDOFF"), len(rows) - rows[::-1].index("ATOMIC_LAUNCH_BUNDLE"))
 
     def test_pocket_clean_launch_never_fires(self):
         self.assertEqual(run(fixture("pocket")), (None, None))

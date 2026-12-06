@@ -26,14 +26,15 @@ import time
 import pool_wash
 import solana_check
 
-WINDOW_S = pool_wash.WINDOW_S
+WINDOW_S = 180  # launch_check.LAUNCH_WINDOW_S, the window solana_check reads (passed in as cc there, never imported)
 SLOTS = 2
 SECONDS = pool_wash.SECONDS
 READ_CAP = 40
 TOKEN_PROGRAMS = ("spl-token", "spl-token-2022")
 TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
 INIT_ACCOUNT = ("initializeAccount", "initializeAccount2", "initializeAccount3")
-CANT = pool_wash.CANT
+CANT = (f"Same-transaction handoff: ran out of time or RPC calls before the sells in the first {WINDOW_S} s were "
+        "checked, so it wasn't checked.")
 NO_OPEN = pool_wash.NO_OPEN
 NOT_FOUND = pool_wash.NOT_FOUND
 NO_FUNDER_SAME = ("Same-transaction handoff: a sell handed 2% of supply or more to another wallet in the same "
@@ -341,7 +342,7 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, holdin
     """(found or None, couldn't-check lines). supply: the launch denominator (solana_check.launch_supply).
     funder(wallet) -> its first funder or None, raising pool_wash.FunderNotFound when it can't be found;
     holding(wallet) -> the coin it holds now (ui). read_until: the time up to which the launch window was read in
-    full; earlier than 300 s after trading opened makes the counts floors."""
+    full; earlier than WINDOW_S after trading opened makes the counts floors."""
     s = scan(txs, mint, kinds, rows)
     if not supply or s["open"] is None:
         return None, []

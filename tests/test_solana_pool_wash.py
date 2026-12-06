@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
+import launch_check  # noqa: E402
 import pool_wash  # noqa: E402
 import solana_check  # noqa: E402
 import solana_pool_wash as spw  # noqa: E402
@@ -140,7 +141,7 @@ def kinds(*people):
 
 
 def run(txs, people, **kw):
-    kw.setdefault("read_until", T0 + 300)
+    kw.setdefault("read_until", T0 + spw.WINDOW_S)
     return spw.check(txs, MINT, kinds(*people), SUPPLY, creator="Creator", **kw)
 
 
@@ -320,18 +321,22 @@ class SameTransaction(unittest.TestCase):
         self.assertEqual(lines, ["Same-transaction handoff: couldn't read 2 transactions in full, so they weren't "
                                  "counted."])
 
+    def test_the_window_is_the_180_s_solana_check_reads_and_evm_keeps_300(self):
+        self.assertEqual((spw.WINDOW_S, launch_check.LAUNCH_WINDOW_S, pool_wash.WINDOW_S), (180, 180, 300))
+        self.assertIn("first 180 s", spw.CANT)
+
     def test_after_the_window_is_not_counted(self):
-        late = handoff(1000, 2, "S2", 1.5, "R2", t=301)
+        late = handoff(1000, 2, "S2", 1.5, "R2", t=181)
         self.assertEqual(run([create(), handoff(103, 5, "S1", 2.0, "R1"), late], ("S1", "S2", "R1", "R2"),
                              funder=lambda w: None), (None, []))
 
     def test_a_window_read_only_in_part_is_said_and_makes_counts_floors(self):
         txs = [create(), handoff(103, 5, "S1", 2.0, "R1")]
-        self.assertEqual(run(txs, ("S1", "R1"), read_until=T0 + 180, funder=lambda w: None),
-                         (None, ["Same-transaction handoff: only the first 180 s after trading opened were read, so "
+        self.assertEqual(run(txs, ("S1", "R1"), read_until=T0 + 120, funder=lambda w: None),
+                         (None, ["Same-transaction handoff: only the first 120 s after trading opened were read, so "
                                  "later sells weren't checked."]))
         txs.append(handoff(106, 2, "S2", 1.5, "R2"))
-        found, lines = run(txs, ("S1", "S2", "R1", "R2"), read_until=T0 + 180)
+        found, lines = run(txs, ("S1", "S2", "R1", "R2"), read_until=T0 + 120)
         self.assertFalse(found["exact"])
         self.assertTrue(spw.flag_text(found).startswith("Same-transaction handoff: at least 2 sells handed at least "
                                                         "3.5% of supply to at least 2 other wallets"))

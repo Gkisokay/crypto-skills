@@ -1914,6 +1914,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
                 return finish(
                     r, rpc, addr, unit, total, burned, None, head, timer=timer,
                     run_serial=serial, deep=deep, early_callback=early_callback,
+                    cluster_cant=cluster_selling.QUICK,
                 )
             old = True
             if any_age is None:
@@ -1959,7 +1960,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         return finish(
             r, rpc, addr, unit, total, burned, None, head,
             rug_from=None if out_of_history else anchor, lp_history=not old, timer=timer,
-            run_serial=serial, deep=deep, early_callback=early_callback,
+            run_serial=serial, deep=deep, early_callback=early_callback, cluster_cant=cluster_selling.NO_LAUNCH,
         )
 
     t0 = int(mint["blockNumber"], 16)
@@ -2403,7 +2404,7 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None, too_many=False, lp_history=True,
            timer=None, launch_ts=None, run_creator_history=False, run_serial=True, deep=False,
            early_callback=None, post_early_stage=None, prestarted=None, replay_state=None, trade_sources=None,
-           recent_from_block=None):
+           recent_from_block=None, cluster_cant=None):
     import dump_explainer as dump_checks
     import serial_launcher as serial_checks
 
@@ -2718,6 +2719,8 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
             deep_stages.append(("cluster_selling", lambda: timed_stage("cluster_selling", cluster_stage)))
         else:
             extra_cant.append(cluster_selling.NO_REPLAY if not complete else cluster_selling.NO_ROOT)
+    if cluster_cant:
+        extra_cant.append(cluster_cant)
     deep_outcomes = run_parallel_stages(
         deep_stages, max_workers=len(deep_stages), rpc=rpc,
         cancel_events=(post_early_ready, network_ready),

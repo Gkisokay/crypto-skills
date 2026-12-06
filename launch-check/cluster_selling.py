@@ -39,7 +39,9 @@ BLOCK_MARGIN = 1.5  # block-time drift allowance when turning the time window in
 LABEL = "Creator-linked wallets"
 NO_REPLAY = f"{LABEL}: couldn't check: the transfer history was too long to replay."
 NO_ROOT = f"{LABEL}: couldn't check: no traceable creator or funder."
-ADDRESS = re.compile(r"0x[0-9a-fA-F]{40,}")
+NO_LAUNCH = f"{LABEL}: couldn't check: no launch block."
+QUICK = f"{LABEL}: couldn't check: skipped by --quick."
+ADDRESS = re.compile(r"0x[0-9a-fA-F]{8,}")  # copied RPC errors are cut at 160 chars, which can cut an address
 
 
 class TradeStats:
@@ -72,8 +74,9 @@ class TradeStats:
         row[6] = block if row[6] is None else max(row[6], block)
 
     def add(self, block, frm, to, raw, tx=None):
-        if raw:
-            self.first_receive.setdefault(to, block)
+        if not raw:
+            return
+        self.first_receive.setdefault(to, block)
         if tx != self._tx:
             self._tx, self._sent = tx, {}
         if frm in self.sources and to not in self.sources:
@@ -154,6 +157,7 @@ def assess(funded, trades, balances, supply, early_buyers):
         "held": sum(held[w] for w in market) / supply,
         "held_direct": sum(held[w] for w in linked if w not in market) / supply,
         "holding": sum(1 for w in market if held[w] > MIN_HOLD_SHARE * supply),
+        "holding_direct": sum(1 for w in linked if w not in market and held[w] > 0),
         "parked": _parked([held[w] / supply for w in market]),
         "recent": {"sellers": len(recent), "sold": sum(stats[w][5] for w in recent) / supply,
                    "sells": sum(stats[w][4] for w in recent),
@@ -202,6 +206,10 @@ def flag_text(found, last_sell_age_s=None, sell_span_s=None):
     if found.get("parked"):
         p = found["parked"]
         parts.append(f"; {p['count']} of them are parked at {p['low']:.2%}-{p['high']:.2%} each, just under 1%")
+    if found.get("held_direct", 0) > 0:
+        n = found["holding_direct"]
+        parts.append(f"; {_count(n, 'more linked wallet')} hold{'s' if n == 1 else ''} {_pct(found['held_direct'], 1)} "
+                     f"{'it' if n == 1 else 'they'} got directly")
     recent = found["recent"]
     if found["sells"]:
         parts.append(f". Last 24 h: {_count(recent['sellers'], 'wallet')} sold {_pct(recent['sold'], 2)} of supply "
@@ -219,6 +227,16 @@ def _int(value):
 
 def _nonce(value):
     return None if value is None else _int(value)
+
+
+def _block_ts(row):
+    value = row.get("timestamp") if isinstance(row, dict) else None
+    if value is None:
+        return None
+    try:
+        return _int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_person(code):
@@ -241,7 +259,7 @@ def add_evm_cluster_selling(cc, rpc, r, head, supply_raw, balances, trades, cloc
         result["cant_check"].append(NO_ROOT)
         return result
     if launch.get("ts") is None or launch.get("block") is None:
-        result["cant_check"].append(f"{LABEL}: couldn't check: no launch block.")
+        result["cant_check"].append(NO_LAUNCH)
         return result
     budget = creator_network.BudgetRpc(rpc, started + TRACE_SECONDS, TRACE_CALL_CAP, result, clock)
     funder = ((r.get("creator_funding") or {}).get("funder") or "").lower()
@@ -314,18 +332,19 @@ def add_evm_cluster_selling(cc, rpc, r, head, supply_raw, balances, trades, cloc
                                                        ("eth_getBlockByNumber", [hex(last), False])])
                 except (RuntimeError, TimeoutError, OSError, ValueError, KeyError, TypeError, IndexError):
                     head_row = last_row = None
-                if last_row and last_row.get("timestamp") is not None:
-                    last_ts = _int(last_row["timestamp"])
+                last_ts, head_ts = _block_ts(last_row), _block_ts(head_row)
+                if last_ts is not None:
                     span = max(last_ts - t0_ts, 0)
-                    if head_row and head_row.get("timestamp") is not None:
-                        age = max(_int(head_row["timestamp"]) - last_ts, 0)
+                    if head_ts is not None:
+                        age = max(head_ts - last_ts, 0)
             r.setdefault("extra_flags", []).append(flag_text(found, age, span))
     except (RuntimeError, TimeoutError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
         reason = "time or call budget ran out" if isinstance(error, TimeoutError) else type(error).__name__
         result["cant_check"].append(f"{LABEL}: couldn't finish the creator/funder trace ({reason}).")
     finally:
         for line in history["cant_check"]:
-            line = f"{LABEL}: {ADDRESS.sub('a wallet', line)}"
+            line = ADDRESS.sub("a wallet", line).replace("creator-network deadline reached", "time ran out")
+            line = f"{LABEL}: {line}"
             if line not in result["cant_check"]:
                 result["cant_check"].append(line)
         if history["capped"]:

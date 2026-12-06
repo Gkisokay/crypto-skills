@@ -114,8 +114,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   hop further out are missed; a linked wallet adding or removing pool liquidity counts as a sell or buy; a team that
   only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
   the same; a dust transfer sent before the payment makes a wallet look paid after it had the coin (zero-amount
-  transfers are ignored). A cut-short trace, an RPC without archive nonce history, an unreadable payer or paid wallet,
-  or a launch with no traceable creator or funder says so.
+  transfers are ignored); a pool missing from the pair list isn't counted; a buy that reaches a wallet through an
+  intermediary contract isn't credited to it. A cut-short trace, an RPC without archive nonce history, an unreadable
+  payer or paid wallet, or a launch with no traceable creator or funder says so.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

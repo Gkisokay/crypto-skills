@@ -5,6 +5,7 @@ import time
 WALLET_TX_CAP = 40
 EVM_NONCE_PROBES = 8
 NO_ARCHIVE = "couldn't check: RPC has no archive nonce history"
+NO_NONCE = "no transaction count returned"
 
 
 def _int(value):
@@ -77,6 +78,9 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
         except RuntimeError as error:
             nonce_failure(error)
             return []
+        if nonce_hex is None:
+            nonce_failure(RuntimeError(NO_NONCE))
+            return []
         nonce_count = _int(nonce_hex)
         counts = {0: 0, head: nonce_count}
         floor = 0
@@ -87,6 +91,9 @@ def evm_sent_transactions(rpc, wallet, head=None, deadline=None, state=None, cap
                 lo_hex, hi_hex = batch([("eth_getTransactionCount", [wallet, hex(b)]) for b in (lo, hi)])
             except RuntimeError as error:
                 nonce_failure(error)
+                return []
+            if lo_hex is None or hi_hex is None:
+                nonce_failure(RuntimeError(NO_NONCE))
                 return []
             floor, nonce_count = counts[lo], counts[hi] = _int(lo_hex), _int(hi_hex)
         first_nonce = max(nonce_count - cap, floor)

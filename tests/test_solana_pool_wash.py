@@ -144,6 +144,17 @@ def run(txs, people, **kw):
     return spw.check(txs, MINT, kinds(*people), SUPPLY, creator="Creator", **kw)
 
 
+def token_2022(txs):
+    """The same transactions with every SPL token instruction parsed as Token-2022's."""
+    for t in txs:
+        groups = [t["transaction"]["message"].get("instructions") or []]
+        groups += [g["instructions"] for g in t["meta"].get("innerInstructions") or []]
+        for ix in (ix for g in groups for ix in g):
+            if ix.get("program") == "spl-token":
+                ix["program"] = "spl-token-2022"
+    return txs
+
+
 def paid_sell(slot, index, seller, share, buyers, quote=True, rent_paid=True):
     extra, balances = [], {}
     for b in buyers:
@@ -239,6 +250,11 @@ class SameTransaction(unittest.TestCase):
                                                                                     fee=0.25)]
         found, lines = run(txs, ("S1", "S2", "R1", "R2"))
         self.assertIsNone(found)
+
+    def test_token_2022_instructions_count_like_spl_token(self):
+        txs = token_2022([create(), handoff(103, 5, "S1", 2.0, "R1"), handoff(106, 2, "S2", 1.5, "R2")])
+        found, _ = run(txs, ("S1", "S2", "R1", "R2"))
+        self.assertEqual((found["rule"], found["handoffs"]), ("same_tx", 2))
 
     def test_receivers_are_counted_by_owner_not_token_account(self):
         two = tx(103, 5, ["S1"], {("Pool", MINT, 0): (pct(50), pct(50)), ("S1", MINT, 0): (pct(4), 0.0),
@@ -346,6 +362,12 @@ class DistinctTransactions(unittest.TestCase):
             txs = [create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"], quote=quote, rent_paid=rent_paid),
                    buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
             self.assertIsNotNone(run(txs, ("S", "B1", "B2"))[0], (quote, rent_paid))
+
+    def test_a_token_2022_payment_links(self):
+        txs = token_2022([create(), paid_sell(110, 4, "S", 5.0, ["B1", "B2"], rent_paid=False), buy(110, 5, "B1", 2.0),
+                          buy(111, 0, "B2", 1.5)])
+        found, _ = run(txs, ("S", "B1", "B2"))
+        self.assertEqual((found["rule"], found["handoffs"]), ("paid", 2))
 
     def test_dip_buyers_the_seller_did_not_pay_do_not_fire(self):
         txs = [create(), sell(110, 4, "S", 5.0), buy(110, 5, "Bot1", 2.0), buy(111, 0, "Bot2", 1.5),

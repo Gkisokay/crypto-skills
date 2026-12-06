@@ -30,6 +30,7 @@ WINDOW_S = pool_wash.WINDOW_S
 SLOTS = 2
 SECONDS = pool_wash.SECONDS
 READ_CAP = 40
+TOKEN_PROGRAMS = ("spl-token", "spl-token-2022")
 TOKEN_MOVES = ("transfer", "transferChecked", "transferCheckedWithFee")
 INIT_ACCOUNT = ("initializeAccount", "initializeAccount2", "initializeAccount3")
 CANT = pool_wash.CANT
@@ -78,7 +79,7 @@ def _token_accounts(tx, keys, ixs):
             out[keys[b["accountIndex"]]] = (b["owner"], b.get("mint"))
     for ix in ixs or []:
         kind, info = _parsed(ix)
-        if ix.get("program") == "spl-token" and kind in INIT_ACCOUNT:
+        if ix.get("program") in TOKEN_PROGRAMS and kind in INIT_ACCOUNT:
             out.setdefault(info.get("account"), (info.get("owner"), info.get("mint")))
         elif ix.get("program") == "spl-associated-token-account" and kind in ("create", "createIdempotent"):
             out.setdefault(info.get("account"), (info.get("wallet"), info.get("mint")))
@@ -104,7 +105,7 @@ def _coin_moves(tx, mint, ixs, accounts):
     moves = []
     for ix in ixs:
         kind, info = _parsed(ix)
-        if ix.get("program") != "spl-token":
+        if ix.get("program") not in TOKEN_PROGRAMS:
             continue
         if kind in TOKEN_MOVES:
             src, dst = info.get("source"), info.get("destination")
@@ -208,7 +209,7 @@ def _pays(it, payer, wallet):
             if (kind in ("createAccount", "createAccountWithSeed") and info.get("source") == payer
                     and wallet in (info.get("newAccount"), owner(info.get("newAccount")))):
                 return True
-        elif ix.get("program") == "spl-token" and kind in TOKEN_MOVES:
+        elif ix.get("program") in TOKEN_PROGRAMS and kind in TOKEN_MOVES:
             by = {info.get("authority"), info.get("multisigAuthority"), owner(info.get("source"))}
             if payer in by and owner(info.get("destination")) == wallet and _raw(info) > 0:
                 return True

@@ -165,7 +165,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   transfers are ignored); a pool missing from the pair list isn't counted; a buy that reaches a wallet through an
   intermediary contract isn't credited to it. A cut-short trace, an RPC without archive nonce history, an unreadable
   payer or paid wallet, or a launch with no traceable creator or funder says so.
-  **On Solana** the same rule and wording run on SOL: the creator and up to 3 wallets that paid it SOL (plain
+  **On Solana** the same rule runs on SOL (the flag says "paid by the creator or a wallet that paid it"): the
+  creator and up to 3 wallets that paid it SOL (plain
   transfers of 0.003 SOL or more inside the window, plus the one that paid it in its first transaction), most-paid
   first, are traced from 48 hours before launch to 24 hours after; a send counts when it is a plain SOL transfer of
   0.003 SOL or more (above a token account's rent) in a transaction that calls nothing but the System, Compute Budget
@@ -182,7 +183,10 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   only the 3 that paid most are traced; SOL sent through any other program (a multisend), as the funding of a
   createAccount or as wrapped SOL isn't counted; receivers aren't checked against exchange wallets; a window whose
   pages come back short says it was only partly read; coin held outside a wallet's associated token account isn't
-  read; a drip seller's history is read to 300 transactions, so its later sells are cut short.
+  read; a drip seller's history is read to 300 transactions, so its later sells are cut short. A quiet exchange or
+  OTC wallet (under 500 transactions in the window) that paid the creator is traced as a root and links its withdrawers.
+  A claim from a program-owned distributor (a Streamflow-style PDA) counts as a buy, so a creator that gas-drops
+  community wallets that then claim 5% or more can fire.
 - **Likely bundle:** near-identical buys by several wallets within seconds of trading opening usually mean one
   operator split size across wallets, even if the funding path is hidden. Sniper bots can produce a similar pattern.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the

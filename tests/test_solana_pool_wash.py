@@ -399,6 +399,17 @@ class SameTransaction(unittest.TestCase):
         self.assertEqual((found["seconds"], found["opening_slot"]), (0, False))
         self.assertIn(" within 1 s of launch", spw.flag_text(found))
 
+    def test_a_block_time_before_trading_opened_counts_as_0_s_not_negative(self):
+        found, _ = run([create(), handoff(103, 5, "S1", 2.0, "R1", t=-5), handoff(106, 2, "S2", 1.5, "R2", t=-3)],
+                       ("S1", "S2", "R1", "R2"))
+        self.assertEqual(found["seconds"], 0)
+        self.assertIn(" within 1 s of launch", spw.flag_text(found))
+        early = [paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(110, 6, "B2", 1.5)]
+        for t in early:
+            t["blockTime"] = T0 - 5
+        found, _ = run([create()] + early, ("S", "B1", "B2"))
+        self.assertEqual((found["rule"], found["seconds"]), ("paid", 0))
+
     def test_after_the_window_is_not_counted(self):
         late = handoff(1000, 2, "S2", 1.5, "R2", t=181)
         self.assertEqual(run([create(), handoff(103, 5, "S1", 2.0, "R1"), late], ("S1", "S2", "R1", "R2"),

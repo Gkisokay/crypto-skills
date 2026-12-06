@@ -539,7 +539,7 @@ def _found_same(s, cands, supply, start, complete, holding, budget):
             "sellers": len({p["seller"] for p in pairs}),
             "receivers": len(wallets), "sold_share": min(sum(p["sold"] for p in pairs) / supply, 1.0),
             "handed_share": min(handed / supply, 1.0),
-            "seconds": max((p["item"]["time"] or start) - start for p in pairs),
+            "seconds": max(0, max((p["item"]["time"] or start) - start for p in pairs)),
             "opening_slot": all(p["item"]["slot"] == s["open"]["slot"] for p in pairs),
             "shared_funder": any(c["shared"] is True for c in cands), "exact": complete and not s["loose"],
             "held_now": _held(wallets, holding, budget, supply), "wallets": wallets, "reads": budget.reads}
@@ -554,7 +554,7 @@ def _found_near(s, cands, supply, start, complete, holding, budget):
     paid = [k for k in links if k["paid"] is True]
     return {"rule": "paid", "handoffs": len(links), "sells": len(sells), "sellers": len({k["seller"] for k in links}),
             "receivers": len(wallets), "sold_share": min(sold / supply, 1.0), "handed_share": min(bought / supply, 1.0),
-            "seconds": max(max(k["sell"]["time"] or start, k["buy"]["time"] or start) - start for k in links),
+            "seconds": max(0, max(max(k["sell"]["time"] or start, k["buy"]["time"] or start) - start for k in links)),
             "opening_slot": all(k["sell"]["slot"] == k["buy"]["slot"] == s["open"]["slot"] for k in links),
             "paid_all": len(paid) == len(links),
             "from_sell_tx": all(k["payer"] is k["sell"] for k in paid),

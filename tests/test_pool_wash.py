@@ -352,6 +352,28 @@ class Rules(unittest.TestCase):
         self.assertEqual(cant, "Pool wash handoff: a sell handed 2% of supply or more to another wallet in the same "
                                "transaction, but who funded that wallet couldn't be found, so it wasn't checked.")
 
+    def test_a_receiver_paid_inside_a_contract_call_says_so(self):
+        # paid by an internal transfer (a 7702 batch, a disperse contract): no tx in its funding block is sent to it
+        class Internal(FundedRpc):
+            def _one(self, method, params):
+                got = super()._one(method, params)
+                if method == "eth_getBlockByNumber":
+                    for tx in got["transactions"]:
+                        tx["to"] = "0x" + "11" * 20
+                return got
+
+        self.assertEqual(self.receiver_funded(Internal), (None, pw.NOT_FOUND))
+
+    def test_a_creator_funded_before_the_lookback_says_so(self):
+        self.T0 = 2_000_000
+        d, receiver = self.world([0.025]), "0x" + "81" * 20
+        rpc = FundedRpc(d, {self.CREATOR: (100, self.FUNDER), "0x" + "11" * 20: (self.T0 - 1_000, "0x" + "98" * 20),
+                            receiver: (self.T0 + 1_000, self.FUNDER)})
+        funder = cc.pool_wash_funder(self.T0, self.T0 + 300, self.T0 + 5_000, 1.0)
+        found, cant = pw.check(rpc, d["token"], d["logs"], set(d["targets"]), d["launch_tx"], d["supply"], d["t0"],
+                               d["block_time"], creator=d["creator"], funder=funder, call_cap=5_000)
+        self.assertEqual((found, cant), (None, pw.NOT_FOUND))
+
     def test_a_receiver_that_never_held_native_coin_is_quiet(self):
         # no native coin at the head and it never sent a transaction, so none ever left it: it was never funded
         self.assertEqual(self.receiver_funded(funded=False), (None, None))

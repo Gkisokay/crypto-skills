@@ -2428,8 +2428,9 @@ def first_funder(rpc, wallet, t0, end, bt, budget_s=None, lookback_days=None):
 def pool_wash_funder(t0, end, head, bt):
     """funder(rpc, wallet, receiver=False) for pool_wash.check: the wallet's first native funder or None, searched up
     to end, or up to head for a receiving wallet (a waiting wallet is often funded later). first_funder reads a lookup
-    that ran out of budget, found nothing on an RPC without old balances, or whose balance search failed, as no
-    funder; this raises instead, so the check says it wasn't checked.
+    that ran out of budget, found nothing on an RPC without old balances, whose balance search failed, or whose wallet
+    was funded before the lookback or inside a contract call, as no funder; this raises instead, so the check says it
+    wasn't checked.
 
     The balance search assumes the wallet still holds native coin at the end of its range. When it holds none there,
     only a wallet that never sent a transaction is unfunded (native coin leaves a wallet only by a transaction it
@@ -2449,7 +2450,10 @@ def pool_wash_funder(t0, end, head, bt):
             raise TimeoutError("pool wash funder lookups ran out of budget")
         if hit is None and not scratch["launch"]["funding_method"].startswith("first-funded block"):
             raise pool_wash.FunderNotFound(wallet)  # the balance search failed and the block scan found nothing
-        return hit, bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
+        empty = bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
+        if hit is None and not empty:  # funded before the lookback, or inside a contract call it can't attribute
+            raise pool_wash.FunderNotFound(wallet)
+        return hit, empty
 
     def nonce(rpc, wallet, block):
         return int(rpc.call("eth_getTransactionCount", [wallet, hex(block)]), 16)

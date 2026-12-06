@@ -107,7 +107,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   supply, or one of 2%+ to a wallet sharing a funder with the seller or creator, fire. The transaction that seeds the
   pool isn't a sell. Known limits: a wash sent through someone else's transaction (a relayer, a smart-account bundle)
   isn't counted; a receiving wallet whose code can't be read isn't counted; on a busy launch the sells are read
-  largest first until the outcome is settled, so the flag's counts can leave out the smallest.
+  largest first until the outcome is settled, and then the flag says "at least" and gives the 300 s window, not how
+  soon. A funder that can't be found (a wallet swept of its gas, a failed balance search) is said, not read as none;
+  holdings that can't be read are left out of the flag.
 - **Creator-linked wallets (EVM only):** plain wallets the creator or its funder paid at least 0.001 of the native
   coin from 48 hours before the mint to 24 hours after it, no later than they first got the coin, that bought at
   launch, hold the coin now or sold it into a pool. Wallets paid only after they had the coin (giveaways, KOL

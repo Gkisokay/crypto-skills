@@ -1,0 +1,151 @@
+"""ATOMIC_LAUNCH_BUNDLE on Solana: wallets that bought a large share in the create transaction and the transactions
+right after it in the creation slot, when that run pays a Jito tip.
+
+Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
+on, in the creation slot, with a SOL transfer to a Jito tip account somewhere in it, is read as likely one bundle with
+the create. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
+thresholds as the EVM check (atomic_bundle.py).
+"""
+import collections
+
+import atomic_bundle
+import solana_check
+
+# Jito's 8 mainnet tip accounts, as returned by the block engine's getTipAccounts method (Jito Labs docs, "Tips")
+TIP_ACCOUNTS = frozenset({
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+})
+CANT_CHECK = ("Atomic launch bundle: couldn't read the order of the creation slot's transactions, so it wasn't checked.")
+
+
+def _keys(tx):
+    return [k["pubkey"] if isinstance(k, dict) else k for k in tx["transaction"]["message"]["accountKeys"]]
+
+
+def tipped(tx):
+    """True when the transaction raised the SOL balance of a Jito tip account."""
+    meta = tx["meta"]
+    pre, post = meta["preBalances"], meta["postBalances"]
+    return any(k in TIP_ACCOUNTS and post[i] > pre[i] for i, k in enumerate(_keys(tx)) if i < len(pre) and i < len(post))
+
+
+def minted_to(tx, mint):
+    """owner -> coin minted to its token accounts in this transaction (mintTo / mintToChecked, outer or inner)."""
+    meta = tx["meta"]
+    keys = _keys(tx)
+    owner_of, decimals = {}, None
+    for b in (meta.get("preTokenBalances") or []) + (meta.get("postTokenBalances") or []):
+        if b.get("mint") == mint and b.get("owner"):
+            owner_of[keys[b["accountIndex"]]] = b["owner"]
+            decimals = b["uiTokenAmount"]["decimals"]
+    ixs = list(tx["transaction"]["message"].get("instructions") or [])
+    for group in meta.get("innerInstructions") or []:
+        ixs += group.get("instructions") or []
+    out = collections.Counter()
+    for ix in ixs:
+        parsed = ix.get("parsed")
+        if not isinstance(parsed, dict) or parsed.get("type") not in ("mintTo", "mintToChecked"):
+            continue
+        info = parsed.get("info") or {}
+        if info.get("mint") != mint or decimals is None:
+            continue
+        raw = info["amount"] if "amount" in info else info["tokenAmount"]["amount"]
+        out[owner_of.get(info.get("account"))] += int(raw) / 10 ** decimals
+    return out
+
+
+def run_buys(run, mint, kinds):
+    """owner -> coin bought from program-owned accounts (curve, pools) in these transactions and still held at the end of
+    them. kinds: owner -> "person" | "program"; unknown owners are programs, as in solana_check.early_flows."""
+    kept = collections.Counter()
+    for tx in run:
+        minted = minted_to(tx, mint)
+        d = solana_check.owner_deltas(tx, mint)
+        net = {w: d.get(w, 0.0) - minted.get(w, 0.0) for w in set(d) | set(minted) if w}
+        people = {w: x for w, x in net.items() if kinds.get(w, "program") == "person"}
+        gains = {w: x for w, x in people.items() if x > 0}
+        prog_out = sum(-x for w, x in net.items() if kinds.get(w, "program") != "person" and x < 0)
+        people_out = sum(-x for x in people.values() if x < 0)
+        source, gained = prog_out + people_out, sum(gains.values())
+        if source > 0 and gained > 0:
+            matched = min(gained, source)
+            for w, x in gains.items():
+                kept[w] += matched * x / gained * prog_out / source
+        for w, x in people.items():
+            if x < 0 and w in kept:
+                kept[w] = max(kept[w] + x, 0.0)
+    return kept
+
+
+def creation_run(rows, txs):
+    """The create transaction (rows[0]) and the transactions at the next consecutive indices in its slot. rows: signature
+    rows with slot and transactionIndex, in the same order as txs."""
+    slot0, i = rows[0]["slot"], rows[0]["transactionIndex"]
+    if not isinstance(i, int):
+        raise ValueError("no transaction index")
+    by_index = {r["transactionIndex"]: tx for r, tx in zip(rows, txs) if r["slot"] == slot0}
+    run = []
+    while i in by_index:
+        run.append(by_index[i])
+        i += 1
+    return run
+
+
+def detect(rows, txs, mint, kinds, total):
+    """The bundle in the creation run, or None."""
+    run = creation_run(rows, txs)
+    if not total or not any(tipped(tx) for tx in run):
+        return None
+    kept = run_buys(run, mint, kinds)
+    held = {w: v for w, v in kept.items() if v >= atomic_bundle.MIN_SHARE * total}
+    share = sum(held.values()) / total
+    if len(held) < atomic_bundle.MIN_RECIPIENTS or share < atomic_bundle.MIN_TOTAL:
+        return None
+    return {"recipients": len(held), "share": share, "txs": len(run), "wallets": sorted(held), "held_now": None}
+
+
+def check(rows, txs, mint, kinds, total):
+    """(bundle or None, cant_check lines): rows without transaction indices or a malformed creation run is a
+    couldn't-check line, and the rest of the report stands."""
+    try:
+        return detect(rows, txs, mint, kinds, total), []
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None, [CANT_CHECK]
+
+
+def _where(found):
+    after = found["txs"] - 1
+    return f"the create transaction and the {after} right after it" if after else "the create transaction"
+
+
+def flag_text(found, of_same_slot=False):
+    held = f"; they hold {found['held_now']:.1%} now" if found.get("held_now") is not None else ""
+    if of_same_slot:
+        return (f"Atomic launch bundle: {found['recipients']} of the creation-slot buyers took {found['share']:.1%} of "
+                f"supply in {_where(found)}, with a Jito tip{held}.")
+    return (f"Atomic launch bundle: {found['recipients']} wallets took {found['share']:.1%} of supply in {_where(found)}, "
+            f"in the creation slot, with a Jito tip{held}.")
+
+
+def report_lines(found, same_slot, same_slot_line, suffix):
+    """The lines for the atomic bundle and the same-slot buyer flag. Same wallets: one atomic line carrying the same-slot
+    line's wallet profile (suffix). The bundle a part of the same-slot buyers: both, the atomic line without the
+    same-slot numbers. Otherwise each line as it is."""
+    if not found:
+        return [same_slot_line] if same_slot_line else []
+    if not same_slot_line:
+        return [flag_text(found)]
+    wallets, same = set(found["wallets"]), set(same_slot)
+    if wallets == same:
+        return [flag_text(found) + suffix]
+    if wallets < same:
+        return [same_slot_line, flag_text(found, of_same_slot=True)]
+    return [same_slot_line, flag_text(found)]

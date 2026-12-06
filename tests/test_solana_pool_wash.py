@@ -367,7 +367,9 @@ class SameTransaction(unittest.TestCase):
         found, lines = run(txs, ("S1", "R1"), funder=lambda w: None, read_cap=1, read_until=T0 + 120)
         self.assertIsNone(found)
         self.assertEqual(lines, [spw.CANT, "Same-transaction handoff: only the first 120 s after trading opened were "
-                                           "read, so later sells weren't checked."])
+                                           "read, so later sells weren't checked.",
+                                 "Paid handoff: only the first 120 s after trading opened were read, so later sells "
+                                 "weren't checked."])
         # the paid buys need no reads, so they still fire after the same-transaction lookups ran out
         txs += [paid_sell(110, 4, "S", 5.0, ["B1", "B2"]), buy(110, 5, "B1", 2.0), buy(111, 0, "B2", 1.5)]
         found, lines = run(txs, ("S1", "R1", "S", "B1", "B2"), funder=lambda w: None, read_cap=1)
@@ -400,7 +402,9 @@ class SameTransaction(unittest.TestCase):
         txs = [create(), handoff(103, 5, "S1", 2.0, "R1")]
         self.assertEqual(run(txs, ("S1", "R1"), read_until=T0 + 120, funder=lambda w: None),
                          (None, ["Same-transaction handoff: only the first 120 s after trading opened were read, so "
-                                 "later sells weren't checked."]))
+                                 "later sells weren't checked.",
+                                 "Paid handoff: only the first 120 s after trading opened were read, so later sells "
+                                 "weren't checked."]))
         txs.append(handoff(106, 2, "S2", 1.5, "R2"))
         found, lines = run(txs, ("S1", "S2", "R1", "R2"), read_until=T0 + 120)
         self.assertFalse(found["exact"])
@@ -724,7 +728,8 @@ class BearAndNinu(unittest.TestCase):
         # every sell in the first 5 s is under 1% of supply and paid no buyer; dip buyers near them don't count, even
         # when every wallet's first funder is the same hub, busy (an exchange) or not
         partial = ["Same-transaction handoff: only the first 5 s after trading opened were read, so later sells "
-                   "weren't checked."]
+                   "weren't checked.",
+                   "Paid handoff: only the first 5 s after trading opened were read, so later sells weren't checked."]
         self.assertEqual(self.check("solana_pool_wash_bear.json.gz"), (None, partial))
         for busy in (lambda w: w == "Hub", lambda w: False):
             self.assertEqual(self.check("solana_pool_wash_bear.json.gz", lambda w: "Hub", busy), (None, partial))

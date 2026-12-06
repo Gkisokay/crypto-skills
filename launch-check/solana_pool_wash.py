@@ -511,8 +511,8 @@ def check(txs, mint, kinds, supply, rows=None, creator=None, funder=None, busy=N
         if line:
             lines.append(line)
     if not complete:
-        lines.append(f"Same-transaction handoff: only the first {max(int(read_until - start), 0)} s after trading "
-                     "opened were read, so later sells weren't checked.")
+        lines += [f"{rule}: only the first {max(int(read_until - start), 0)} s after trading opened were read, so later "
+                  "sells weren't checked." for rule in ("Same-transaction handoff", "Paid handoff")]
     return None, lines
 
 

@@ -2215,13 +2215,21 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         dropped[wallet] -= amount
         if dropped[wallet] <= 0:
             del dropped[wallet]
-    funders = sorted({f for fs, recipients in multisend_funders
-                      if any(kinds.get(to, "").startswith("person") for to in recipients) for f in fs})
+    multisend_paid = [(fs, {to for to in recipients if kinds.get(to, "").startswith("person")})
+                      for fs, recipients in multisend_funders]
+    multisend_paid = [(fs, people_paid) for fs, people_paid in multisend_paid if people_paid]
+    funders = sorted({f for fs, _people_paid in multisend_paid for f in fs})
+    multisend_people = set().union(*(people_paid for _fs, people_paid in multisend_paid))
     if dropped:
         r["launch"]["airdropped"] = {"count": len(dropped), "share": sum(dropped.values()) / total,
                                      "wallets": [w for w, _ in dropped.most_common(MAX_AIRDROP_WALLETS)]}
         if funders:
             r["launch"]["airdropped"]["funders_not_creator"] = funders
+        if multisend_people:
+            r["launch"]["airdropped"]["multisend"] = {
+                "contracts": len(multisend_paid), "count": len(multisend_people),
+                "share": sum(multisent[w] for w in multisend_people) / total,
+            }
     saw_swap = (bool(replay_for_launch.senders_seen & swap_from) if replay_for_launch is not None else
                 any("0x" + l["topics"][1][26:] in swap_from for l in (all_logs if complete else early_logs)))
     if not saw_swap:
@@ -3101,6 +3109,14 @@ def fmt(r):
                          f"(block {L['first_buy_block']}), {human_span(L['first_buy_ts'] - L['ts'])} after the mint")
         if L.get("early_buyers") is not None and L.get("early_bought_share") is not None:
             lines.append(f"First {L.get('window_s', LAUNCH_WINDOW_S)}s of trading: {L['early_buyers']} wallets took {L['early_bought_share']:.1%} of supply")
+        multisend = (L.get("airdropped") or {}).get("multisend")
+        if multisend:
+            funders = len(L["airdropped"].get("funders_not_creator") or [])
+            lines.append(f"Before the pool, the team's multisend{'s' if multisend['contracts'] > 1 else ''} sent "
+                         f"{multisend['share']:.1%} of supply to {multisend['count']} wallets (airdrop-style; "
+                         "same-transaction presale payouts look the same)"
+                         + (f"; {funders} team wallet{'s' if funders > 1 else ''} other than the creator paid it"
+                            if funders else "") + ".")
         unresolved = L.get("funding_unresolved_count")
         if unresolved is None and isinstance(L.get("funding_unresolved"), int):
             unresolved = L["funding_unresolved"]

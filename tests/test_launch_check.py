@@ -1552,6 +1552,7 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertNotIn("funders_not_creator", air)
         self.assertFalse(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
         self.assertEqual(report["launch"]["early_buyers"], 4)
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same).", cc.fmt(report).splitlines())
 
     def test_streaming_team_wallet_paid_multisend_names_the_funder(self):
         tx = "0x" + "32" * 32
@@ -1567,6 +1568,7 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertEqual(sorted(air["wallets"]), sorted(self.DROPPED + [self.TEAM]))
         self.assertEqual(air["funders_not_creator"], [self.TEAM])
         self.assertAlmostEqual(air["share"], 0.04)
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same); 1 team wallet other than the creator paid it.", cc.fmt(report).splitlines())
 
     def test_streaming_contract_paid_by_an_outsider_once_is_not_a_multisend(self):
         history = self.multisend_history(
@@ -1585,6 +1587,7 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertTrue(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
 
     def assert_not_a_multisend(self, report, airdropped=None):
+        self.assertNotIn("multisend", cc.fmt(report))
         self.assertEqual(report["launch"].get("airdropped", {}).get("wallets"), airdropped)
         self.assertNotIn("funders_not_creator", report["launch"].get("airdropped", {}))
         self.assertTrue(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
@@ -1665,6 +1668,8 @@ class RealRpcReplayParity(unittest.TestCase):
         air = report["launch"]["airdropped"]
         self.assertEqual(sorted(air["wallets"]), sorted(self.recipients()))
         self.assertAlmostEqual(air["share"], 0.11)
+        self.assertIn("Before the pool, the team's multisends sent 11.0% of supply to 11 wallets (airdrop-style; "
+                      "same-transaction presale payouts look the same).", cc.fmt(report).splitlines())
         self.assertFalse(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
 
     def test_streaming_pool_trade_guard_error_keeps_the_contracts_as_unknown(self):
@@ -2940,6 +2945,7 @@ class SwapSourcedBuyers(unittest.TestCase):
         self.assertNotIn("funders_not_creator", r["launch"]["airdropped"])
         self.assertNotIn(self.EARLIER_SENDER, r["cant_check"])
         self.assertEqual(r["launch"]["early_buyers"], 4)
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same).", cc.fmt(r).splitlines())
 
     def test_team_wallet_paid_multisend_names_the_funder(self):
         sends = [self.log(self.MAKER, self.TEAM, 4 * 10**22, self.MINT + 1, tx="e"),
@@ -2951,6 +2957,7 @@ class SwapSourcedBuyers(unittest.TestCase):
         self.assertEqual(air["funders_not_creator"], [self.TEAM])
         self.assertAlmostEqual(air["share"], 0.04)
         self.assertNotIn(self.EARLIER_SENDER, r["cant_check"])
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same); 1 team wallet other than the creator paid it.", cc.fmt(r).splitlines())
 
     def test_contract_paid_by_an_outsider_once_is_not_a_multisend(self):
         sends = [self.log(self.MAKER, self.DISPERSER, 2 * 10**22, self.MINT + 2, tx="d")]
@@ -2965,6 +2972,7 @@ class SwapSourcedBuyers(unittest.TestCase):
         self.assertIn(self.EARLIER_SENDER, r["cant_check"])
 
     def assert_not_a_multisend(self, r, airdropped=None):
+        self.assertNotIn("multisend", cc.fmt(r))
         self.assertEqual(r["launch"].get("airdropped", {}).get("wallets"), airdropped)
         self.assertNotIn("funders_not_creator", r["launch"].get("airdropped", {}))
         self.assertIn(self.EARLIER_SENDER, r["cant_check"])
@@ -3000,10 +3008,12 @@ class SwapSourcedBuyers(unittest.TestCase):
         sends = [self.log(self.MAKER, self.TEAM, 4 * 10**22, self.MINT + 1, tx="e"),
                  self.log(self.TEAM, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
         sends += [self.log(self.DISPERSER, c, 10**22, self.MINT + 2, tx="d") for c in (self.SAFE, self.FACTORY, self.HOP)]
-        air = self.run_check(self.launch() + sends + self.pool_buys())["launch"]["airdropped"]
+        r = self.run_check(self.launch() + sends + self.pool_buys())
+        air = r["launch"]["airdropped"]
         self.assertEqual(air["wallets"], [self.TEAM])
         self.assertAlmostEqual(air["share"], 0.01)
         self.assertNotIn("funders_not_creator", air)
+        self.assertNotIn("multisend", cc.fmt(r))
 
     def test_pool_trade_guard_asks_for_at_most_10_addresses_at_a_time(self):
         sends = []

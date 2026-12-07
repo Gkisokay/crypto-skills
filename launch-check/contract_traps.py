@@ -8,22 +8,29 @@ MASK64 = (1 << 64) - 1
 EIP1967_IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
 EIP1967_BEACON_SLOT = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50"
 EIP1822_IMPL_SLOT = "0xc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876e6f6f8d54"
+# OpenZeppelin v5 ERC20Upgradeable keeps balances at this ERC-7201 slot and allowances at the next one
+ERC7201_ERC20_SLOT = 0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00
+EMPTY_POOL_USD = 100
 
 ROUTER_BY_CHAIN = {
     "ethereum": "0x7a250d5630b4cf539739df2c5dacab4c659f2488",
     "base": "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24",
     "bsc": "0x10ed43c718714eb63d5aa57b78b54704e256024e",
+    "robinhood": "0x89e5db8b5aa49aa85ac63f691524311aeb649eba",  # developers.uniswap.org v2 deployments, code checked Nov 22 2026
 }
 WRAPPED_BY_CHAIN = {
     "ethereum": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
     "base": "0x4200000000000000000000000000000000000006",
     "bsc": "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c",
+    "robinhood": "0x0bd7d308f8e1639fab988df18a8011f41eacad73",  # docs.robinhood.com L2 WETH; the router's WETH()
 }
 FACTORY_TO_ROUTER = {
     "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f": ROUTER_BY_CHAIN["ethereum"],
     "0xca143ce32fe78f1f7019d7d551a6402fc5350c73": ROUTER_BY_CHAIN["bsc"],
     "0x8909dc15e40173ff4699343b6eb8132c65e18ec6": ROUTER_BY_CHAIN["base"],
+    "0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f": ROUTER_BY_CHAIN["robinhood"],
 }
+DEX_BY_FACTORY = {"0xca143ce32fe78f1f7019d7d551a6402fc5350c73": "PancakeSwap v2"}
 
 RHO = (
     (0, 36, 3, 41, 18),
@@ -232,6 +239,16 @@ def _rpc_call(rpc, method, params):
         raise RuntimeError(str(e))
 
 
+def _is_execution_revert(e):
+    """launch_check.Rpc.call raises Reverted for JSON-RPC code 3 or a revert message; timeouts, 429s and 5xx are not reverts."""
+    msg = str(e).lower()
+    return type(e).__name__ == "Reverted" or "execution reverted" in msg or "invalid opcode" in msg
+
+
+def _is_out_of_gas(e):
+    return "out of gas" in str(e).lower()
+
+
 def _eth_call(rpc, call_obj, state_override=None):
     params = [call_obj, "latest"]
     if state_override is not None:
@@ -262,29 +279,80 @@ def _resolve_implementation(rpc, token):
             return impl, label
     beacon = _decode_addr(_rpc_call(rpc, "eth_getStorageAt", [token, EIP1967_BEACON_SLOT, "latest"]))
     if beacon and beacon != ZERO:
-        impl = _decode_addr(_eth_call(rpc, {"to": beacon, "data": "0x5c60da1b"}))
+        try:
+            impl = _decode_addr(_eth_call(rpc, {"to": beacon, "data": "0x5c60da1b"}))
+        except RuntimeError:
+            impl = None
         if impl and impl != ZERO:
             return impl, "EIP-1967 beacon slot"
     return token, "token runtime code"
 
 
 def _main_pool_and_router(rpc, chain, token, market):
+    """(pool, router, wrapped, couldn't-run line, note naming a fallback pool)."""
     if chain not in ROUTER_BY_CHAIN or chain not in WRAPPED_BY_CHAIN:
-        return None, None, None, f"Sell simulation couldn't run on {chain}: no known v2-style router mapping for this chain."
+        return None, None, None, f"Sell simulation couldn't run on {chain}: no known v2-style router mapping for this chain.", None
     pairs = [p.lower() for p in (market or {}).get("pairs") or [] if isinstance(p, str) and len(p) == 42]
     if not pairs:
-        return None, None, None, f"Sell simulation couldn't run on {chain}: no v2-style pool address was available for this token."
+        return None, None, None, f"Sell simulation couldn't run on {chain}: no v2-style pool address was available for this token.", None
     pair_liq = {k.lower(): v for k, v in ((market or {}).get("pair_liquidity") or {}).items()}
     pool = max(pairs, key=lambda p: pair_liq.get(p, 0.0))
     wrapped = WRAPPED_BY_CHAIN[chain]
-    router = ROUTER_BY_CHAIN[chain]
     t0 = _decode_addr(_eth_call(rpc, {"to": pool, "data": "0x0dfe1681"}))
     t1 = _decode_addr(_eth_call(rpc, {"to": pool, "data": "0xd21220a7"}))
     if token not in (t0, t1) or wrapped not in (t0, t1):
-        return None, None, None, f"Sell simulation couldn't run on {chain}: main pool {pool} is not a token/wrapped pair."
+        return None, None, None, f"Sell simulation couldn't run on {chain}: main pool {pool} is not a token/wrapped pair.", None
+    quote_usd = _pool_quote_usd(market, pool)
+    if quote_usd is not None and quote_usd < EMPTY_POOL_USD:
+        return None, None, None, (f"Sell simulation couldn't run: main pool {pool} holds under ${EMPTY_POOL_USD} of real money, "
+                                  "so the pool is empty; sell not simulated."), None
     factory = _decode_addr(_eth_call(rpc, {"to": pool, "data": "0xc45a0155"}))
-    router = FACTORY_TO_ROUTER.get(factory or "", router)
-    return pool, router, wrapped, None
+    router = FACTORY_TO_ROUTER.get(factory or "")
+    if not router:
+        quotes = {k.lower(): (v or "").lower() for k, v in ((market or {}).get("pair_quote_tokens") or {}).items()}
+        others = sorted((p for p in pairs if p != pool and quotes.get(p, wrapped) == wrapped),
+                        key=lambda p: pair_liq.get(p, 0.0), reverse=True)
+        v2_pool, v2_factory = _largest_known_v2_pair(rpc, token, wrapped, others)
+        if v2_pool:
+            dex = DEX_BY_FACTORY.get(v2_factory, "Uniswap v2")
+            quote_usd = _pool_quote_usd(market, v2_pool)
+            if quote_usd is not None and quote_usd < EMPTY_POOL_USD:
+                return None, None, None, (f"Sell simulation couldn't run: main pool {pool} isn't a v2 pair and the {dex} pool "
+                                          f"{v2_pool} holds under ${EMPTY_POOL_USD} of real money, so the pool is empty; "
+                                          "sell not simulated."), None
+            return v2_pool, FACTORY_TO_ROUTER[v2_factory], wrapped, None, f"Sell simulated on the {dex} pool {v2_pool}, not the main pool."
+        try:
+            is_v3 = _decode_u256(_eth_call(rpc, {"to": pool, "data": "0xddca3f43"})) is not None
+        except RuntimeError:
+            is_v3 = False
+        shape = "a v3-style pool" if is_v3 else "not a Uniswap v2 or PancakeSwap v2 pair"
+        return None, None, None, (f"Sell simulation couldn't run: main pool {pool} (factory {factory}) is {shape}; "
+                                  "only v2-style pairs are simulated."), None
+    return pool, router, wrapped, None, None
+
+
+def _largest_known_v2_pair(rpc, token, wrapped, pools):
+    """First of `pools` (largest first) made by a known v2 factory and pairing the token with the wrapped coin."""
+    for p in pools:
+        try:
+            factory = _decode_addr(_eth_call(rpc, {"to": p, "data": "0xc45a0155"}))
+            if factory not in FACTORY_TO_ROUTER:
+                continue
+            tokens = {_decode_addr(_eth_call(rpc, {"to": p, "data": sel})) for sel in ("0x0dfe1681", "0xd21220a7")}
+        except RuntimeError:
+            continue  # pools without factory()/token0() (v4 ids, other designs) can't be v2 pairs
+        if tokens == {token, wrapped}:
+            return p, factory
+    return None, None
+
+
+def _pool_quote_usd(market, pool):
+    """Real money in the pool (listed liquidity minus the coin's side), else the listed figure; None when unknown."""
+    for key in ("pair_real_liquidity", "pair_liquidity"):
+        v = {k.lower(): x for k, x in ((market or {}).get(key) or {}).items()}.get(pool)
+        if v is not None:
+            return float(v)
+    return None
 
 
 def _encode_path(path):
@@ -307,7 +375,7 @@ def _data_swap_supporting(amount_in, min_out, path, to):
     )
 
 
-def _probe_layout(rpc, token, router):
+def _probe_layout(rpc, token, router, need):
     amount = 987654321012345
     base = {token: {"stateDiff": {}}}
     try:
@@ -321,74 +389,92 @@ def _probe_layout(rpc, token, router):
         raise
 
     bal_layout = None
-    for slot in range(11):
-        for order in ("solidity", "vyper"):
-            loc = _slot_map(PROBE, slot, order)
-            ov = _deep_copy_override(base)
-            ov[token]["stateDiff"][loc] = "0x" + _u256_word(amount)
-            got = _decode_u256(_eth_call(rpc, {"to": token, "data": selector("balanceOf(address)") + _word_addr(PROBE)}, ov))
-            if got == amount:
-                bal_layout = (order, slot)
-                break
-        if bal_layout:
+    for order, slot in _layout_candidates(ERC7201_ERC20_SLOT):
+        loc = _slot_map(PROBE, slot, order)
+        ov = _deep_copy_override(base)
+        ov[token]["stateDiff"][loc] = "0x" + _u256_word(amount)
+        got = _decode_u256(_eth_call(rpc, {"to": token, "data": selector("balanceOf(address)") + _word_addr(PROBE)}, ov))
+        if got == amount:
+            bal_layout = (order, slot)
             break
     if not bal_layout:
         return None, None, ["Sell simulation couldn't run: balance storage layout not found."]
 
-    allow_layout = None
     bal_loc = _slot_map(PROBE, bal_layout[1], bal_layout[0])
-    for slot in range(11):
-        for order in ("solidity", "vyper"):
-            ov = _deep_copy_override(base)
-            ov[token]["stateDiff"][bal_loc] = "0x" + _u256_word(amount)
-            ov[token]["stateDiff"][_slot_nested(PROBE, router, slot, order)] = "0x" + _u256_word(amount)
-            got = _decode_u256(_eth_call(
-                rpc,
-                {"to": token, "data": selector("allowance(address,address)") + _word_addr(PROBE) + _word_addr(router)},
-                ov,
-            ))
-            if got == amount:
-                allow_layout = (order, slot)
-                break
-        if allow_layout:
+    allowance_data = selector("allowance(address,address)") + _word_addr(PROBE) + _word_addr(router)
+    ov = _deep_copy_override(base)
+    ov[token]["stateDiff"][bal_loc] = "0x" + _u256_word(amount)
+    if (_decode_u256(_eth_call(rpc, {"to": token, "data": allowance_data}, ov)) or 0) >= need:
+        return bal_layout, (), []  # the token already lets every holder's coins go to this spender: nothing to override
+
+    allow_layout = None
+    for order, slot in _layout_candidates(ERC7201_ERC20_SLOT + 1):
+        ov = _deep_copy_override(base)
+        ov[token]["stateDiff"][bal_loc] = "0x" + _u256_word(amount)
+        ov[token]["stateDiff"][_slot_nested(PROBE, router, slot, order)] = "0x" + _u256_word(amount)
+        got = _decode_u256(_eth_call(rpc, {"to": token, "data": allowance_data}, ov))
+        if got == amount:
+            allow_layout = (order, slot)
             break
     if not allow_layout:
         return bal_layout, None, ["Sell simulation couldn't run: allowance storage layout not found."]
     return bal_layout, allow_layout, []
 
 
+def _layout_candidates(namespaced_slot):
+    """Most tokens first: slot 0, OpenZeppelin v5 namespaced storage, then slots 1..10, then the Vyper hash order."""
+    return ([("solidity", 0), ("solidity", namespaced_slot)] + [("solidity", s) for s in range(1, 11)]
+            + [("vyper", s) for s in range(11)])
+
+
 def _simulate_sell(rpc, token, chain, market, total_supply_raw):
-    pool, router, wrapped, cant = _main_pool_and_router(rpc, chain, token, market)
+    pool, router, wrapped, cant, note = _main_pool_and_router(rpc, chain, token, market)
     if cant:
         return [], [cant]
+    flags, cant = _simulate_sell_on(rpc, token, pool, router, wrapped, total_supply_raw)
+    return flags, ([note] if note else []) + cant
 
-    bal_layout, allow_layout, layout_cant = _probe_layout(rpc, token, router)
+
+def _simulate_sell_on(rpc, token, pool, router, wrapped, total_supply_raw):
+    amount_in = max(int(total_supply_raw // 10**6), 10**6)
+    bal_layout, allow_layout, layout_cant = _probe_layout(rpc, token, router, amount_in)
     if layout_cant:
         return [], layout_cant
 
-    amount_in = max(int(total_supply_raw // 10**6), 10**6)
     path = [token, wrapped]
-    expected = _decode_u256_array(_eth_call(rpc, {"to": router, "data": _data_get_amounts_out(amount_in, path)}))
+    try:
+        expected = _decode_u256_array(_eth_call(rpc, {"to": router, "data": _data_get_amounts_out(amount_in, path)}))
+    except RuntimeError:
+        expected = []
     if len(expected) < 2 or expected[-1] <= 0:
         return [], [f"Sell simulation couldn't run: getAmountsOut returned no output for router {router}."]
     expected_out = expected[-1]
 
     ov = {
         PROBE: {"balance": hex(10**20)},
-        token: {"stateDiff": {
-            _slot_map(PROBE, bal_layout[1], bal_layout[0]): "0x" + _u256_word(amount_in),
-            _slot_nested(PROBE, router, allow_layout[1], allow_layout[0]): "0x" + _u256_word(amount_in),
-        }},
+        token: {"stateDiff": {_slot_map(PROBE, bal_layout[1], bal_layout[0]): "0x" + _u256_word(amount_in)}},
     }
+    if allow_layout:
+        ov[token]["stateDiff"][_slot_nested(PROBE, router, allow_layout[1], allow_layout[0])] = "0x" + _u256_word(amount_in)
 
     def sell_ok(min_out):
         try:
             _eth_call(rpc, {"from": PROBE, "to": router, "data": _data_swap_supporting(amount_in, min_out, path, PROBE)}, ov)
             return True, ""
         except RuntimeError as e:
+            if not _is_execution_revert(e):
+                raise
             return False, str(e)
 
-    ok0, err0 = sell_ok(0)
+    def rpc_failed(e):
+        if _is_out_of_gas(e):
+            return [], ["Sell simulation couldn't run: the sell ran out of gas, which some honeypots do; sell not simulated."]
+        return [], ["Sell simulation couldn't run: the RPC failed during the sell simulation; sell not simulated."]
+
+    try:
+        ok0, err0 = sell_ok(0)
+    except RuntimeError as e:
+        return rpc_failed(e)
     if not ok0:
         return [f"Selling reverts in simulation: {err0} (simulated sell via router {router}, pool {pool})."], []
 
@@ -396,7 +482,10 @@ def _simulate_sell(rpc, token, chain, market, total_supply_raw):
     for _ in range(7):
         mid = (lo + hi) // 2
         min_out = expected_out * (10000 - mid) // 10000
-        ok, _ = sell_ok(min_out)
+        try:
+            ok, _ = sell_ok(min_out)
+        except RuntimeError as e:
+            return rpc_failed(e)
         if ok:
             hi = mid
         else:
@@ -465,13 +554,20 @@ def check_contract_traps(rpc, token, chain, market, total_supply_raw):
     for sel, sig in TAX_GETTERS.items():
         if sel not in selectors:
             continue
-        raw = _decode_u256(_eth_call(rpc, {"to": token, "data": sel}))
+        try:
+            raw = _decode_u256(_eth_call(rpc, {"to": token, "data": sel}))
+        except RuntimeError:
+            continue
         if raw is not None and raw > 0:
             pct = raw / 100.0 if raw > 100 else float(raw)
             if 0 < pct <= 100:
                 flags.append(f"Tax getter {sig} reports {pct:.1f}% (eth_call).")
 
-    sim_flags, sim_cant = _simulate_sell(rpc, token, chain, market, int(total_supply_raw))
+    try:
+        sim_flags, sim_cant = _simulate_sell(rpc, token, chain, market, int(total_supply_raw))
+    except RuntimeError as e:
+        # kept apart so a failed sell simulation doesn't take the owner and tax checks above with it
+        sim_flags, sim_cant = [], [f"Sell simulation couldn't finish: the RPC refused or reverted one of its calls ({type(e).__name__})."]
     flags.extend(sim_flags)
     cant.extend(sim_cant)
     return {"flags": _unique(flags), "cant_check": _unique(cant)}

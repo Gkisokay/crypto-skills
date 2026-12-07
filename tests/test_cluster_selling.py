@@ -1112,8 +1112,8 @@ class LiquidityPositions(unittest.TestCase):
         swap = self.log(10, 1, zap, mgr, [cc.SWAP_V4, pid, topic(self.PM)], [-(SUPPLY // 20), 10 ** 6, 0, 0, 0, 0])
         init = self.log(5, 1, "0x" + "c7" * 32, mgr, [cc.INITIALIZE_V4, pid, topic(self.COIN), topic(self.QUOTE)],
                         [3000, 60, 0, 0, 0])
-        receipts = [{"transactionHash": zap, "logs": [swap, plus, self.transfer(10, 0, zap, self.COIN, self.W, mgr,
-                                                                                   SUPPLY // 10)]}]
+        receipts = [{"transactionHash": zap, "from": self.W,
+                     "logs": [swap, plus, self.transfer(10, 0, zap, self.COIN, self.W, mgr, SUPPLY // 10)]}]
         trades = cs.TradeStats({mgr}, 0)
         trades.add(10, self.W, mgr, SUPPLY // 10, zap)
         found = self.run_lp([plus, init, self.nft(10, zap, self.PM, ZERO_ADDR, self.W, 7)], receipts,
@@ -1137,6 +1137,35 @@ class LiquidityPositions(unittest.TestCase):
         found = self.run_lp([mint, burn, lp_in, lp_back, lp_out], receipts, self.calls(self.POOL, self.QUOTE, self.COIN),
                             trades)
         self.assertEqual(found["lp_sold"], 500 * E18 / SUPPLY)
+
+    def test_a_v4_swap_by_someone_else_in_the_same_bundle_isnt_the_wallets(self):
+        mgr, pid, other = addr(0x4444), "0x" + "ee" * 32, addr(0x777)
+        bundle = "0x" + "c8" * 32
+        plus = self.log(10, 2, bundle, mgr, [cc.MODIFY_V4, pid, topic(self.PM)], [600, 1200, 5000, 7])
+        swap = self.log(10, 1, bundle, mgr, [cc.SWAP_V4, pid, topic(self.PM)], [-(SUPPLY // 20), 10 ** 6, 0, 0, 0, 0])
+        init = self.log(5, 1, "0x" + "c9" * 32, mgr, [cc.INITIALIZE_V4, pid, topic(self.COIN), topic(self.QUOTE)],
+                        [3000, 60, 0, 0, 0])
+        receipts = [{"transactionHash": bundle, "from": addr(0xB0B),  # a bundler: the swap is another user's
+                     "logs": [swap, plus, self.transfer(10, 0, bundle, self.COIN, self.W, mgr, SUPPLY // 10),
+                              self.transfer(10, 3, bundle, self.COIN, other, mgr, SUPPLY // 20),
+                              self.transfer(10, 4, bundle, self.QUOTE, mgr, other, 10 ** 6)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 10, bundle)
+        found = self.run_lp([plus, init, self.nft(10, bundle, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["sells"], found["buys"]), (0, 0))
+
+    def test_pair_tokens_passed_on_in_the_same_transaction_keep_the_position_open(self):
+        add = "0x" + "b7" * 32
+        locker = addr(0x10C)
+        mint = self.log(10, 3, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, 1000 * E18])
+        lp_in = self.transfer(10, 1, add, self.POOL, ZERO_ADDR, self.W, 100)
+        locked = self.transfer(10, 4, add, self.POOL, self.W, locker, 100)
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, 1000 * E18, add)
+        found = self.run_lp([mint, lp_in, locked], [{"transactionHash": add, "logs": [lp_in, mint, locked]}],
+                            self.calls(self.POOL, self.QUOTE, self.COIN), trades)
+        self.assertEqual((found["sells"], found["lp_sold"], found["lp_bought"]), (0, 0, 0))
 
     def test_without_lp_data_assess_counts_as_before(self):
         trades = cs.TradeStats({self.POOL}, 0)

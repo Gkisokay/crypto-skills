@@ -171,7 +171,10 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   hop further out are missed; v4 removes include the fees they collect (slightly raising "out for" and "bought"), a
   native-ETH quote on v4 isn't measured, and another token moved through the v4 PoolManager in the same transaction
   counts toward that position; a v3 Collect or v2 Burn paid to a router (a remove to native ETH) in a transaction
-  where the wallet also swaps reads as a bigger sell by the amount collected; over 20,000 liquidity events in the coin's pools, an unreadable liquidity history or
+  where the wallet also swaps reads as a bigger sell by the amount collected; a v4 swap counts for the wallet only in a
+  transaction it sent itself, up to the coin it moved there (a swap relayed for it by a bundler isn't counted); a v4
+  pool initialized before the coin's mint block (a precomputed address) has its swaps beside a position change
+  missed; a sell beside a v4 fee collect is understated by the fees; over 20,000 liquidity events in the coin's pools, an unreadable liquidity history or
   its own budget (60 s, 2,000 calls) running out says so and leaves the linked wallets' liquidity moves counted as
   trades; a team that only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
   the same; a dust transfer sent before the payment makes a wallet look paid after it had the coin (zero-amount

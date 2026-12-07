@@ -44,6 +44,7 @@ PARK_MIN_WALLETS = 10
 TRACE_SECONDS = 120
 TRACE_CALL_CAP = 5_000
 LP_LOG_CAP = 20_000
+ZERO = "0x" + "0" * 40
 LP_SECONDS = 60
 LP_CALL_CAP = 2_000
 LP_SAME_COIN = 10_000  # a position giving back within 0.01% of the coin that went in gave back the same coin
@@ -178,14 +179,15 @@ def _lp_events(cc, logs):
     return out
 
 
-def _flows(cc, rc, pool):
-    """token -> net raw amount the pool (or v4 manager) received in this receipt."""
+def _flows(cc, rc, pool, party=None):
+    """token -> net raw amount the pool (or v4 manager) received in this receipt, from and to party only if given."""
     net = collections.Counter()
     for l in (rc or {}).get("logs") or []:
         t = l.get("topics") or []
         if len(t) == 3 and t[0] == cc.TRANSFER and l["address"].lower() != pool:
             frm, to, raw = "0x" + t[1][26:], "0x" + t[2][26:], int(l.get("data") or "0x0", 16)
-            net[l["address"].lower()] += raw * ((to == pool) - (frm == pool))
+            if party is None or party in (frm, to):
+                net[l["address"].lower()] += raw * ((to == pool) - (frm == pool))
     return net
 
 
@@ -320,16 +322,25 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
         for l in read({"address": manager, "topics": [cc.INITIALIZE_V4, sorted(ids)]}):
             currencies[l["topics"][1].lower()] = ("0x" + l["topics"][2][26:], "0x" + l["topics"][3][26:])
 
-    def swapped(tx):
-        """token -> what the swapper got (+) or paid (-) in this transaction's v4 swaps on the coin's pools."""
+    def swapped(tx, w):
+        """token -> what w got (+) or paid (-) in this transaction's v4 swaps on the coin's pools: only in a
+        transaction w sent, and no more coin than w itself moved with the pools there, the same way."""
         got = collections.Counter()
+        if ((receipts.get(tx) or {}).get("from") or "").lower() != w:
+            return got
         for l in swaps.get(tx, ()):
             pair = currencies.get(l["topics"][1].lower())
             if pair:
                 ws = cc.words(l["data"])
                 got[pair[0]] += cc.signed(ws[0], 256)
                 got[pair[1]] += cc.signed(ws[1], 256)
-        return got
+        entry = mine[w].get(tx)
+        own, d = (entry[2] - entry[4] if entry else 0), got.get(coin, 0)
+        if d * own <= 0:
+            return collections.Counter()
+        cap = min(abs(own), abs(d))
+        return collections.Counter({t: raw * cap // abs(d) if raw >= 0 else -(-raw * cap // abs(d))
+                                    for t, raw in got.items()})
 
     found = {}
     for w, evs in own.items():
@@ -342,7 +353,7 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
             if own_v4:
                 block, _buys, bought, _sells, sold = mine[w][tx]
                 if any(e[2] for e in own_v4):  # the swap legs are the transaction's v4 Swap events
-                    rest = -swapped(tx).get(coin, 0)
+                    rest = -swapped(tx, w).get(coin, 0)
                 else:  # a fee collect: what it got is fees, not a buy; what it sent beyond them is a sell
                     rest = max(sold - bought, 0)
                 txs[tx] = [block, 0, 0, 1, rest] if rest > 0 else [block, 1, -rest, 0, 0] if rest < 0 else None
@@ -384,8 +395,8 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
                         p["in"].update(q["in"])
                         p["out"].update(q["out"])
                         del pos[other]
-                flows = _flows(cc, rc, v4[0][0]["address"].lower())
-                for token, raw in swapped(tx).items():  # a swap's legs in the same transaction aren't the position's
+                flows = _flows(cc, rc, v4[0][0]["address"].lower(), w)
+                for token, raw in swapped(tx, w).items():  # a swap's legs in the same transaction aren't the position's
                     if token != "0x" + "0" * 40:
                         flows[token] += raw
                 flows = {t: raw for t, raw in flows.items() if raw}
@@ -417,7 +428,14 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
                     if delta < 0 and before > 0:
                         removals.append((-delta / before, int(l["blockNumber"], 16), quote, "units"))
                     continue
-                p["liq"] += _flows(cc, rc, w).get(pool, 0)  # the wallet's own pair tokens: minted to it, less sent back
+                for x in (rc or {}).get("logs") or []:  # the wallet's pair tokens: minted to it, less sent to be burned
+                    t = x.get("topics") or []
+                    if len(t) == 3 and t[0] == cc.TRANSFER and x["address"].lower() == pool:
+                        frm, to, raw = "0x" + t[1][26:], "0x" + t[2][26:], int(x.get("data") or "0x0", 16)
+                        if frm == ZERO and to == w:
+                            p["liq"] += raw
+                        elif frm == w and to in (pool, ZERO):
+                            p["liq"] -= raw
                 p["add"] = p["add"] or side == "in"
                 sync = [cc.words(x["data"]) for x in (rc or {}).get("logs") or []
                         if x.get("address", "").lower() == pool and (x.get("topics") or [None])[0] == cc.POOL_TRADE[0]]

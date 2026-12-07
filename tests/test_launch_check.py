@@ -3726,7 +3726,8 @@ class LiquidityPulls(unittest.TestCase):
 
         class FakeRpc:
             def logs(self, flt, frm, to, cap=None):
-                return [l for l in logs if l["address"] in flt["address"]], True
+                kinds = flt["topics"][0]
+                return [l for l in logs if l["address"] in flt["address"] and l["topics"][0] in kinds], True
 
             def eth_call(self, to, data):
                 if data == "0x0dfe1681":
@@ -3777,6 +3778,19 @@ class LiquidityPulls(unittest.TestCase):
     def test_liquidity_put_back_by_the_same_wallet_is_not_a_pull(self):
         logs = [self.burn_v2(10 * 10**18, 10**20, block="0x3557c00"), self.mint_v2(10 * 10**18, 10**20, "0x3557c01")]
         out = cc.liquidity_pulls(self.fake(logs, 10 * 10**18), {self.POOL}, self.TOKEN, self.LP_REMOVER, 0, 0x3557c01, 1794375412)
+        self.assertEqual(out, [])
+
+    def test_ramses_v3_re_add_by_the_same_wallet_is_not_a_pull(self):
+        # Ramses-style v3 pools (Elysium, a Robinhood side pool) emit Mint with an extra uint256 index after the
+        # sender: data = sender, index, liquidity, amount0, amount1; their Burn is the standard v3 one
+        ticks = ["0x" + "f" * 59 + "e81f8", "0x" + "f" * 59 + "e89c8"]
+        burn = {"address": self.POOL, "blockNumber": "0x3557c00", "transactionHash": self.TX,
+                "topics": [cc.BURN_V3, self.ROUTER] + ticks,
+                "data": "0x" + "".join(hex(x)[2:].zfill(64) for x in (5000, 100 * 10**18, 10**20))}
+        mint = {"address": self.POOL, "blockNumber": "0x3557c01", "transactionHash": "0x" + "78" * 32,
+                "topics": ["0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3", self.ROUTER] + ticks,
+                "data": "0x" + self.ROUTER[2:] + "".join(hex(x)[2:].zfill(64) for x in (10677, 5000, 100 * 10**18, 10**20))}
+        out = cc.liquidity_pulls(self.fake([burn, mint], 10 * 10**18), {self.POOL}, self.TOKEN, self.LP_REMOVER, 0, 0x3557c01, 1794375412)
         self.assertEqual(out, [])
 
     def test_removal_before_the_listed_pool_opening_never_prints_negative_minutes(self):

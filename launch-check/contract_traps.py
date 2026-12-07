@@ -240,7 +240,12 @@ def _rpc_call(rpc, method, params):
 
 def _is_execution_revert(e):
     """launch_check.Rpc.call raises Reverted for JSON-RPC code 3 or a revert message; timeouts, 429s and 5xx are not reverts."""
-    return type(e).__name__ == "Reverted" or "execution reverted" in str(e).lower()
+    msg = str(e).lower()
+    return type(e).__name__ == "Reverted" or "execution reverted" in msg or "invalid opcode" in msg
+
+
+def _is_out_of_gas(e):
+    return "out of gas" in str(e).lower()
 
 
 def _eth_call(rpc, call_obj, state_override=None):
@@ -428,11 +433,15 @@ def _simulate_sell(rpc, token, chain, market, total_supply_raw):
                 raise
             return False, str(e)
 
-    rpc_failed = [], ["Sell simulation couldn't run: the RPC failed during the sell simulation; sell not simulated."]
+    def rpc_failed(e):
+        if _is_out_of_gas(e):
+            return [], ["Sell simulation couldn't run: the sell ran out of gas, which some honeypots do; sell not simulated."]
+        return [], ["Sell simulation couldn't run: the RPC failed during the sell simulation; sell not simulated."]
+
     try:
         ok0, err0 = sell_ok(0)
-    except RuntimeError:
-        return rpc_failed
+    except RuntimeError as e:
+        return rpc_failed(e)
     if not ok0:
         return [f"Selling reverts in simulation: {err0} (simulated sell via router {router}, pool {pool})."], []
 
@@ -442,8 +451,8 @@ def _simulate_sell(rpc, token, chain, market, total_supply_raw):
         min_out = expected_out * (10000 - mid) // 10000
         try:
             ok, _ = sell_ok(min_out)
-        except RuntimeError:
-            return rpc_failed
+        except RuntimeError as e:
+            return rpc_failed(e)
         if ok:
             hi = mid
         else:

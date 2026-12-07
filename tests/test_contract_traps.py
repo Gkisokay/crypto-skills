@@ -370,6 +370,22 @@ class ContractTraps(unittest.TestCase):
             out = self.check(FakeRpc(swap_error=err))
             self.assertTrue(any("Selling reverts in simulation" in x for x in out["flags"]), (err, out["flags"]))
 
+    def test_invalid_opcode_during_sell_is_a_failed_sell(self):
+        for err in (RuntimeError("eth_call: {'code': -32000, 'message': 'invalid opcode: INVALID'}"),
+                    RuntimeError("invalid opcode 0xfe")):
+            out = self.check(FakeRpc(swap_error=err))
+            self.assertTrue(any("Selling reverts in simulation" in x for x in out["flags"]), (err, out["flags"]))
+
+    def test_out_of_gas_during_sell_is_named_not_flagged(self):
+        line = "Sell simulation couldn't run: the sell ran out of gas, which some honeypots do; sell not simulated."
+        for err in (RuntimeError("eth_call: {'code': -32000, 'message': 'out of gas'}"), RuntimeError("Out of gas")):
+            out = self.check(FakeRpc(swap_error=err))
+            self.assertFalse(any("Selling" in x for x in out["flags"]), (err, out["flags"]))
+            self.assertIn(line, out["cant_check"])
+        out = self.check(FakeRpc(swap_error=RuntimeError("eth_call: HTTP 429 Too Many Requests")))
+        self.assertNotIn(line, out["cant_check"])
+        self.assertTrue(any("the RPC failed during the sell simulation" in x for x in out["cant_check"]), out["cant_check"])
+
     def test_live_pool_with_unknown_liquidity_is_still_simulated(self):
         out = self.check(FakeRpc(honeypot=True), market={"pairs": [POOL], "pair_liquidity": {}})
         self.assertTrue(any("Selling reverts in simulation" in x for x in out["flags"]), out["flags"])

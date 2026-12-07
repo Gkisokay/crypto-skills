@@ -341,6 +341,15 @@ class CreatorChecks(unittest.TestCase):
         _, _, move_pct, _ = self._evm_moved([("zero", "creator", 1000), ("creator", "helper", 100), ("other", "creator", 400)])
         self.assertEqual(move_pct, 0.0)
 
+    def test_single_sided_add_on_a_ramses_v3_pool_is_an_lp_add(self):
+        creator_addr, pool, token = "0x" + "11" * 20, "0x" + "22" * 20, "0x" + "33" * 20
+        receipt = {"logs": [
+            {"address": token, "topics": [cc.TRANSFER, "0x" + "0" * 24 + creator_addr[2:], "0x" + "0" * 24 + pool[2:]]},
+            {"address": pool, "topics": ["0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3",
+                                         "0x" + "0" * 24 + creator_addr[2:], "0x" + "0" * 64, "0x" + "0" * 64]},
+        ]}
+        self.assertTrue(creator._is_lp_add_like_receipt(cc, receipt, creator_addr, pool, token))
+
     def test_evm_lp_add_then_hold_has_no_exit_line(self):
         d = self.load("creator_exit_evm.json")
         creator_addr = d["creator"]

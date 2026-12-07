@@ -2439,7 +2439,7 @@ def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=Non
     if unread:
         r.setdefault("cant_check", []).append(
             f"couldn't check: who funded {unread} of {len(wallets)} early buyers: Blockscout's first page of their "
-            f"transactions showed no readable deposit, so the first funder lies further back than this check reads.")
+            f"transactions showed no readable deposit, so the first funder may lie further back than this check reads.")
     rest = [w for w in wallets if w not in found]
     if not rest:
         return sends, unresolved
@@ -2681,7 +2681,9 @@ def pool_wash_funder(t0, end, head, bt):
         empty = bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
         if hit is None and not empty:  # funded before the lookback, inside a contract call it can't attribute, or unread
             raise pool_wash.FunderNotFound(wallet)
-        if "from Blockscout" in method:  # a short Blockscout page with no deposit means unfunded; a full one is unread
+        # a short Blockscout page with no deposit means unfunded; a full one is unread. The RPC lookup that runs after
+        # Blockscout stopped has its own unfunded reading, so that one passes through.
+        if "from Blockscout" in method and "after Blockscout stopped" not in method:
             return hit, False
         return hit, empty
 

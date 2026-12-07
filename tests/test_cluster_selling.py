@@ -887,8 +887,8 @@ class LiquidityPositions(unittest.TestCase):
                       text)
         self.assertIn("; they bought 0.7% of supply through liquidity positions (116,143 USDG in for 6,985,640 ORBIO)",
                       text)
-        self.assertIn("; they removed 72.7% of pool liquidity in one withdrawal (ORBIO/USDG on day 80.8, counted in "
-                      "liquidity units, not dollars)", text)
+        self.assertIn("; they removed 72.7% of the pool's liquidity units in one withdrawal (ORBIO/USDG on day 80.8)",
+                      text)
         self.assertNotIn(" sold 0", text)
         self.assertEqual(verdict.flag_codes([text])[0]["code"], "CREATOR_CLUSTER_SELLING")
 
@@ -993,7 +993,8 @@ class LiquidityPositions(unittest.TestCase):
         self.assertEqual(found["lp_sold"], 500 * E18 / SUPPLY)
         self.assertEqual(found["lp_sold_for"], "500 TEST out for 0.5 USDC")
         self.assertEqual(found["lp_removed"]["share"], 0.25)
-        self.assertIn("(TEST/USDC on day 30.0, counted as a share of the pool's coin reserve)", cs.flag_text(found))
+        self.assertIn("; they removed 25.0% of the pool's coin reserve in one withdrawal (TEST/USDC on day 30.0)",
+                      cs.flag_text(found))
 
     def test_an_open_v2_position_is_neither(self):
         add = "0x" + "b3" * 32
@@ -1166,6 +1167,39 @@ class LiquidityPositions(unittest.TestCase):
         found = self.run_lp([mint, lp_in, locked], [{"transactionHash": add, "logs": [lp_in, mint, locked]}],
                             self.calls(self.POOL, self.QUOTE, self.COIN), trades)
         self.assertEqual((found["sells"], found["lp_sold"], found["lp_bought"]), (0, 0, 0))
+
+    def v4_remove_and_sell(self, remove_delta, coin_back):
+        """An NFT position added with 20% of supply; then, in one transaction the wallet sent, a remove of
+        remove_delta units giving coin_back of the coin, and a sell of 2% of supply for 3 USDC."""
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        add, rem = "0x" + "d4" * 32, "0x" + "d5" * 32
+        key = [cc.MODIFY_V4, pid, topic(self.PM)]
+        plus = self.log(10, 1, add, mgr, key, [600, 1200, 5000, 7])
+        minus = self.log(20, 1, rem, mgr, key, [600, 1200, -remove_delta, 7])
+        swap = self.log(20, 2, rem, mgr, [cc.SWAP_V4, pid, topic(self.PM)], [-(SUPPLY // 50), 3 * 10 ** 6, 0, 0, 0, 0])
+        init = self.log(5, 1, "0x" + "d6" * 32, mgr, [cc.INITIALIZE_V4, pid, topic(self.COIN), topic(self.QUOTE)],
+                        [3000, 60, 0, 0, 0])
+        receipts = [{"transactionHash": add, "from": self.W,
+                     "logs": [plus, self.transfer(10, 0, add, self.COIN, self.W, mgr, SUPPLY // 5)]},
+                    {"transactionHash": rem, "from": self.W,
+                     "logs": [minus, self.transfer(20, 3, rem, self.COIN, mgr, self.W, coin_back), swap,
+                              self.transfer(20, 4, rem, self.COIN, self.W, mgr, SUPPLY // 50),
+                              self.transfer(20, 5, rem, self.QUOTE, mgr, self.W, 3 * 10 ** 6)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 5, add)
+        trades.add(20, mgr, self.W, coin_back, rem)
+        trades.add(20, self.W, mgr, SUPPLY // 50, rem)
+        return self.run_lp([plus, minus, init, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                           self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+
+    def test_a_v4_partial_remove_then_a_sell_counts_the_sell(self):
+        found = self.v4_remove_and_sell(2500, SUPPLY // 10)
+        self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.02, 0, 0))
+
+    def test_a_v4_full_close_then_a_sell_keeps_the_sell_out_of_the_position(self):
+        found = self.v4_remove_and_sell(5000, SUPPLY // 5)
+        self.assertEqual((found["sells"], found["sold"], found["buys"]), (1, 0.02, 0))
+        self.assertEqual((found["lp_sold"], found["lp_bought"], found["lp_sold_for"]), (0, 0, None))
 
     def test_without_lp_data_assess_counts_as_before(self):
         trades = cs.TradeStats({self.POOL}, 0)

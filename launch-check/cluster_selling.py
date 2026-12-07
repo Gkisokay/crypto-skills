@@ -324,7 +324,7 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
 
     def swapped(tx, w):
         """token -> what w got (+) or paid (-) in this transaction's v4 swaps on the coin's pools: only in a
-        transaction w sent, and no more coin than w itself moved with the pools there, the same way."""
+        transaction w sent, and a sell no bigger than the coin w sent to the pools there (a buy: than it got)."""
         got = collections.Counter()
         if ((receipts.get(tx) or {}).get("from") or "").lower() != w:
             return got
@@ -334,11 +334,10 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
                 ws = cc.words(l["data"])
                 got[pair[0]] += cc.signed(ws[0], 256)
                 got[pair[1]] += cc.signed(ws[1], 256)
-        entry = mine[w].get(tx)
-        own, d = (entry[2] - entry[4] if entry else 0), got.get(coin, 0)
-        if d * own <= 0:
+        entry, d = mine[w].get(tx), got.get(coin, 0)
+        cap = min(abs(d), (entry[4] if d < 0 else entry[2]) if entry else 0)
+        if not cap:
             return collections.Counter()
-        cap = min(abs(own), abs(d))
         return collections.Counter({t: raw * cap // abs(d) if raw >= 0 else -(-raw * cap // abs(d))
                                     for t, raw in got.items()})
 
@@ -622,10 +621,8 @@ def flag_text(found, last_sell_age_s=None, sell_span_s=None, paid_by="the creato
     if found.get("lp_removed"):
         x = found["lp_removed"]
         day = f" on day {x['day']:.1f}" if x["day"] is not None else ""
-        of = ("as a share of the pool's coin reserve" if x.get("of") == "coin reserve"
-              else "in liquidity units, not dollars")
-        parts.append(f"; they removed {x['share']:.1%} of pool liquidity in one withdrawal ({x['pool']}{day}, counted "
-                     f"{of})")
+        of = "coin reserve" if x.get("of") == "coin reserve" else "liquidity units"
+        parts.append(f"; they removed {x['share']:.1%} of the pool's {of} in one withdrawal ({x['pool']}{day})")
     if found.get("parked"):
         p = found["parked"]
         parts.append(f"; {p['count']} of them are parked at {p['low']:.2%}-{p['high']:.2%} each, just under 1%")

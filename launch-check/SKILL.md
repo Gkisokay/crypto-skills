@@ -164,7 +164,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   through the pool ("sold X% of supply through liquidity positions (Y coin out for Z quote)"), one that gave back more
   coin for quote bought it ("bought X% … (A quote in for B coin)", which counts toward the net take); the same coin
   back or a still-open position is neither. The largest single removal is shown as a share of the pool's liquidity
-  units just before it (v2: of its coin reserve, and the line says so); on v3/v4 a narrow range holds many units per
+  units just before it ("removed X% of the pool's liquidity units in one withdrawal"; v2: "of the pool's coin
+  reserve"); on v3/v4 a narrow range holds many units per
   dollar, so it isn't a dollar share. Say it looks like one operator, with the numbers; it isn't proof. Known limits:
   payers with more than 500 transactions, contracts and known routers aren't traced;
   wallets paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one

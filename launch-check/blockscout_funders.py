@@ -138,7 +138,9 @@ class Source:
 
     def first_deposit(self, wallet, end, stop):
         """(block, sender, list) of the wallet's first incoming native transfer at or before block end, or None.
-        Raises TimeoutError past stop and _Halt once Blockscout is off."""
+        Both lists are read, as a wallet paid inside a contract call (multisend) may get a direct send later; the
+        earlier block wins, and in the same block the direct sender. Raises TimeoutError past stop and _Halt once
+        Blockscout is off."""
         wallet = wallet.lower()
         key = (wallet, end)
         if key in self._cache:
@@ -150,10 +152,9 @@ class Source:
             for t in rows:
                 if (isinstance(t, dict) and (t.get("to") or "").lower() == wallet and str(t.get("isError", "0")) == "0"
                         and _int(t.get("value")) > 0 and _int(t.get("blockNumber")) <= end):
-                    hit = (_int(t["blockNumber"]), (t.get("from") or "").lower(), action)
+                    if hit is None or _int(t["blockNumber"]) < hit[0]:
+                        hit = (_int(t["blockNumber"]), (t.get("from") or "").lower(), action)
                     break
-            if hit:
-                break
         self._cache[key] = hit
         return hit
 

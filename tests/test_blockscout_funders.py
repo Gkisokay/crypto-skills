@@ -104,12 +104,13 @@ class SourceReplies(unittest.TestCase):
         ])})
         src = source(fake)
         self.assertEqual(src.first_deposit(w, END, time.monotonic() + 30), (T0 - 800, funder, "txlist"))
-        (q,) = fake.queries()
+        q, q2 = fake.queries()
+        self.assertEqual(q2["action"], "txlistinternal")  # a contract-call deposit could come earlier
         self.assertEqual(urllib.parse.urlsplit(fake.urls[0]).netloc, "api.blockscout.com")
         self.assertEqual((q["chain_id"], q["module"], q["action"], q["sort"], q["endblock"], q["apikey"]),
                          ("4663", "account", "txlist", "asc", str(END), KEY))
         self.assertLessEqual(int(q["offset"]), 25)
-        self.assertEqual(src.calls, 1)
+        self.assertEqual(src.calls, 2)
 
     def test_internal_list_only_when_txlist_has_no_incoming_native(self):
         w, contract = addr(1), addr(9)
@@ -124,6 +125,31 @@ class SourceReplies(unittest.TestCase):
         src = source(fake)
         self.assertEqual(src.first_deposit(w, END, time.monotonic() + 30), (T0 - 20, contract, "txlistinternal"))
         self.assertEqual([q["action"] for q in fake.queries()], ["txlist", "txlistinternal"])
+
+    def test_contract_call_deposit_before_a_direct_send_is_the_first_funder(self):
+        w, contract, later = addr(1), addr(9), addr(2)
+        fake = FakeBlockscout({
+            ("txlist", w): ok([row(later, w, 10**17, T0 - 10)]),
+            ("txlistinternal", w): ok([row(contract, w, 10**16, T0 - 50, type="call")]),
+        })
+        self.assertEqual(source(fake).first_deposit(w, END, time.monotonic() + 30),
+                         (T0 - 50, contract, "txlistinternal"))
+
+    def test_direct_send_before_a_contract_call_deposit_is_the_first_funder(self):
+        w, contract, first = addr(1), addr(9), addr(2)
+        fake = FakeBlockscout({
+            ("txlist", w): ok([row(first, w, 10**17, T0 - 50)]),
+            ("txlistinternal", w): ok([row(contract, w, 10**16, T0 - 10, type="call")]),
+        })
+        self.assertEqual(source(fake).first_deposit(w, END, time.monotonic() + 30), (T0 - 50, first, "txlist"))
+
+    def test_same_block_direct_and_contract_call_deposits_name_the_direct_sender(self):
+        w, contract, direct = addr(1), addr(9), addr(2)
+        fake = FakeBlockscout({
+            ("txlist", w): ok([row(direct, w, 10**17, T0 - 50)]),
+            ("txlistinternal", w): ok([row(contract, w, 10**16, T0 - 50, type="call")]),
+        })
+        self.assertEqual(source(fake).first_deposit(w, END, time.monotonic() + 30), (T0 - 50, direct, "txlist"))
 
     def test_failed_and_late_rows_are_skipped(self):
         w = addr(1)
@@ -164,7 +190,7 @@ class SourceReplies(unittest.TestCase):
                                                ok([row(funder, w, 10**17, T0 - 5)])]})
         src = bf.Source("4663", KEY, fetch=fake, sleep=sleeps.append)
         self.assertEqual(src.first_deposit(w, END, time.monotonic() + 30), (T0 - 5, funder, "txlist"))
-        self.assertEqual(src.calls, 3)
+        self.assertEqual(src.calls, 4)
         self.assertTrue(sleeps and max(sleeps) <= 5, sleeps)
 
     def test_persistent_5xx_is_a_failure(self):
@@ -291,7 +317,7 @@ class SourceReplies(unittest.TestCase):
         src = source(fake)
         for _ in range(3):
             self.assertEqual(src.first_deposit(w, T0, time.monotonic() + 30)[1], funder)
-        self.assertEqual(len(fake.urls), 1)
+        self.assertEqual(len(fake.urls), 2)
 
 
 class FirstFundersOnRobinhood(unittest.TestCase):
@@ -312,7 +338,7 @@ class FirstFundersOnRobinhood(unittest.TestCase):
                          {"funder": f, "how": "direct native transfer", "block": T0 - 3 * DAY})
         self.assertTrue(r["launch"]["funding_method"].startswith("first-funded block"), r["launch"]["funding_method"])
         self.assertIn("Blockscout", r["launch"]["funding_method"])
-        self.assertEqual(r["launch"]["funding_timing"]["blockscout_calls"], 2)
+        self.assertEqual(r["launch"]["funding_timing"]["blockscout_calls"], 4)
         self.assertEqual((rpc.balance_batches, rpc.block_batches), (0, 0))
         self.assertNotIn("cant_check", r)
 
@@ -348,11 +374,12 @@ class FirstFundersOnRobinhood(unittest.TestCase):
 
     def test_rate_limit_stops_and_names_untraced_buyers(self):
         ws, f = [addr(i) for i in range(1, 5)], addr(9)
-        fake = FakeBlockscout({("txlist", ws[0]): ok([row(f, ws[0], 10**17, T0 - 5)])}, default=http_error(429))
+        fake = FakeBlockscout({("txlist", ws[0]): ok([row(f, ws[0], 10**17, T0 - 5)]),
+                               ("txlistinternal", ws[0]): NONE_FOUND}, default=http_error(429))
         src = bf.Source("4663", KEY, fetch=fake, sleep=lambda s: None, workers=1)
         rpc, r, sends, unresolved = self.run_funders(src, ws)
         self.assertEqual((sends, unresolved), ([(f, ws[0])], 3))
-        self.assertEqual(len(fake.urls), 2)
+        self.assertEqual(len(fake.urls), 3)
         self.assertEqual(rpc.block_batches, 0)
         (line,) = r["cant_check"]
         self.assertIn("3 of 4 early buyers", line)
@@ -532,6 +559,17 @@ class PoolWashOnBlockscout(unittest.TestCase):
         funder = cc.pool_wash_funder(T0, T0 + 3000, T0 + 50_000, BT)
         self.assertIsNone(funder(self.wrapped(source(FakeBlockscout())), addr(1), receiver=True))
 
+
+    def test_blockscout_halting_mid_lookup_is_not_found_not_unfunded(self):
+        w = addr(1)
+        fake = FakeBlockscout({("txlist", w): NONE_FOUND}, default=http_error(429))
+        src = source(fake)
+        funder = cc.pool_wash_funder(T0, T0 + 3000, T0 + 50_000, BT)
+        with self.assertRaises(cc.pool_wash.FunderNotFound):  # the lookup Blockscout stopped in
+            funder(self.wrapped(src), w)
+        self.assertEqual(src.stopped, bf.RATE_LIMITED)
+        with self.assertRaises(cc.pool_wash.NoBalanceHistory):  # later lookups: no source left that can say
+            funder(self.wrapped(src), addr(2), receiver=True)
 
 if __name__ == "__main__":
     unittest.main()

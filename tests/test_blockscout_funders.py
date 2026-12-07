@@ -1,0 +1,358 @@
+"""Robinhood Chain funders from Blockscout: replies shaped like api.blockscout.com's account lists (Dec 7 2026 probes)."""
+import io
+import json
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launch-check"))
+import blockscout_funders as bf  # noqa: E402
+import launch_check as cc  # noqa: E402
+
+KEY = "fake-blockscout-key-7f3a9c"
+T0 = 50_000_000
+END = T0 + 1_800
+BT = 0.1
+DAY = int(86400 / BT)
+
+
+def addr(n):
+    return "0x" + f"{n:040x}"
+
+
+def ok(rows, status="1", message="OK"):
+    return {"status": status, "message": message, "result": rows}
+
+
+def row(frm, to, value, block, **extra):
+    out = {"blockNumber": str(block), "from": frm, "to": to, "value": str(value), "isError": "0",
+           "methodId": "0x", "input": "0x"}
+    out.update(extra)
+    return out
+
+
+NONE_FOUND = {"status": "0", "message": "No transactions found", "result": []}
+
+
+class FakeBlockscout:
+    """fetch(url, timeout) like the source's default; replies[(action, wallet)] is a reply dict, an exception, or a list
+    of those served in turn."""
+
+    def __init__(self, replies=None, default=None):
+        self.replies = replies or {}
+        self.default = default if default is not None else NONE_FOUND
+        self.urls = []
+        self.lock = threading.Lock()
+
+    def __call__(self, url, timeout):
+        with self.lock:
+            self.urls.append(url)
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        got = self.replies.get((q["action"], q["address"]), self.default)
+        if isinstance(got, list):
+            got = got.pop(0) if len(got) > 1 else got[0]
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    def queries(self):
+        return [dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(u).query)) for u in self.urls]
+
+
+def http_error(code, body=b"{}"):
+    return urllib.error.HTTPError(f"https://api.blockscout.com/v2/api?apikey={KEY}", code, "err", {},
+                                  io.BytesIO(body))
+
+
+def source(fake, key=KEY):
+    return bf.Source("4663", key, fetch=fake, sleep=lambda s: None)
+
+
+class PrunedRpc:
+    """The public Robinhood RPC: no balances at old blocks; block reads are counted, never needed."""
+
+    batch_size = 10
+
+    def __init__(self, src=None):
+        if src is not None:
+            self.funder_source = src
+        self.balance_batches = 0
+        self.block_batches = 0
+
+    def batch(self, calls, deadline=None):
+        method = calls[0][0]
+        if method == "eth_getBalance":
+            self.balance_batches += 1
+            raise cc.PrunedState("eth_getBalance: missing trie node")
+        if method == "eth_getBlockByNumber":
+            self.block_batches += 1
+            return [{"transactions": []} for _ in calls]
+        raise AssertionError(method)
+
+
+class SourceReplies(unittest.TestCase):
+    def test_first_incoming_native_transfer_from_txlist(self):
+        w, funder, other = addr(1), addr(2), addr(3)
+        fake = FakeBlockscout({("txlist", w): ok([
+            row(w, other, 5, T0 - 900),  # outgoing first in the list can't be the funder
+            row(funder.upper().replace("0X", "0x"), w, 4 * 10**17, T0 - 800),
+            row(other, w, 10**17, T0 - 700),
+        ])})
+        src = source(fake)
+        self.assertEqual(src.first_deposit(w, END, time.monotonic() + 30), (T0 - 800, funder, "txlist"))
+        (q,) = fake.queries()
+        self.assertEqual(urllib.parse.urlsplit(fake.urls[0]).netloc, "api.blockscout.com")
+        self.assertEqual((q["chain_id"], q["module"], q["action"], q["sort"], q["endblock"], q["apikey"]),
+                         ("4663", "account", "txlist", "asc", str(END), KEY))
+        self.assertLessEqual(int(q["offset"]), 25)
+        self.assertEqual(src.calls, 1)
+
+    def test_internal_list_only_when_txlist_has_no_incoming_native(self):
+        w, contract = addr(1), addr(9)
+        fake = FakeBlockscout({
+            ("txlist", w): ok([row(w, addr(5), 0, T0 - 50), row(addr(6), w, 0, T0 - 40)]),
+            # status 2: Blockscout hasn't indexed every internal tx in range yet; the rows it has still count
+            ("txlistinternal", w): ok([row(contract, w, 0, T0 - 30, type="call"),
+                                        row(contract, w, 9 * 10**15, T0 - 20, type="call")],
+                                       status="2", message="Some internal transactions within this block range have "
+                                                           "not yet been processed"),
+        })
+        src = source(fake)
+        self.assertEqual(src.first_deposit(w, END, time.monotonic() + 30), (T0 - 20, contract, "txlistinternal"))
+        self.assertEqual([q["action"] for q in fake.queries()], ["txlist", "txlistinternal"])
+
+    def test_failed_and_late_rows_are_skipped(self):
+        w = addr(1)
+        fake = FakeBlockscout({("txlist", w): ok([
+            row(addr(2), w, 10**18, T0 - 10, isError="1"),
+            row(addr(3), w, 10**18, END + 1),
+        ])})
+        self.assertIsNone(source(fake).first_deposit(w, END, time.monotonic() + 30))
+
+    def test_no_transactions_is_no_funder(self):
+        fake = FakeBlockscout()
+        src = source(fake)
+        self.assertIsNone(src.first_deposit(addr(1), END, time.monotonic() + 30))
+        self.assertIsNone(src.stopped)
+
+    def test_http_429_stops_every_later_lookup(self):
+        fake = FakeBlockscout(default=http_error(429))
+        src = source(fake)
+        got = src.first_deposits([addr(i) for i in range(1, 6)], END, time.monotonic() + 30)
+        self.assertEqual(got, {})
+        self.assertEqual(src.stopped, bf.RATE_LIMITED)
+        self.assertEqual(len(fake.urls), 1)  # no retry storm: one 429 ends Blockscout for the run
+        src.first_deposits([addr(7)], END, time.monotonic() + 30)
+        self.assertEqual(len(fake.urls), 1)
+
+    def test_rate_limit_reply_body_stops_without_retry(self):
+        for text in ("Max calls per sec rate limit reached (5/sec)", "API credits exhausted for today"):
+            fake = FakeBlockscout(default={"status": "0", "message": "NOTOK", "result": text})
+            src = source(fake)
+            self.assertEqual(src.first_deposits([addr(1), addr(2)], END, time.monotonic() + 30), {})
+            self.assertEqual(src.stopped, bf.RATE_LIMITED)
+            self.assertEqual(len(fake.urls), 1)
+
+    def test_transient_5xx_and_timeouts_are_retried_briefly(self):
+        w, funder = addr(1), addr(2)
+        sleeps = []
+        fake = FakeBlockscout({("txlist", w): [http_error(503), TimeoutError("timed out"),
+                                               ok([row(funder, w, 10**17, T0 - 5)])]})
+        src = bf.Source("4663", KEY, fetch=fake, sleep=sleeps.append)
+        self.assertEqual(src.first_deposit(w, END, time.monotonic() + 30), (T0 - 5, funder, "txlist"))
+        self.assertEqual(src.calls, 3)
+        self.assertTrue(sleeps and max(sleeps) <= 5, sleeps)
+
+    def test_persistent_5xx_is_a_failure(self):
+        fake = FakeBlockscout(default=http_error(502))
+        src = source(fake)
+        self.assertEqual(src.first_deposits([addr(1), addr(2)], END, time.monotonic() + 30), {})
+        self.assertEqual(src.stopped, bf.FAILED)
+        self.assertEqual(len(fake.urls), bf.TRIES)
+
+    def test_bad_key_is_a_failure_without_retry(self):
+        fake = FakeBlockscout(default=http_error(401, b'{"error":"Unauthorized"}'))
+        src = source(fake)
+        src.first_deposits([addr(1)], END, time.monotonic() + 30)
+        self.assertEqual(src.stopped, bf.FAILED)
+        self.assertIn("401", src.reason)
+        self.assertEqual(len(fake.urls), 1)
+
+    def test_key_never_reaches_error_text(self):
+        body = json.dumps({"error": f"bad key {KEY}"}).encode()
+        for exc in (http_error(401, body), http_error(503, body),
+                    urllib.error.URLError(f"https://api.blockscout.com/v2/api?apikey={KEY}"),
+                    ValueError(f"unknown url type: apikey={KEY}")):
+            src = source(FakeBlockscout(default=exc))
+            src.first_deposits([addr(1)], END, time.monotonic() + 30)
+            self.assertIsNotNone(src.stopped)
+            self.assertNotIn(KEY, src.reason)
+            self.assertNotIn(KEY, repr(src))
+            self.assertNotIn(KEY, str(vars(src).get("reason")))
+
+    def test_no_key_makes_no_calls(self):
+        fake = FakeBlockscout()
+        src = source(fake, key="")
+        self.assertEqual(src.stopped, bf.NO_KEY)
+        self.assertFalse(src.usable)
+        self.assertEqual(src.first_deposits([addr(1)], END, time.monotonic() + 30), {})
+        self.assertEqual(fake.urls, [])
+
+    def test_requests_are_paced_under_the_rate_cap(self):
+        starts = []
+        lock = threading.Lock()
+
+        def fetch(url, timeout):
+            with lock:
+                starts.append(time.monotonic())
+            return NONE_FOUND
+
+        src = bf.Source("4663", KEY, fetch=fetch)
+        src.first_deposits([addr(i) for i in range(1, 6)], END, time.monotonic() + 30)
+        starts.sort()
+        self.assertEqual(len(starts), 10)
+        rate = (len(starts) - 1) / (starts[-1] - starts[0])
+        self.assertLessEqual(rate, bf.RPS + 0.2)
+        self.assertLessEqual(bf.RPS, 4.5)
+
+    def test_at_most_four_requests_in_flight(self):
+        active = [0, 0]
+        lock = threading.Lock()
+
+        def fetch(url, timeout):
+            with lock:
+                active[0] += 1
+                active[1] = max(active)
+            time.sleep(0.05)
+            with lock:
+                active[0] -= 1
+            return NONE_FOUND
+
+        src = bf.Source("4663", KEY, fetch=fetch, rps=1000)
+        src.first_deposits([addr(i) for i in range(1, 13)], END, time.monotonic() + 30)
+        self.assertLessEqual(active[1], 4)
+        self.assertLessEqual(bf.WORKERS, 4)
+
+    def test_deadline_stops_lookups_in_the_order_given(self):
+        seen = []
+
+        def fetch(url, timeout):
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            seen.append(q["address"])
+            return NONE_FOUND
+
+        clock = [0.0]
+
+        def tick(s):
+            clock[0] += s
+
+        src = bf.Source("4663", KEY, fetch=fetch, clock=lambda: clock[0], sleep=tick, rps=1.0, workers=1)
+        wallets = [addr(i) for i in (5, 1, 4, 2, 3)]  # biggest buyer first
+        got = src.first_deposits(wallets, END, 3.5)
+        self.assertEqual(list(got), wallets[:2])
+        self.assertEqual(seen, [wallets[0], wallets[0], wallets[1], wallets[1]])
+
+    def test_one_cache_per_run(self):
+        w, funder = addr(1), addr(2)
+        fake = FakeBlockscout({("txlist", w): ok([row(funder, w, 10**17, T0 - 5)])})
+        src = source(fake)
+        for _ in range(3):
+            self.assertEqual(src.first_deposit(w, T0, time.monotonic() + 30)[1], funder)
+        self.assertEqual(len(fake.urls), 1)
+
+
+class FirstFundersOnRobinhood(unittest.TestCase):
+    def run_funders(self, src, wallets, lookback_days=None, end=END):
+        rpc = PrunedRpc(src)
+        r = {"launch": {}, "notes": []}
+        kwargs = {} if lookback_days is None else {"lookback_days": lookback_days}
+        sends, unresolved = cc.first_funders(rpc, wallets, T0, end, BT, r, **kwargs)
+        return rpc, r, sends, unresolved
+
+    def test_direct_funders_need_no_rpc_reads(self):
+        a, b, f = addr(1), addr(2), addr(9)
+        fake = FakeBlockscout({("txlist", a): ok([row(f, a, 10**17, T0 - 3 * DAY)]),
+                               ("txlist", b): ok([row(f, b, 10**17, T0 - 100)])})
+        rpc, r, sends, unresolved = self.run_funders(source(fake), [a, b])
+        self.assertEqual((sorted(sends), unresolved), ([(f, a), (f, b)], 0))
+        self.assertEqual(r["launch"]["funding_details"][a],
+                         {"funder": f, "how": "direct native transfer", "block": T0 - 3 * DAY})
+        self.assertTrue(r["launch"]["funding_method"].startswith("first-funded block"), r["launch"]["funding_method"])
+        self.assertIn("Blockscout", r["launch"]["funding_method"])
+        self.assertEqual(r["launch"]["funding_timing"]["blockscout_calls"], 2)
+        self.assertEqual((rpc.balance_batches, rpc.block_batches), (0, 0))
+        self.assertNotIn("cant_check", r)
+
+    def test_seven_day_window_kept_for_early_buyers_and_thirty_for_creator(self):
+        w, f = addr(1), addr(9)
+        fake = FakeBlockscout({("txlist", w): ok([row(f, w, 10**17, T0 - 10 * DAY)])})
+        src = source(fake)
+        _, r, sends, unresolved = self.run_funders(src, [w])
+        self.assertEqual((sends, unresolved), ([], 1))
+        self.assertEqual(r["launch"]["funding_unresolved"]["older"], 1)
+        _, r, sends, unresolved = self.run_funders(src, [w], lookback_days=30)
+        self.assertEqual((sends, unresolved), ([(f, w)], 0))
+
+    def test_internal_funding_keeps_the_contract_call_grouping(self):
+        group = [addr(i) for i in range(1, 4)]
+        lone, contract = addr(7), addr(9)
+        replies = {("txlistinternal", w): ok([row(contract, w, 10**16, T0 - 40, type="call")]) for w in group}
+        replies[("txlistinternal", lone)] = ok([row(contract, lone, 10**16, T0 - 60, type="call")])
+        _, r, sends, unresolved = self.run_funders(source(FakeBlockscout(replies)), group + [lone])
+        self.assertEqual(sorted(sends), [(f"contract call in block {T0 - 40}", w) for w in group])
+        self.assertEqual(unresolved, 1)
+
+    def test_no_deposit_is_unfunded(self):
+        _, r, sends, unresolved = self.run_funders(source(FakeBlockscout()), [addr(1)])
+        self.assertEqual((sends, unresolved), ([], 1))
+        self.assertEqual(r["launch"]["funding_unresolved"]["unfunded"], 1)
+
+    def test_sends_come_back_in_wallet_order_whatever_order_was_asked(self):
+        ws, f = [addr(i) for i in (3, 1, 2)], addr(9)
+        fake = FakeBlockscout({("txlist", w): ok([row(f, w, 10**17, T0 - 5)]) for w in ws})
+        _, _, sends, _ = self.run_funders(source(fake), ws)
+        self.assertEqual(sends, [(f, w) for w in sorted(ws)])
+
+class OtherChainsUnchanged(unittest.TestCase):
+    def test_a_pruned_rpc_without_a_funder_source_still_scans_blocks(self):
+        rpc = PrunedRpc()
+        r = {"launch": {}, "notes": []}
+        sends, unresolved = cc.first_funders(rpc, [addr(1)], T0, T0 + 50, 0.25, r)
+        self.assertEqual((sends, unresolved), ([], 1))
+        self.assertGreater(rpc.block_batches, 0)
+        self.assertIn("block scan", r["launch"]["funding_method"])
+        self.assertNotIn("cant_check", r)
+
+    def test_only_robinhood_gets_a_blockscout_source(self):
+        saved = cc.os.environ.get(bf.KEY_ENV)
+        cc.os.environ[bf.KEY_ENV] = KEY
+        try:
+            self.assertIsNone(cc.funder_source("base"))
+            src = cc.funder_source("robinhood")
+            self.assertTrue(src.usable)
+            self.assertEqual(src.chain_id, "4663")
+            del cc.os.environ[bf.KEY_ENV]
+            self.assertEqual(cc.funder_source("robinhood").stopped, bf.NO_KEY)
+        finally:
+            cc.os.environ.pop(bf.KEY_ENV, None)
+            if saved is not None:
+                cc.os.environ[bf.KEY_ENV] = saved
+
+    def test_funding_order_is_biggest_buyer_first_only_with_a_source(self):
+        recv = {addr(1): 5, addr(2): 50, addr(3): 20}
+
+        class Plain:
+            pass
+
+        with_src = Plain()
+        with_src.funder_source = source(FakeBlockscout())
+        self.assertEqual(cc.funding_order(with_src, set(recv), recv), [addr(2), addr(3), addr(1)])
+        self.assertEqual(cc.funding_order(Plain(), set(recv), recv), sorted(recv))
+
+
+if __name__ == "__main__":
+    unittest.main()

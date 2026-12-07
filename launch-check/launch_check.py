@@ -53,6 +53,8 @@ MINT_V3 = "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde"
 # Ramses-style v3 (Elysium, some Robinhood pools): Mint with a uint256 index after the sender; Burn/Collect are standard
 MINT_RAMSES = "0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3"
 INCREASE_V3 = "0x3067048beee31b25b2f1681f88dac838c8bba36af25bfb2b7cf7473a5847e35f"
+DECREASE_V3 = "0x26f6a048ee9138f2c0ce266f322cb99228e8d619ae2bff30c67f8dcf9d2377b4"
+COLLECT_NFT = "0x40d0efd1a53d60ecbf40971b9daf7dc90178c3aadc7aab1765632738fa8b8f01"  # position manager Collect
 INITIALIZE_V4 = "0xdd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438"
 MODIFY_V4 = "0xf208f4912782fd25c7f114ca3723a2d5dd6f3bcc3ac8db5af63baa85f711d5ec"
 SWAP_V4 = "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f"
@@ -1228,7 +1230,9 @@ def lp_v2_state(rpc, pool, frm, to):
     return held, supply, burned
 
 
-def lp_v3_state(rpc, pool, frm, to):
+def lp_v3_state(rpc, pool, frm, to, unread=None):
+    """(held, total units, burned share) of the pool's v3 positions; NFT positions whose positions() reply has an
+    unknown layout aren't counted, and are appended to unread when it's given."""
     mints, _ = rpc.logs({"address": pool, "topics": [[MINT_V3, MINT_RAMSES]]}, frm, to)
     if not mints:
         return None
@@ -1275,6 +1279,8 @@ def lp_v3_state(rpc, pool, frm, to):
             # positions() is 12 words on Uniswap's manager (liquidity at word 7) and 10 on the Ramses-style one (word 5);
             # any other reply is not read
             at = {12: 7, 10: 5}.get(len(ws))
+            if at is None and unread is not None:
+                unread.append((mgr, tid))
             if at is not None and ws[at] > 0:
                 live.append((mgr, tid, ws[at]))
         if live:
@@ -1458,7 +1464,11 @@ def lp_control(rpc, pools, creator, frm, to):
             held, total, burned = v2
             f, n = lp_findings(rpc, pool, creator, held, total, burned, "v2")
         else:
-            v3 = lp_v3_state(rpc, pool, frm, to)
+            unread = []
+            v3 = lp_v3_state(rpc, pool, frm, to, unread)
+            if unread:
+                notes.append(f"{len(unread)} liquidity position{'' if len(unread) == 1 else 's'} in pool {pool} "
+                             "couldn't be read (unknown position-manager layout), so LP control may be understated.")
             if not v3:
                 notes.append(f"Who controls pool {pool}'s liquidity wasn't checked: no LP-token transfers or v3 mints since launch "
                              "(not a Uniswap v2/v3-style pool, or its liquidity was added earlier).")

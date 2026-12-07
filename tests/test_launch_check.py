@@ -4052,6 +4052,24 @@ class LpControl(unittest.TestCase):
                                                       owners={9: self.owner_resp(self.CREATOR)}), self.POOL, 0, 1)
         self.assertEqual((dict(held), total), ({}, 0))
 
+    def test_positions_replies_of_an_unknown_layout_are_a_note(self):
+        tx = "0x" + "3f" * 32
+        replies = {10: "0x" + self.word(0) * 5 + self.word(4000) + self.word(0) * 4,
+                   11: "0x" + self.word(0) * 7 + self.word(4000) + self.word(0) * 3,
+                   12: self.positions_resp(4000)}
+        for words, reply in replies.items():
+            with self.subTest(words=words):
+                rpc = self.fake_rpc(mint_logs=[self.mint_v3(tx, self.MANAGER, 4000)],
+                                    receipts={tx: {"logs": [self.increase_log(9)]}}, positions={9: reply},
+                                    owners={9: self.owner_resp(self.LOCKER)}, codes={self.LOCKER: "0x6080604052"})
+                _flags, notes = cc.lp_control(rpc, {self.POOL}, self.CREATOR, 0, 1)
+                unread = [n for n in notes if "couldn't be read" in n]
+                if words == 11:
+                    self.assertEqual(unread, [f"1 liquidity position in pool {self.POOL} couldn't be read (unknown "
+                                              "position-manager layout), so LP control may be understated."])
+                else:
+                    self.assertEqual(unread, [])
+
     def test_v3_burned_nft_position_is_skipped(self):
         tx = "0x" + "d" * 64
         mints = [self.mint_v3(tx, self.MANAGER, 1000), self.mint_v3(tx, self.MANAGER, 2000, tick_lo="0x" + "0" * 63 + "3", tick_hi="0x" + "0" * 63 + "4")]

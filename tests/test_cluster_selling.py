@@ -3,6 +3,7 @@
 Recorded fixtures are Elysium launches read from chain on Dec 6 2026 (ICE, Troy, POCKET, EVERMOR), trimmed to the
 creator's and funder's native sends, the funded wallets' kinds, their pool trades and their balances.
 """
+import gzip
 import json
 import re
 import sys
@@ -21,6 +22,7 @@ import wallet_history  # noqa: E402
 FIX = Path(__file__).parent / "fixtures"
 SUPPLY = 10 ** 27
 E18 = 10 ** 18
+ZERO_ADDR = "0x" + "0" * 40
 
 
 def addr(n):
@@ -426,6 +428,44 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(sum(f.startswith("Creator-linked wallets:") for f in r["extra_flags"]), 1)
         self.assertEqual(result["cant_check"], [])
 
+    def test_an_unreadable_liquidity_history_is_a_cant_check_line_and_the_flag_stands(self):
+        class NoLogs(FakeRpc):
+            def logs(self, flt, frm, to, **_kw):
+                raise RuntimeError("logs refused")
+
+        r = self.report()
+        r["market"] = {"pairs": [self.POOL], "pairs_any": []}
+        trades = cs.TradeStats({self.POOL}, recent_from_block=9000)
+        for i, k in enumerate(self.KIDS):
+            trades.add(5001, self.POOL, k, int(0.021 * SUPPLY), "0x" + f"{i:064x}")
+        rpc = self.sends()
+        rpc.__class__ = NoLogs
+        result = cs.add_evm_cluster_selling(cc, rpc, r, rpc.head, SUPPLY, {k: int(0.02 * SUPPLY) for k in self.KIDS},
+                                            trades)
+        self.assertIn(cs.NO_LP, result["cant_check"])
+        self.assertTrue(result["fires"])
+
+    def test_the_liquidity_scan_has_its_own_budget_and_never_cuts_the_send_history(self):
+        class ChargedLogs(FakeRpc):
+            def logs(self, flt, frm, to, cap=None, deadline=None, charge=None, **_kw):
+                charge(1)
+                return [], True
+
+        r = self.report()
+        r["market"] = {"pairs": [self.POOL], "pairs_any": []}
+        trades = cs.TradeStats({self.POOL}, recent_from_block=9000)
+        for i, k in enumerate(self.KIDS):
+            trades.add(5001, self.POOL, k, int(0.021 * SUPPLY), "0x" + f"{i:064x}")
+        rpc = self.sends()
+        rpc.__class__ = ChargedLogs
+        with mock.patch.object(cs, "LP_CALL_CAP", 0):
+            result = cs.add_evm_cluster_selling(cc, rpc, r, rpc.head, SUPPLY,
+                                                {k: int(0.02 * SUPPLY) for k in self.KIDS}, trades)
+        self.assertIn(cs.NO_LP_BUDGET, result["cant_check"])
+        self.assertFalse(result["capped"])
+        self.assertFalse(any("cut short" in line for line in result["cant_check"]))
+        self.assertTrue(result["fires"])
+
     def test_busy_funder_is_never_traced(self):
         for nonce in (cs.MAX_ROOT_NONCE + 1, cc.BUSY_NONCE):
             with self.subTest(nonce=nonce):
@@ -749,6 +789,432 @@ class Wiring(unittest.TestCase):
         self.assertNotIn(addr(0x777), shown)
         self.assertEqual(result["flag_codes"][result["flags"].index("Creator-linked wallets: 3 wallets test.")]["code"],
                          "CREATOR_CLUSTER_SELLING")
+
+
+def topic(a):
+    return "0x" + "0" * 24 + a[2:]
+
+
+def u(n):
+    return format(n % (1 << 256), "064x")
+
+
+class LpRpc:
+    """Pool liquidity logs, receipts, token calls and block times for lp_positions."""
+    batch_size = 20
+
+    def __init__(self, logs, receipts, calls, blocks):
+        self.pool_logs, self.receipts, self.calls, self.blocks = logs, receipts, calls, blocks
+        self.receipt_reads = 0
+
+    def logs(self, flt, frm, to, cap=None, **_kw):
+        addresses = flt["address"] if isinstance(flt["address"], list) else [flt["address"]]
+
+        def matches(l):
+            for i, want in enumerate(flt["topics"]):
+                if want is None:
+                    continue
+                if len(l["topics"]) <= i or l["topics"][i] not in (want if isinstance(want, list) else [want]):
+                    return False
+            return True
+
+        got = [l for l in self.pool_logs if l["address"] in addresses and matches(l)
+               and frm <= int(l["blockNumber"], 16) <= to]
+        return got, cap is None or len(got) <= cap
+
+    def batch(self, calls, deadline=None):
+        out = []
+        for method, params in calls:
+            if method == "eth_getTransactionReceipt":
+                self.receipt_reads += 1
+                out.append(self.receipts[params[0]])
+            elif method == "eth_call":
+                out.append(self.calls[params[0]["to"] + ":" + params[0]["data"]])
+            elif method == "eth_getBlockByNumber":
+                out.append({"timestamp": self.blocks[params[0]]})
+            else:
+                raise AssertionError((method, params))
+        return out
+
+
+def orbio():
+    return json.loads(gzip.decompress((FIX / "cluster_selling_lp_orbio.json.gz").read_bytes()))
+
+
+class LiquidityPositions(unittest.TestCase):
+    """ORBIO (Robinhood Chain, Uniswap v4 PositionManager) is the recorded case, read Dec 7 2026: a wallet the creator
+    paid gas 7.4 h after launch, before it first got the coin, made and provided liquidity to the main ORBIO/USDG pool.
+    The fixture keeps that wallet's 945 pool transactions (its coin moves and ModifyLiquidity logs), receipts of its 13
+    position changes, and every other ModifyLiquidity in the pool merged into one log per gap (same running total)."""
+
+    def run_orbio(self):
+        d = orbio()
+        w, mgr = d["wallet"], d["manager"]
+        trades = cs.TradeStats({mgr}, recent_from_block=d["head"] - 86_400)
+        for block, tx, sent, got in sorted(d["transfers"]):
+            if int(sent, 16):
+                trades.add(block, w, mgr, int(sent, 16), tx)
+            if int(got, 16):
+                trades.add(block, mgr, w, int(got, 16), tx)
+        before = list(trades.rows[w])
+        rpc = LpRpc(d["modify"] + d["nft"], d["receipts"], d["calls"], d["blocks"])
+        lp = cs.lp_positions(cc, rpc, {w}, trades, d["coin"], "ORBIO", set(), mgr, {d["pool_id"]}, 0, d["head"],
+                             d["launch_ts"])
+        found = cs.assess({w: d["paid_block"]}, trades, {w: d["balance"]}, d["supply"], set(), lp)
+        return d, before, lp, found, rpc
+
+    def test_orbio_lp_adds_are_not_sells_and_fee_collects_are_not_buys(self):
+        _d, before, lp, found, rpc = self.run_orbio()
+        self.assertEqual(before[0] + before[2], 945)  # today: 6 adds read as sells, removes and fee collects as buys
+        self.assertEqual(before[2], 6)
+        self.assertEqual((found["buys"], found["sells"], found["bought"], found["sold"]), (0, 0, 0, 0))
+        self.assertEqual(lp["cant_check"], [])
+        self.assertEqual(rpc.receipt_reads, 13)  # fee collects need no receipt
+
+    def test_orbio_three_clauses(self):
+        d, _before, _lp, found, _rpc = self.run_orbio()
+        self.assertEqual(found["wallets"], 1)
+        self.assertEqual(found["lp_positions_sold"], 1)  # only the filled 10M range; unfilled coin-only ranges are neither
+        self.assertAlmostEqual(found["lp_sold"] * d["supply"] / 1e18, 9_993_625.25, places=1)
+        self.assertEqual(found["lp_sold_for"], "9,993,625 ORBIO out for 262,282 USDG")
+        self.assertAlmostEqual(found["lp_bought"] * d["supply"] / 1e18, 1_403_391.21 + 5_582_249.04, places=0)
+        self.assertEqual(found["lp_bought_for"], "116,143 USDG in for 6,985,640 ORBIO")
+        self.assertAlmostEqual(found["lp_removed"]["share"], 0.7267, places=4)
+        self.assertEqual((found["lp_removed"]["pool"], found["lp_removed"]["day"]), ("ORBIO/USDG", 80.8))
+        self.assertEqual(found["net"], 0)
+        text = cs.flag_text(found)
+        self.assertIn("; they sold 1.1% of supply through liquidity positions (9,993,625 ORBIO out for 262,282 USDG)",
+                      text)
+        self.assertIn("; they bought 0.7% of supply through liquidity positions (116,143 USDG in for 6,985,640 ORBIO)",
+                      text)
+        self.assertIn("; they removed 72.7% of the pool's liquidity units in one withdrawal (ORBIO/USDG on day 80.8)",
+                      text)
+        self.assertNotIn(" sold 0", text)
+        self.assertEqual(verdict.flag_codes([text])[0]["code"], "CREATOR_CLUSTER_SELLING")
+
+    def test_too_many_liquidity_events_is_a_cant_check_line(self):
+        d = orbio()
+        rpc = LpRpc(d["modify"], d["receipts"], d["calls"], d["blocks"])
+        trades = cs.TradeStats({d["manager"]}, 0)
+        trades.add(1, d["wallet"], d["manager"], 5, d["transfers"][0][1])
+        with mock.patch.object(cs, "LP_LOG_CAP", 100):
+            lp = cs.lp_positions(cc, rpc, {d["wallet"]}, trades, d["coin"], "ORBIO", set(), d["manager"],
+                                 {d["pool_id"]}, 0, d["head"], d["launch_ts"])
+        self.assertEqual(lp["cant_check"], [cs.NO_LP])
+        self.assertEqual(lp["wallets"], {})
+
+    COIN, QUOTE, POOL, PM, OTHER = addr(0xA0), addr(0xB0), addr(0xE1), addr(0xD1), addr(0xD2)
+    W = addr(0x301)
+
+    def calls(self, pool, token0, token1):
+        string = lambda s: "0x" + u(32) + u(len(s)) + s.encode().hex().ljust(64, "0")
+        return {pool + ":0x0dfe1681": "0x" + u(int(token0, 16)), pool + ":0xd21220a7": "0x" + u(int(token1, 16)),
+                self.COIN + ":0x313ce567": "0x" + u(18), self.COIN + ":0x95d89b41": string("TEST"),
+                self.QUOTE + ":0x313ce567": "0x" + u(6), self.QUOTE + ":0x95d89b41": string("USDC")}
+
+    def log(self, block, index, tx, address, topics, words):
+        return {"blockNumber": hex(block), "logIndex": hex(index), "transactionHash": tx, "address": address,
+                "topics": topics, "data": "0x" + "".join(u(x) for x in words)}
+
+    def transfer(self, block, index, tx, token, frm, to, raw):
+        return self.log(block, index, tx, token, [cc.TRANSFER, topic(frm), topic(to)], [raw])
+
+    def nft(self, block, tx, manager, frm, to, token_id):
+        return self.log(block, 9, tx, manager, [cc.TRANSFER, topic(frm), topic(to), "0x" + u(token_id)], [])
+
+    def run_lp(self, logs, receipts, calls, trades, pools=None, manager=None, ids=()):
+        rpc = LpRpc(logs, {r["transactionHash"]: r for r in receipts}, calls,
+                    {hex(b): hex(1_000 + b * 86_400) for b in range(0, 200)})
+        lp = cs.lp_positions(cc, rpc, {self.W}, trades, self.COIN, "TEST", pools or {self.POOL}, manager, set(ids),
+                             0, 199, 1_000)
+        return cs.assess({self.W: 0}, trades, {self.W: 0}, SUPPLY, set(), lp)
+
+    def test_v3_filled_range_is_a_sale_and_a_swap_sell_stays_a_sell(self):
+        add, rem, swap = "0x" + "a1" * 32, "0x" + "a2" * 32, "0x" + "a3" * 32
+        ticks = [topic(self.PM), "0x" + u(-600), "0x" + u(600)]
+        mint = self.log(10, 1, add, self.POOL, [cc.MINT_V3] + ticks, [int(self.PM, 16), 1000, SUPPLY // 10, 0])
+        other = self.log(5, 1, "0x" + "a4" * 32, self.POOL, [cc.MINT_V3, topic(self.OTHER), "0x" + u(-60),
+                                                              "0x" + u(60)], [int(self.OTHER, 16), 3000, E18, 10 ** 6])
+        burn = self.log(20, 1, rem, self.POOL, [cc.BURN_V3] + ticks, [1000, 0, 50 * 10 ** 6])
+        poke = self.log(30, 1, "0x" + "a5" * 32, self.POOL, [cc.BURN_V3] + ticks, [0, 0, 0])
+        nft = "0x" + u(77)
+        increase = self.log(10, 2, add, self.PM, [cc.INCREASE_V3, nft], [1000, SUPPLY // 10, 0])
+        decrease = self.log(20, 2, rem, self.PM, [cc.DECREASE_V3, nft], [1000, 0, 50 * 10 ** 6])
+        receipts = [{"transactionHash": add, "logs": [mint, increase, self.transfer(10, 0, add, self.COIN, self.W,
+                                                                                       self.POOL, SUPPLY // 10)]},
+                    {"transactionHash": rem, "logs": [burn, decrease]}]  # filled: quote only, none of the coin
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, SUPPLY // 10, add)
+        trades.add(40, self.W, self.POOL, SUPPLY // 100, swap)
+        minted = self.nft(10, add, self.PM, ZERO_ADDR, self.W, 77)
+        found = self.run_lp([other, mint, burn, poke, increase, decrease, minted], receipts, self.calls(self.POOL, self.COIN, self.QUOTE), trades)
+        self.assertEqual((found["sells"], found["sold"]), (1, 0.01))
+        self.assertEqual(found["lp_sold"], 0.1)
+        self.assertEqual(found["lp_sold_for"], "100,000,000 TEST out for 50 USDC")
+        self.assertEqual(found["lp_removed"], {"share": 0.25, "pool": "TEST/USDC", "day": 20.0})
+        text = cs.flag_text(found)
+        self.assertIn(" sold 1.0% of supply;", text)
+        self.assertIn("; they sold 10.0% of supply through liquidity positions (100,000,000 TEST out for 50 USDC)",
+                      text)
+
+    def test_a_ramses_mint_reads_liquidity_after_its_index(self):
+        add, rem = "0x" + "e1" * 32, "0x" + "e2" * 32
+        ticks = [topic(self.W), "0x" + u(-600), "0x" + u(600)]
+        mint = self.log(10, 1, add, self.POOL, [cc.MINT_RAMSES] + ticks, [int(self.W, 16), 9, 1000, SUPPLY // 10, 0])
+        burn = self.log(20, 1, rem, self.POOL, [cc.BURN_V3] + ticks, [1000, SUPPLY // 20, 25 * 10 ** 6])
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, SUPPLY // 10, add)
+        trades.add(20, self.POOL, self.W, SUPPLY // 20, rem)
+        collect = self.log(20, 2, rem, self.POOL, [cc.COLLECT_V3] + ticks,
+                           [int(self.W, 16), SUPPLY // 20, 25 * 10 ** 6])
+        found = self.run_lp([mint, burn], [{"transactionHash": add, "logs": [mint]}, {"transactionHash": rem,
+                                                                                     "logs": [burn, collect]}],
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades)
+        self.assertEqual((found["sells"], found["buys"], found["lp_sold"]), (0, 0, 0.05))
+        self.assertEqual(found["lp_sold_for"], "50,000,000 TEST out for 25 USDC")
+        self.assertEqual(found["lp_removed"]["share"], 1.0)
+
+    def test_v2_remove_with_less_coin_is_a_sale_measured_from_the_burn(self):
+        add, rem = "0x" + "b1" * 32, "0x" + "b2" * 32
+        mint = self.log(10, 2, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, 1000 * E18])
+        lp_in = self.transfer(10, 1, add, self.POOL, ZERO_ADDR, self.W, 100)
+        burn = self.log(30, 3, rem, self.POOL, [cc.BURN_V2, topic(self.OTHER), topic(self.W)], [int(1.5 * 10 ** 6), 500 * E18])
+        lp_out = self.transfer(30, 1, rem, self.POOL, self.POOL, ZERO_ADDR, 100)
+        sync = self.log(30, 2, rem, self.POOL, [cc.POOL_TRADE[0]], [int(0.5 * 10 ** 6), 1500 * E18])
+        lp_back = self.transfer(30, 0, rem, self.POOL, self.W, self.POOL, 100)
+        receipts = [{"transactionHash": add, "logs": [lp_in, mint]},
+                    {"transactionHash": rem, "logs": [lp_back, lp_out, sync, burn]}]
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, 1000 * E18, add)
+        trades.add(30, self.POOL, self.W, 500 * E18, rem)
+        found = self.run_lp([mint, burn, lp_in, lp_back, lp_out], receipts, self.calls(self.POOL, self.QUOTE, self.COIN),
+                            trades)
+        self.assertEqual((found["buys"], found["sells"]), (0, 0))
+        self.assertEqual(found["lp_sold"], 500 * E18 / SUPPLY)
+        self.assertEqual(found["lp_sold_for"], "500 TEST out for 0.5 USDC")
+        self.assertEqual(found["lp_removed"]["share"], 0.25)
+        self.assertIn("; they removed 25.0% of the pool's coin reserve in one withdrawal (TEST/USDC on day 30.0)",
+                      cs.flag_text(found))
+
+    def test_an_open_v2_position_is_neither(self):
+        add = "0x" + "b3" * 32
+        mint = self.log(10, 2, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, 1000 * E18])
+        lp_in = self.transfer(10, 1, add, self.POOL, ZERO_ADDR, self.W, 100)
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, 1000 * E18, add)
+        found = self.run_lp([mint, lp_in], [{"transactionHash": add, "logs": [lp_in, mint]}],
+                            self.calls(self.POOL, self.QUOTE, self.COIN), trades)
+        self.assertEqual((found["sells"], found["lp_sold"], found["lp_bought"], found["lp_removed"]), (0, 0, 0, None))
+
+    def test_adding_and_removing_the_same_coin_is_neither_a_sell_nor_a_buy(self):
+        add, rem, collect = "0x" + "c1" * 32, "0x" + "c2" * 32, "0x" + "c3" * 32
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        key = [cc.MODIFY_V4, pid, topic(self.PM)]
+        plus = self.log(10, 1, add, mgr, key, [600, 1200, 5000, 7])
+        minus = self.log(20, 1, rem, mgr, key, [600, 1200, -5000, 7])
+        fees = self.log(15, 1, collect, mgr, key, [600, 1200, 0, 7])
+        receipts = [{"transactionHash": add, "logs": [plus, self.transfer(10, 0, add, self.COIN, self.W, mgr, 100 * E18)]},
+                    {"transactionHash": rem, "logs": [minus, self.transfer(20, 2, rem, self.COIN, mgr, self.W,
+                                                                              100 * E18)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, 100 * E18, add)
+        trades.add(15, mgr, self.W, E18, collect)
+        trades.add(20, mgr, self.W, 100 * E18, rem)
+        found = self.run_lp([plus, fees, minus, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["buys"], found["sells"], found["bought"], found["sold"]), (0, 0, 0, 0))
+        self.assertEqual((found["lp_sold"], found["lp_bought"], found["lp_positions_sold"]), (0, 0, 0))
+        self.assertNotIn("through liquidity positions", cs.flag_text(found))
+
+    def test_a_hook_moving_liquidity_in_every_swap_leaves_the_swaps_as_trades(self):
+        mgr, pid, hook = addr(0x4444), "0x" + "ee" * 32, addr(0xBEEF)
+        kids = [addr(0x500 + i) for i in range(3)]
+        trades = cs.TradeStats({mgr}, 0)
+        logs = []
+        for i, k in enumerate(kids):
+            buy, sell = "0x" + f"{2 * i + 1:064x}", "0x" + f"{2 * i + 2:064x}"
+            trades.add(10 + i, mgr, k, SUPPLY // 20, buy)
+            trades.add(50 + i, k, mgr, SUPPLY // 100, sell)
+            for block, tx in ((10 + i, buy), (50 + i, sell)):
+                logs.append(self.log(block, 1, tx, mgr, [cc.MODIFY_V4, pid, topic(hook)], [600, 1200, 10 ** 9, 0]))
+        rpc = LpRpc(logs, {}, self.calls(self.POOL, self.COIN, self.QUOTE), {})
+        lp = cs.lp_positions(cc, rpc, set(kids), trades, self.COIN, "TEST", set(), mgr, {pid}, 0, 199, 1_000)
+        found = cs.assess({k: 0 for k in kids}, trades, {k: 0 for k in kids}, SUPPLY, set(), lp)
+        self.assertEqual((found["buys"], found["sells"], found["lp_removed"]), (3, 3, None))
+        self.assertTrue(found["fires"])
+
+    def test_a_position_nft_sold_on_isnt_the_wallets_afterwards(self):
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        add, rem = "0x" + "f1" * 32, "0x" + "f2" * 32
+        key = [cc.MODIFY_V4, pid, topic(self.PM)]
+        plus = self.log(10, 1, add, mgr, key, [600, 1200, 5000, 7])
+        minus = self.log(20, 1, rem, mgr, key, [600, 1200, -5000, 7])
+        receipts = [{"transactionHash": add, "logs": [plus, self.transfer(10, 0, add, self.COIN, self.W, mgr,
+                                                                             SUPPLY // 10)]},
+                    {"transactionHash": rem, "logs": [minus, self.transfer(20, 2, rem, self.QUOTE, mgr, self.OTHER,
+                                                                              10 ** 6)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 10, add)
+        found = self.run_lp([plus, minus, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 7),
+                             self.nft(15, "0x" + "f3" * 32, self.PM, self.W, self.OTHER, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["sells"], found["lp_sold"], found["lp_removed"]), (0, 0, None))
+
+    def test_a_zap_in_counts_the_half_it_swapped_as_a_sell(self):
+        add = "0x" + "b4" * 32
+        mint = self.log(10, 3, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, SUPPLY // 20])
+        lp_in = self.transfer(10, 4, add, self.POOL, ZERO_ADDR, self.W, 100)
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, SUPPLY // 10, add)  # half swapped for quote, half added with it
+        found = self.run_lp([mint, lp_in], [{"transactionHash": add, "logs": [lp_in, mint]}],
+                            self.calls(self.POOL, self.QUOTE, self.COIN), trades)
+        self.assertEqual((found["sells"], found["sold"], found["buys"]), (1, 0.05, 0))
+
+    def test_a_remove_then_swap_out_counts_the_sell(self):
+        add, rem = "0x" + "a6" * 32, "0x" + "a7" * 32
+        ticks = [topic(self.PM), "0x" + u(-600), "0x" + u(600)]
+        nft = "0x" + u(78)
+        mint = self.log(10, 1, add, self.POOL, [cc.MINT_V3] + ticks, [int(self.PM, 16), 1000, SUPPLY // 10, 0])
+        increase = self.log(10, 2, add, self.PM, [cc.INCREASE_V3, nft], [1000, SUPPLY // 10, 0])
+        burn = self.log(20, 1, rem, self.POOL, [cc.BURN_V3] + ticks, [1000, SUPPLY // 10, 0])
+        decrease = self.log(20, 2, rem, self.PM, [cc.DECREASE_V3, nft], [1000, SUPPLY // 10, 0])
+        collect = self.log(20, 3, rem, self.POOL, [cc.COLLECT_V3] + ticks, [int(self.W, 16), SUPPLY // 10, 0])
+        receipts = [{"transactionHash": add, "logs": [mint, increase]},
+                    {"transactionHash": rem, "logs": [burn, decrease, collect]}]
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, SUPPLY // 10, add)
+        trades.add(20, self.POOL, self.W, SUPPLY // 10, rem)
+        trades.add(20, self.W, self.POOL, SUPPLY // 10, rem)  # then sold it in the same transaction
+        found = self.run_lp([mint, increase, burn, decrease, collect, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 78)],
+                            receipts, self.calls(self.POOL, self.COIN, self.QUOTE), trades)
+        self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.1, 0, 0))
+
+    def test_a_v4_fee_collect_with_a_sell_in_the_same_transaction_keeps_the_sell(self):
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        add, both = "0x" + "c4" * 32, "0x" + "c5" * 32
+        key = [cc.MODIFY_V4, pid, topic(self.PM)]
+        plus = self.log(10, 1, add, mgr, key, [600, 1200, 5000, 7])
+        fees = self.log(20, 1, both, mgr, key, [600, 1200, 0, 7])
+        receipts = [{"transactionHash": add, "logs": [plus, self.transfer(10, 0, add, self.COIN, self.W, mgr,
+                                                                             SUPPLY // 10)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 10, add)
+        trades.add(20, mgr, self.W, E18, both)  # 1 coin of fees
+        trades.add(20, self.W, mgr, SUPPLY // 20, both)  # and a sell
+        found = self.run_lp([plus, fees, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["sells"], found["buys"]), (1, 0))
+        self.assertAlmostEqual(found["sold"], 0.05 - E18 / SUPPLY)
+
+    def test_a_v4_zap_into_an_open_position_counts_the_swapped_half_as_a_sell(self):
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        zap = "0x" + "c6" * 32
+        plus = self.log(10, 2, zap, mgr, [cc.MODIFY_V4, pid, topic(self.PM)], [600, 1200, 5000, 7])
+        swap = self.log(10, 1, zap, mgr, [cc.SWAP_V4, pid, topic(self.PM)], [-(SUPPLY // 20), 10 ** 6, 0, 0, 0, 0])
+        init = self.log(5, 1, "0x" + "c7" * 32, mgr, [cc.INITIALIZE_V4, pid, topic(self.COIN), topic(self.QUOTE)],
+                        [3000, 60, 0, 0, 0])
+        receipts = [{"transactionHash": zap, "from": self.W,
+                     "logs": [swap, plus, self.transfer(10, 0, zap, self.COIN, self.W, mgr, SUPPLY // 10)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 10, zap)
+        found = self.run_lp([plus, init, self.nft(10, zap, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.05, 0, 0))
+
+    def test_a_fee_mint_to_the_fee_address_doesnt_keep_a_closed_v2_position_open(self):
+        add, rem = "0x" + "b5" * 32, "0x" + "b6" * 32
+        mint = self.log(10, 2, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, 1000 * E18])
+        lp_in = self.transfer(10, 1, add, self.POOL, ZERO_ADDR, self.W, 100)
+        fee_mint = self.transfer(30, 0, rem, self.POOL, ZERO_ADDR, addr(0xFEE), 1)
+        lp_back = self.transfer(30, 1, rem, self.POOL, self.W, self.POOL, 100)
+        lp_out = self.transfer(30, 2, rem, self.POOL, self.POOL, ZERO_ADDR, 100)
+        burn = self.log(30, 4, rem, self.POOL, [cc.BURN_V2, topic(self.OTHER), topic(self.W)],
+                        [int(1.5 * 10 ** 6), 500 * E18])
+        receipts = [{"transactionHash": add, "logs": [lp_in, mint]},
+                    {"transactionHash": rem, "logs": [fee_mint, lp_back, lp_out, burn]}]
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, 1000 * E18, add)
+        trades.add(30, self.POOL, self.W, 500 * E18, rem)
+        found = self.run_lp([mint, burn, lp_in, lp_back, lp_out], receipts, self.calls(self.POOL, self.QUOTE, self.COIN),
+                            trades)
+        self.assertEqual(found["lp_sold"], 500 * E18 / SUPPLY)
+
+    def test_a_v4_swap_by_someone_else_in_the_same_bundle_isnt_the_wallets(self):
+        mgr, pid, other = addr(0x4444), "0x" + "ee" * 32, addr(0x777)
+        bundle = "0x" + "c8" * 32
+        plus = self.log(10, 2, bundle, mgr, [cc.MODIFY_V4, pid, topic(self.PM)], [600, 1200, 5000, 7])
+        swap = self.log(10, 1, bundle, mgr, [cc.SWAP_V4, pid, topic(self.PM)], [-(SUPPLY // 20), 10 ** 6, 0, 0, 0, 0])
+        init = self.log(5, 1, "0x" + "c9" * 32, mgr, [cc.INITIALIZE_V4, pid, topic(self.COIN), topic(self.QUOTE)],
+                        [3000, 60, 0, 0, 0])
+        receipts = [{"transactionHash": bundle, "from": addr(0xB0B),  # a bundler: the swap is another user's
+                     "logs": [swap, plus, self.transfer(10, 0, bundle, self.COIN, self.W, mgr, SUPPLY // 10),
+                              self.transfer(10, 3, bundle, self.COIN, other, mgr, SUPPLY // 20),
+                              self.transfer(10, 4, bundle, self.QUOTE, mgr, other, 10 ** 6)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 10, bundle)
+        found = self.run_lp([plus, init, self.nft(10, bundle, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["sells"], found["buys"]), (0, 0))
+
+    def test_pair_tokens_passed_on_in_the_same_transaction_keep_the_position_open(self):
+        add = "0x" + "b7" * 32
+        locker = addr(0x10C)
+        mint = self.log(10, 3, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, 1000 * E18])
+        lp_in = self.transfer(10, 1, add, self.POOL, ZERO_ADDR, self.W, 100)
+        locked = self.transfer(10, 4, add, self.POOL, self.W, locker, 100)
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, 1000 * E18, add)
+        found = self.run_lp([mint, lp_in, locked], [{"transactionHash": add, "logs": [lp_in, mint, locked]}],
+                            self.calls(self.POOL, self.QUOTE, self.COIN), trades)
+        self.assertEqual((found["sells"], found["lp_sold"], found["lp_bought"]), (0, 0, 0))
+
+    def v4_remove_and_sell(self, remove_delta, coin_back, net=False):
+        """An NFT position added with 20% of supply; then, in one transaction the wallet sent, a remove of
+        remove_delta units giving coin_back of the coin, and a sell of 2% of supply for 3 USDC. net: settled the way
+        v4 flash accounting does it, one coin transfer for the difference."""
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        add, rem = "0x" + "d4" * 32, "0x" + "d5" * 32
+        key = [cc.MODIFY_V4, pid, topic(self.PM)]
+        plus = self.log(10, 1, add, mgr, key, [600, 1200, 5000, 7])
+        minus = self.log(20, 1, rem, mgr, key, [600, 1200, -remove_delta, 7])
+        swap = self.log(20, 2, rem, mgr, [cc.SWAP_V4, pid, topic(self.PM)], [-(SUPPLY // 50), 3 * 10 ** 6, 0, 0, 0, 0])
+        init = self.log(5, 1, "0x" + "d6" * 32, mgr, [cc.INITIALIZE_V4, pid, topic(self.COIN), topic(self.QUOTE)],
+                        [3000, 60, 0, 0, 0])
+        receipts = [{"transactionHash": add, "from": self.W,
+                     "logs": [plus, self.transfer(10, 0, add, self.COIN, self.W, mgr, SUPPLY // 5)]},
+                    {"transactionHash": rem, "from": self.W,
+                     "logs": [minus, swap, self.transfer(20, 5, rem, self.QUOTE, mgr, self.W, 3 * 10 ** 6)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 5, add)
+        if net:
+            receipts[1]["logs"].append(self.transfer(20, 3, rem, self.COIN, mgr, self.W, coin_back - SUPPLY // 50))
+            trades.add(20, mgr, self.W, coin_back - SUPPLY // 50, rem)
+        else:
+            receipts[1]["logs"] += [self.transfer(20, 3, rem, self.COIN, mgr, self.W, coin_back),
+                                    self.transfer(20, 4, rem, self.COIN, self.W, mgr, SUPPLY // 50)]
+            trades.add(20, mgr, self.W, coin_back, rem)
+            trades.add(20, self.W, mgr, SUPPLY // 50, rem)
+        return self.run_lp([plus, minus, init, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                           self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+
+    def test_a_v4_partial_remove_then_a_sell_counts_the_sell(self):
+        for net in (False, True):
+            with self.subTest(net=net):
+                found = self.v4_remove_and_sell(2500, SUPPLY // 10, net)
+                self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.02, 0, 0))
+
+    def test_a_v4_full_close_then_a_sell_keeps_the_sell_out_of_the_position(self):
+        for net in (False, True):
+            with self.subTest(net=net):
+                found = self.v4_remove_and_sell(5000, SUPPLY // 5, net)
+                self.assertEqual((found["sells"], found["sold"], found["buys"]), (1, 0.02, 0))
+                self.assertEqual((found["lp_sold"], found["lp_bought"], found["lp_sold_for"]), (0, 0, None))
+
+    def test_without_lp_data_assess_counts_as_before(self):
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, 5, "0x" + "d1" * 32)
+        found = cs.assess({self.W: 0}, trades, {self.W: 0}, SUPPLY, set())
+        self.assertEqual((found["sells"], found["lp_sold"], found["lp_removed"]), (1, 0, None))
 
 
 if __name__ == "__main__":

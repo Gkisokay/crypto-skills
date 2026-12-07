@@ -156,11 +156,28 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   payments, wages) aren't counted. It fires at 3+ such wallets that bought from a pool or at launch, whose net take
   (bought minus sold, per wallet) is 5%+ of supply between them or who hold 5%+ now; gross buys and sells, one-way
   sellers, any group parked just under 1% each and the last 24 hours of selling are context. A sell routed through an
-  aggregator contract in the same transaction is the wallet's sell. Say it looks like one operator, with the numbers;
-  it isn't proof. Known limits: payers with more than 500 transactions, contracts and known routers aren't traced;
+  aggregator contract in the same transaction is the wallet's sell. Liquidity adds, removes and fee collects on a
+  linked wallet's own positions (a v3/v4 position NFT while it held it, a v3 position in its name, v2 pair tokens
+  minted to or sent from it) aren't buys or sells; other people's liquidity events in the same transaction (a hook,
+  another LP) don't change its trades, and a swap in the same transaction as its own add or remove (a zap; on v4,
+  the transaction's Swap events) still counts, as does a sell beside a v4 fee collect. Each position is measured coin and quote in against out: a closed position that gave back less coin sold it
+  through the pool ("sold X% of supply through liquidity positions (Y coin out for Z quote)"), one that gave back more
+  coin for quote bought it ("bought X% … (A quote in for B coin)", which counts toward the net take); the same coin
+  back or a still-open position is neither. The largest single removal is shown as a share of the pool's liquidity
+  units just before it ("removed X% of the pool's liquidity units in one withdrawal"; v2: "of the pool's coin
+  reserve"); on v3/v4 a narrow range holds many units per
+  dollar, so it isn't a dollar share. Say it looks like one operator, with the numbers; it isn't proof. Known limits:
+  payers with more than 500 transactions, contracts and known routers aren't traced;
   wallets paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one
-  hop further out are missed; a linked wallet adding or removing pool liquidity counts as a sell or buy; a team that
-  only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
+  hop further out are missed; v4 removes include the fees they collect (slightly raising "out for" and "bought"), a
+  native-ETH quote on v4 isn't measured, and another token moved through the v4 PoolManager in the same transaction
+  counts toward that position; a v3 Collect or v2 Burn paid to a router (a remove to native ETH) in a transaction
+  where the wallet also swaps reads as a bigger sell by the amount collected; a v4 swap counts for the wallet only in a
+  transaction it sent itself (a swap relayed for it by a bundler isn't counted); a v4
+  pool initialized before the coin's mint block (a precomputed address) has its swaps beside a position change
+  missed; a sell beside a v4 fee collect is understated by the fees; over 20,000 liquidity events in the coin's pools, an unreadable liquidity history or
+  its own budget (60 s, 2,000 calls) running out says so and leaves the linked wallets' liquidity moves counted as
+  trades; a team that only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
   the same; a dust transfer sent before the payment makes a wallet look paid after it had the coin (zero-amount
   transfers are ignored); a pool missing from the pair list isn't counted; a buy that reaches a wallet through an
   intermediary contract isn't credited to it. A cut-short trace, an RPC without archive nonce history, an unreadable
@@ -204,7 +221,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   not check. Solana is unchanged and does not run this check.
 - **Liquidity can be pulled:** on Uniswap v2/v3/v4-style pools, if one plain wallet controls most removable
   liquidity, it can be withdrawn at any time. That is a risk, not something that has happened. If the liquidity sits
-  in a contract, it may be a launchpad, a locker or a smart wallet, so check whether it can withdraw and when.
+  in a contract, it may be a launchpad, a locker or a smart wallet, so check whether it can withdraw and when. A v3
+  NFT position whose position manager answers in an unknown layout isn't counted, and a note says how many, so the
+  control share may be understated.
 - **Liquidity pulled:** one wallet took out (net of anything it put back) at least as much of the pool's other token
   (WETH, BNB, USDC…) as the pool still holds. If it's the creator wallet, lead with it: give the amount, the time
   after launch, what is left in the pool, and the tx. If it's another wallet, it may be an ordinary LP leaving; give

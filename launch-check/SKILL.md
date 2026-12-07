@@ -210,6 +210,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   after launch, what is left in the pool, and the tx. If it's another wallet, it may be an ordinary LP leaving; give
   the facts and the tx, and let the user judge. On Uniswap v4 pools, amounts are reported as a share of the pool's
   peak liquidity units rather than token amounts.
+  Ramses-style v3 pools (Elysium, some Robinhood pools; Mint carries an extra index) count as v3 here.
 - **DexScreener FDV vs real FDV:** a big gap usually means the two are counting different supplies, most often burned
   supply still being counted.
 - **Sniper bots vs a bundle:** early buyers with 1,000+ past transactions are sniper bots (they buy every launch and

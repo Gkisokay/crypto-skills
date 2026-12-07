@@ -1,3 +1,4 @@
+import collections
 import sys
 import http.client
 import unittest
@@ -297,7 +298,7 @@ class PriceHistory(unittest.TestCase):
         self.assertEqual(result["price_source"], "on-chain hourly samples")
         self.assertEqual(
             result["cant_check"],
-            ["couldn't check dump sellers: drop window too long to scan on this RPC (~103 calls)"],
+            ["couldn't check dump sellers: drop window too long to scan on this RPC (~141 calls)"],
         )
 
     def test_onchain_drop_blocks_are_reused_without_timestamp_search(self):
@@ -956,20 +957,20 @@ class BoundsAndCards(unittest.TestCase):
         ]
         budget = mock.Mock()
         budget.state = {"calls": 0}
-        budget.call_cap = 100
+        budget.call_cap = 1_000
         budget.rpc.chunk = 100
         budget.logs.return_value = ([], True)
         with mock.patch.object(de, "_block_timestamp", side_effect=[10_000, 9_000]), \
                 mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (7200, 40)]), \
                 mock.patch.object(de, "largest_drop", return_value=drop), \
                 mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
-                mock.patch.object(de, "_block_at", side_effect=[10, 20]) as block_at, \
+                mock.patch.object(de, "_blocks_at", return_value={0: 10, 7200: 20}) as blocks_at, \
                 mock.patch.object(de, "_estimated_scan_calls", return_value=1), \
                 mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)) as swaps, \
                 mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
                 mock.patch.object(de, "_liquidity_removals", return_value=([], set())):
             de._run_evm(cc, self.report(), addr(99), 500, 1, budget)
-        self.assertEqual([call.args[1] for call in block_at.call_args_list], [0, 7200])
+        self.assertEqual(sorted(blocks_at.call_args.args[1]), [0, 7200])
         self.assertEqual(swaps.call_args.kwargs["chunk"], 400)
         self.assertEqual(budget.logs.call_args.kwargs["chunk"], 400)
 
@@ -992,11 +993,11 @@ class BoundsAndCards(unittest.TestCase):
                 mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (7200, 40)]), \
                 mock.patch.object(de, "largest_drop", return_value=drop), \
                 mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
-                mock.patch.object(de, "_block_at") as block_at, \
+                mock.patch.object(de, "_blocks_at") as blocks_at, \
                 mock.patch.object(de, "_estimated_scan_calls", return_value=7):
             result = de._run_evm(cc, self.report(), addr(99), 500, 1, budget)
         self.assertEqual(result["status"], "unavailable")
-        block_at.assert_not_called()
+        blocks_at.assert_not_called()
         budget.logs.assert_not_called()
 
     def test_steepest_hours_cover_the_target_and_prefer_large_falls(self):
@@ -1184,6 +1185,338 @@ class BoundsAndCards(unittest.TestCase):
         line = de.card_lines({"dump_explainer": result})[0]
         self.assertIn("from 2026-11-27 18:29Z to 2026-12-03 00:16Z", line)
         self.assertIn("early buyers <1% of sold", line)
+
+
+
+class FakeChain:
+    """eth_getBlockByNumber over a list of block timestamps, answered like a node (hex fields, null past the head)."""
+
+    def __init__(self, timestamps):
+        self.timestamps = timestamps
+        self.single = 0
+        self.batches = []
+
+    def _block(self, method, params):
+        if method != "eth_getBlockByNumber":
+            raise AssertionError(method)
+        number = int(params[0], 16)
+        if number >= len(self.timestamps):
+            return None
+        return {
+            "number": hex(number), "hash": "0x" + f"{number:064x}",
+            "timestamp": hex(self.timestamps[number]), "transactions": [],
+        }
+
+    def call(self, method, params):
+        self.single += 1
+        return self._block(method, params)
+
+    def batch(self, calls):
+        self.batches.append(len(calls))
+        return [self._block(method, params) for method, params in calls]
+
+
+def uneven_timestamps():
+    timestamps, now = [], 1_700_000_000
+    for number in range(40_000):
+        if number < 12_000:
+            now += 2
+        elif number < 20_000:
+            now += 1 if number % 4 == 0 else 0
+        elif number == 20_000:
+            now += 5_400
+        elif number < 30_000:
+            now += 3 if number % 7 else 11
+        else:
+            now += 1 if number % 2 else 0
+        timestamps.append(now)
+    return timestamps
+
+
+class BlockLookup(unittest.TestCase):
+    def setUp(self):
+        self.timestamps = uneven_timestamps()
+        self.head = len(self.timestamps) - 1
+        self.head_ts = self.timestamps[self.head]
+        self.block_time = (self.head_ts - self.timestamps[self.head - 1000]) / 1000
+
+    def targets(self):
+        ts = self.timestamps
+        return sorted({
+            ts[30_000], ts[30_001], ts[25_000] + 1, ts[20_000] - 100, ts[19_999], ts[16_002],
+            ts[12_500] + 0, ts[13_000] - 1, ts[11_000] + 1, ts[5_000], ts[self.head - 1],
+            self.head_ts, self.head_ts + 50,
+        })
+
+    def test_batched_lookup_returns_the_same_blocks_as_the_binary_search(self):
+        expected = {}
+        for timestamp in self.targets():
+            chain = FakeChain(self.timestamps)
+            expected[timestamp] = de._block_at(chain, timestamp, self.head, self.head_ts, self.block_time)
+        chain = FakeChain(self.timestamps)
+        got = de._blocks_at(chain, self.targets(), self.head, self.head_ts, self.block_time)
+        self.assertEqual(got, expected)
+        self.assertEqual(chain.single, 0)
+        self.assertLessEqual(len(chain.batches), de.BLOCK_LOOKUP_ROUNDS)
+
+    def test_batched_lookup_bisects_to_the_same_blocks_when_rounds_run_out(self):
+        targets = self.targets()
+        chain = FakeChain(self.timestamps)
+        expected = {
+            timestamp: de._block_at(chain, timestamp, self.head, self.head_ts, self.block_time)
+            for timestamp in targets
+        }
+        chain = FakeChain(self.timestamps)
+        with mock.patch.object(de, "BLOCK_LOOKUP_ROUNDS", 1):
+            got = de._blocks_at(chain, targets, self.head, self.head_ts, self.block_time)
+        self.assertEqual(got, expected)
+        self.assertEqual(chain.single, 0)
+
+    def test_unfinished_lookups_bisect_inside_their_known_bracket(self):
+        import random
+
+        rng, now, timestamps = random.Random(5), 1_700_000_000, []
+        for _ in range(300_000):
+            now += 1 if rng.random() < 0.1 else 0
+            timestamps.append(now)
+        head, head_ts = len(timestamps) - 1, timestamps[-1]
+        block_time = (head_ts - timestamps[head - 1000]) / 1000
+        targets = [head_ts - hours * 3600 for hours in (1, 2, 5, 7)]
+        restart = []
+        for timestamp in targets:
+            chain = FakeChain(timestamps)
+            de._block_at(chain, timestamp, head, head_ts, block_time)
+            restart.append(chain.single)
+        chain = FakeChain(timestamps)
+        with mock.patch.object(de, "BLOCK_LOOKUP_ROUNDS", 4):
+            got = de._blocks_at(chain, targets, head, head_ts, block_time)
+        self.assertEqual(got, {
+            timestamp: de._block_at(FakeChain(timestamps), timestamp, head, head_ts, block_time)
+            for timestamp in targets
+        })
+        self.assertGreater(min(restart), 15)
+        self.assertEqual(chain.single, 0)
+        self.assertLessEqual(len(chain.batches) - 4, 8)
+
+    def test_scan_preflight_charges_each_pending_boundary_lookup(self):
+        drop = {"drop_share": 0.60, "peak_ts": 0, "trough_ts": 7200, "peak_price": 100, "trough_price": 40}
+        windows = [{"index": 1, "start_ts": 0, "end_ts": 7200, "start_block": None, "end_block": None, "fall": 60}]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = 100
+        budget.rpc.chunk = 100
+        with mock.patch.object(de, "_block_timestamp", side_effect=[20_000, 19_000]), \
+                mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (7200, 40)]), \
+                mock.patch.object(de, "largest_drop", return_value=drop), \
+                mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
+                mock.patch.object(de, "_blocks_at") as blocks_at, \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=50):
+            result = de._run_evm(cc, BoundsAndCards.report(self), addr(99), 500, 1, budget)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertRegex(result["cant_check"][0], r"^couldn't check dump sellers: drop window too long to scan "
+                                                  r"on this RPC \(~\d+ calls\)$")
+        blocks_at.assert_not_called()
+        budget.logs.assert_not_called()
+
+    def test_twelve_separate_steep_hours_on_a_fast_chain_are_not_trimmed(self):
+        head, head_ts = 6_000_000, 1_800_000_000
+        drop = {
+            "drop_share": 0.60, "peak_ts": head_ts - 100 * 3600, "trough_ts": head_ts - 40 * 3600,
+            "peak_price": 100, "trough_price": 40,
+        }
+        windows = [
+            {"index": index, "start_ts": head_ts - (100 - index) * 3600, "end_ts": head_ts - (99 - index) * 3600,
+             "start_block": None, "end_block": None, "fall": 5}
+            for index in range(0, 24, 2)
+        ]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = de.DUMP_CALL_CAP
+        budget.rpc.chunk = 10_000
+        budget.logs.return_value = ([], True)
+
+        def blocks_at(budget, timestamps, head, head_ts, block_time):
+            return {timestamp: head - round((head_ts - timestamp) / block_time) for timestamp in timestamps}
+
+        with mock.patch.object(de, "_block_timestamp", side_effect=[head_ts, head_ts - 100]), \
+                mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (7200, 40)]), \
+                mock.patch.object(de, "largest_drop", return_value=drop), \
+                mock.patch.object(de, "_steepest_windows", return_value=(windows, 0.6)), \
+                mock.patch.object(de, "_blocks_at", side_effect=blocks_at) as lookup, \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=6), \
+                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)) as swaps, \
+                mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
+                mock.patch.object(de, "_liquidity_removals", return_value=([], set())):
+            result = de._run_evm(cc, BoundsAndCards.report(self), addr(99), head, 1, budget)
+        self.assertEqual(len(lookup.call_args.args[1]), 24)
+        self.assertEqual(swaps.call_count, 12)
+        self.assertEqual(result["scan_hours"], 12)
+
+    def test_run_resolves_every_window_boundary_in_one_lookup(self):
+        drop = {
+            "drop_share": 0.60, "peak_ts": 0, "trough_ts": 14400,
+            "peak_price": 100, "trough_price": 40,
+        }
+        windows = [
+            {"index": 1, "start_ts": 0, "end_ts": 3600, "start_block": None, "end_block": None, "fall": 30},
+            {"index": 3, "start_ts": 7200, "end_ts": 10800, "start_block": None, "end_block": None, "fall": 30},
+        ]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = 1_000
+        budget.rpc.chunk = 100
+        budget.logs.return_value = ([], True)
+        blocks = {0: 10, 3600: 20, 7200: 30, 10800: 40}
+        with mock.patch.object(de, "_block_timestamp", side_effect=[20_000, 19_000]), \
+                mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (14400, 40)]), \
+                mock.patch.object(de, "largest_drop", return_value=drop), \
+                mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
+                mock.patch.object(de, "_block_at", side_effect=AssertionError("searched one by one")), \
+                mock.patch.object(de, "_blocks_at", return_value=blocks) as blocks_at, \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=1), \
+                mock.patch.object(de, "_swap_transactions", return_value=(set(), set(), set(), None)) as swaps, \
+                mock.patch.object(de, "_liquidity_add_transactions", return_value=set()), \
+                mock.patch.object(de, "_liquidity_removals", return_value=([], set())) as removals:
+            result = de._run_evm(cc, {**BoundsAndCards.report(self)}, addr(99), 500, 1, budget)
+        caches = [call.kwargs["cache"] for call in removals.call_args_list]
+        self.assertEqual(len(caches), 2)
+        self.assertIs(caches[0], caches[1])
+        blocks_at.assert_called_once()
+        self.assertEqual(sorted(blocks_at.call_args.args[1]), [0, 3600, 7200, 10800])
+        self.assertEqual([call.args[3:5] for call in swaps.call_args_list], [(10, 20), (30, 40)])
+        self.assertEqual(result["drop"]["peak_block"], 10)
+
+
+class RemovalLookups(unittest.TestCase):
+    token, quote, pool2, pool3 = addr(1), addr(2), addr(90), addr(91)
+
+    def tx(self, n):
+        return "0x" + f"{n:064x}"
+
+    def burn2(self, tx, block):
+        return {
+            "address": self.pool2, "topics": [cc.BURN_V2, "0x" + word(int(addr(70), 16)), "0x" + word(int(addr(70), 16))],
+            "data": "0x" + word(5 * 10**9) + word(2 * 10**18),
+            "transactionHash": tx, "blockNumber": hex(block), "transactionIndex": "0x1", "logIndex": "0x3",
+        }
+
+    def burn3(self, tx, block, liquidity, amounts):
+        return {
+            "address": self.pool3, "topics": [cc.BURN_V3, "0x" + word(8), "0x" + word(-10), "0x" + word(10)],
+            "data": "0x" + word(liquidity) + word(amounts[0]) + word(amounts[1]),
+            "transactionHash": tx, "blockNumber": hex(block), "transactionIndex": "0x2", "logIndex": "0x5",
+        }
+
+    def collect3(self, tx, block, amounts):
+        return {
+            "address": self.pool3, "topics": [cc.COLLECT_V3, "0x" + word(8), "0x" + word(-10), "0x" + word(10)],
+            "data": "0x" + word(int(addr(71), 16)) + word(amounts[0]) + word(amounts[1]),
+            "transactionHash": tx, "blockNumber": hex(block), "transactionIndex": "0x2", "logIndex": "0x6",
+        }
+
+    def budget(self, windows):
+        test = self
+
+        class Budget:
+            requests = []
+
+            def logs(self, flt, start, end, **kwargs):
+                return windows[start], True
+
+            def batch(self, calls):
+                self.requests.extend(calls)
+                answers = []
+                for method, params in calls:
+                    if method == "eth_getTransactionByHash":
+                        answers.append({"hash": params[0], "from": addr(8), "nonce": "0x1", "blockNumber": "0x1"})
+                    elif params[0]["data"] == "0x0dfe1681":
+                        answers.append("0x" + "0" * 24 + test.token[2:])
+                    elif params[0]["data"] == "0x313ce567":
+                        answers.append("0x" + word(18))
+                    else:
+                        raise AssertionError((method, params))
+                return answers
+
+        return Budget()
+
+    def report(self):
+        return {"symbol": "TOKOS", "market": {
+            "pair_quote_tokens": {self.pool2: self.quote, self.pool3: self.quote},
+            "pair_quote_symbols": {self.pool2: "WETH", self.pool3: "WETH"},
+        }}
+
+    def test_fee_claims_need_no_sender_lookup_and_v3_removals_keep_collect_amounts(self):
+        removal, fee_poke, fee_only, v2 = self.tx(1), self.tx(2), self.tx(3), self.tx(4)
+        logs = [
+            self.burn3(removal, 10, 500, (7 * 10**9, 3 * 10**18)),
+            self.collect3(removal, 10, (8 * 10**9, 4 * 10**18)),
+            self.burn3(fee_poke, 11, 0, (0, 0)),
+            self.collect3(fee_poke, 11, (10**9, 10**17)),
+            self.collect3(fee_only, 12, (10**9, 10**17)),
+            self.burn2(v2, 13),
+        ]
+        budget = self.budget({1: logs})
+        events, _ = de._liquidity_removals(
+            cc, budget, self.report(), self.token, 1, 20, 10**9, {self.pool2, self.pool3}, set(), None,
+        )
+        looked_up = sorted(params[0] for method, params in budget.requests if method == "eth_getTransactionByHash")
+        self.assertEqual(looked_up, [removal, v2])
+        self.assertEqual([(event["transaction"], event["remover"]) for event in events],
+                         [(removal, addr(8)), (v2, addr(8))])
+        self.assertEqual(events[0]["amounts"], [
+            {"amount": 8, "symbol": "TOKOS"}, {"amount": 4, "symbol": "WETH"},
+        ])
+
+    def test_token0_quote_decimals_and_senders_are_read_once_per_run(self):
+        shared = self.tx(5)
+        windows = {
+            1: [self.burn2(shared, 10)],
+            30: [self.burn2(shared, 10), self.burn2(self.tx(6), 31)],
+        }
+        budget = self.budget(windows)
+        cache = {}
+        for start in (1, 30):
+            de._liquidity_removals(
+                cc, budget, self.report(), self.token, start, start + 9, 10**9,
+                {self.pool2, self.pool3}, set(), None, cache=cache,
+            )
+        methods = collections.Counter(
+            params[0] if method == "eth_getTransactionByHash" else params[0]["data"]
+            for method, params in budget.requests
+        )
+        self.assertEqual(methods["0x0dfe1681"], 2)
+        self.assertEqual(methods["0x313ce567"], 1)
+        self.assertEqual(methods[shared], 1)
+        self.assertEqual(methods[self.tx(6)], 1)
+
+    def test_a_failed_quote_decimals_reply_is_not_asked_again(self):
+        budget = self.budget({1: [self.burn2(self.tx(8), 10)], 30: [self.burn2(self.tx(9), 31)]})
+        answer = budget.batch
+
+        def batch(calls):
+            answers = answer(calls)
+            return ["0x" if method == "eth_call" and params[0]["data"] == "0x313ce567" else value
+                    for (method, params), value in zip(calls, answers)]
+
+        budget.batch = batch
+        cache = {}
+        for start in (1, 30):
+            events, _ = de._liquidity_removals(
+                cc, budget, self.report(), self.token, start, start + 9, 10**9,
+                {self.pool2, self.pool3}, set(), None, cache=cache,
+            )
+            self.assertNotIn("amounts", events[0])
+        decimals = [params for method, params in budget.requests
+                    if method == "eth_call" and params[0]["data"] == "0x313ce567"]
+        self.assertEqual(len(decimals), 1)
+
+    def test_a_window_with_only_fee_claims_makes_no_calls(self):
+        budget = self.budget({1: [self.collect3(self.tx(7), 10, (10**9, 10**17))]})
+        events, _ = de._liquidity_removals(
+            cc, budget, self.report(), self.token, 1, 20, 10**9, {self.pool2, self.pool3}, set(), None,
+        )
+        self.assertEqual(events, [])
+        self.assertEqual(budget.requests, [])
 
 
 if __name__ == "__main__":

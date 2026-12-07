@@ -15,6 +15,9 @@ DUMP_CALL_CAP = 1_200
 DUMP_LOG_CAP = 150_000
 STEEP_HOUR_CAP = 12
 STEEP_FALL_TARGET = 0.60
+BLOCK_LOOKUP_ROUNDS = 8
+BLOCK_LOOKUP_CALLS = 20  # scan preflight charge per boundary: measured ~16 on Robinhood, fewer elsewhere; the call cap
+# catches the rare worse lookup
 
 FALLBACK_ERRORS = (
     RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
@@ -411,7 +414,7 @@ def _block_timestamp(budget, block):
 def _block_at(budget, timestamp, head, head_ts, block_time):
     if timestamp >= head_ts:
         return head
-    floor = max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
+    floor = _lookup_floor(head, head_ts, timestamp, block_time)
     # probes sit on block_grid's fixed grid; one below the floor counts as at or before the timestamp and one past the
     # head as after it, without a call
     lo, hi = block_grid.bracket(floor, head)
@@ -423,6 +426,94 @@ def _block_at(budget, timestamp, head, head_ts, block_time):
         else:
             hi = middle - 1
     return min(max(lo, floor), head)
+
+
+def _local_rate(points, block_time):
+    """Seconds per block between the newest point and the newest earlier one with another timestamp (neighbouring
+    blocks often share a timestamp)."""
+    block, timestamp = points[-1]
+    for other, other_ts in reversed(points[:-1]):
+        if timestamp is None or other_ts is None:
+            break
+        if other_ts != timestamp:
+            return (timestamp - other_ts) / (block - other)
+    return block_time
+
+
+def _lookup_floor(head, head_ts, timestamp, block_time):
+    return max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
+
+
+def _blocks_at(budget, timestamps, head, head_ts, block_time):
+    """_block_at for many timestamps at once, one batch per round. Blocks share whole-second timestamps, so every probe
+    aims at the boundary half a second past the timestamp: a step from the closest known block after it at the local
+    block time while nothing before it is known, then interpolation between the two closest known blocks plus the
+    block after the guess, and the block after the closest one before it (a gap in block times). Quartiles replace
+    interpolation inside one second, and a midpoint joins when a bracket didn't halve. Brackets still open after
+    BLOCK_LOOKUP_ROUNDS are bisected, one batched midpoint each per round: for non-decreasing timestamps that is the
+    answer _block_at's search of the whole range gives."""
+    out = {}
+    brackets = {}
+    for timestamp in sorted(set(timestamps)):
+        if timestamp >= head_ts:
+            out[timestamp] = head
+            continue
+        floor = _lookup_floor(head, head_ts, timestamp, block_time)
+        # below: blocks known at or before the timestamp, the last one closest (below the floor counts, as in
+        # _block_at, without a known timestamp); above: blocks known after it, the last one closest
+        brackets[timestamp] = {"floor": floor, "below": [(floor - 1, None)], "above": [(head, head_ts)],
+                                "width": 2 * (head - floor + 1)}
+    for _ in range(BLOCK_LOOKUP_ROUNDS):
+        probes = {}
+        for timestamp, row in brackets.items():
+            (lo, lo_ts), (hi, hi_ts) = row["below"][-1], row["above"][-1]
+            if hi - lo <= 1:
+                continue
+            target = timestamp + 0.5
+            if lo_ts is None:
+                blocks = {hi - max(round((hi_ts - target) / _local_rate(row["above"], block_time)), 1)}
+            elif hi_ts - lo_ts <= 1:
+                blocks = {lo + (hi - lo) * quarter // 4 for quarter in (1, 2, 3)}
+            else:
+                guess = lo + int((target - lo_ts) / (hi_ts - lo_ts) * (hi - lo))
+                blocks = {guess, guess + 1, lo + 1}
+            if hi - lo > row["width"] // 2:
+                blocks.add((lo + hi) // 2)
+            row["width"] = hi - lo
+            probes[timestamp] = {block for block in blocks if lo < block < hi} or {(lo + hi) // 2}
+        if not probes:
+            break
+        wanted = sorted(set().union(*probes.values()))
+        rows = budget.batch([("eth_getBlockByNumber", [hex(block), False]) for block in wanted])
+        seen = {block: int(row["timestamp"], 16) for block, row in zip(wanted, rows) if row}
+        for timestamp, blocks in probes.items():
+            row = brackets[timestamp]
+            for block in sorted(block for block in blocks if block in seen):
+                if seen[block] <= timestamp:
+                    if block > row["below"][-1][0]:
+                        row["below"].append((block, seen[block]))
+                elif block < row["above"][-1][0]:
+                    row["above"].append((block, seen[block]))
+    while True:
+        middles = {
+            timestamp: (row["below"][-1][0] + row["above"][-1][0]) // 2
+            for timestamp, row in brackets.items() if row["above"][-1][0] - row["below"][-1][0] > 1
+        }
+        if not middles:
+            break
+        wanted = sorted(set(middles.values()))
+        rows = budget.batch([("eth_getBlockByNumber", [hex(block), False]) for block in wanted])
+        seen = {}
+        for block, row in zip(wanted, rows):
+            if not row:
+                raise RuntimeError(f"block {block} was unavailable")
+            seen[block] = int(row["timestamp"], 16)
+        for timestamp, block in middles.items():
+            side = "below" if seen[block] <= timestamp else "above"
+            brackets[timestamp][side].append((block, seen[block]))
+    for timestamp, row in brackets.items():
+        out[timestamp] = min(max(row["below"][-1][0], row["floor"]), head)
+    return out
 
 
 def _v4_coin_side(token, currency_quote, raw_ratio, listed, unit, quote_unit):
@@ -616,6 +707,12 @@ def _tx_senders(budget, hashes):
     return {tx: ((row or {}).get("from") or "").lower() for tx, row in zip(hashes, txs)}
 
 
+def _cached_senders(budget, hashes, cache):
+    known = cache.setdefault("senders", {})
+    known.update(_tx_senders(budget, {tx for tx in hashes if tx} - set(known)))
+    return known
+
+
 def _optional_batch(budget, calls, reserve=2):
     if not calls:
         return []
@@ -674,6 +771,25 @@ def _quote_metadata(budget, report, pools, block="latest"):
     return out
 
 
+def _cached_quote_metadata(budget, report, pools, cache):
+    known = cache.setdefault("quote", {})
+    missing = set(pools) - set(known)
+    if missing:
+        found = _quote_metadata(budget, report, missing)
+        known.update({pool: found.get(pool) for pool in missing})
+    return {pool: known[pool] for pool in pools if known.get(pool)}
+
+
+def _cached_token0(budget, pools, cache):
+    known = cache.setdefault("token0", {})
+    missing = sorted(set(pools) - set(known))
+    values = budget.batch([
+        ("eth_call", [{"to": pool, "data": "0x0dfe1681"}, "latest"]) for pool in missing
+    ]) if missing else []
+    known.update({pool: "0x" + value[-40:].lower() if value else None for pool, value in zip(missing, values)})
+    return {pool: known[pool] for pool in pools if known.get(pool)}
+
+
 def _human_amounts(amount0, amount1, coin_is_token0, unit, coin_symbol, quote):
     if coin_is_token0 is None or not quote:
         return None
@@ -697,7 +813,9 @@ def _coin_equivalent(amount0, amount1, coin_is_token0, unit, quote, coin_price):
 
 
 def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_ids, manager,
-                        chunk=None):
+                        chunk=None, cache=None):
+    """cache: a dict shared across one run's windows, so pool token0, quote details and tx senders are read once."""
+    cache = {} if cache is None else cache
     events = []
     additions = set()
     if pools:
@@ -710,16 +828,10 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
         )
         if not complete:
             raise RuntimeError("liquidity-removal log cap reached")
-        senders = _tx_senders(budget, [log.get("transactionHash") for log in logs])
-        token0_values = budget.batch([
-            ("eth_call", [{"to": pool, "data": "0x0dfe1681"}, "latest"])
-            for pool in sorted(pools)
-        ]) if pools else []
-        token0 = {
-            pool: "0x" + value[-40:].lower()
-            for pool, value in zip(sorted(pools), token0_values) if value
-        }
-        quote = _quote_metadata(budget, report, pools)
+        burns = any((log.get("topics") or [None])[0] != cc.COLLECT_V3 for log in logs)
+        token0 = _cached_token0(budget, pools, cache) if burns else {}
+        quote = _cached_quote_metadata(budget, report, pools, cache) if burns else {}
+        pool_events = []
         pair_prices = {
             pool.lower(): price
             for pool, price in ((report.get("market") or {}).get("pair_price_native") or {}).items()
@@ -751,7 +863,7 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
                 continue
             tx = log.get("transactionHash")
             event = {
-                "pool": pool, "remover": senders.get(tx, ""),
+                "pool": pool, "remover": "",
                 "size": coin_amount / unit, "transaction": tx,
             }
             value = _coin_equivalent(
@@ -765,7 +877,12 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
             )
             if amounts:
                 event["amounts"] = amounts
-            events.append(event)
+            pool_events.append(event)
+        # only removals need a sender: fee claims (Collect, or a zero-liquidity Burn poke) are skipped above
+        senders = _cached_senders(budget, [event["transaction"] for event in pool_events], cache)
+        for event in pool_events:
+            event["remover"] = senders.get(event["transaction"], "")
+        events.extend(pool_events)
     if manager and v4_ids:
         kwargs = {"cap": DUMP_LOG_CAP}
         if chunk is not None:
@@ -785,9 +902,9 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
             if delta > 0 and log.get("transactionHash")
         )
         removed = [log for log, delta in deltas if delta < 0]
-        senders = _tx_senders(budget, [log.get("transactionHash") for log in removed])
+        senders = _cached_senders(budget, [log.get("transactionHash") for log in removed], cache)
         pool_ids = {log["topics"][1].lower() for log in removed}
-        quote = _quote_metadata(budget, report, pool_ids)
+        quote = _cached_quote_metadata(budget, report, pool_ids, cache)
         state_values = _optional_batch(budget, [
             ("eth_call", [{"to": manager, "data": "0x1e2eaeaf" + _v4_state_slot(log["topics"][1].lower())},
                           log.get("blockNumber") or "latest"])
@@ -998,7 +1115,7 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
             scans += _estimated_scan_calls(
                 cc, report, start, max(end, start), chunk=filtered_chunk,
             )
-        return scans + len(lookup_timestamps)
+        return scans + BLOCK_LOOKUP_CALLS * len(lookup_timestamps)
 
     estimated = scan_estimate(windows)
     remaining = max(budget.call_cap - budget.state.get("calls", 0), 0)
@@ -1015,20 +1132,18 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
             ],
         }
     scan_windows = _merge_scan_windows(windows)
-    block_cache = {}
-
-    def block_for(timestamp, known):
-        if known is not None:
-            return known
-        if timestamp not in block_cache:
-            block_cache[timestamp] = _block_at(budget, timestamp, head, head_ts, block_time)
-        return block_cache[timestamp]
-
+    pending = {
+        row[key.replace("block", "ts")]
+        for row in scan_windows for key in ("start_block", "end_block")
+        if row.get(key) is None
+    }
+    blocks = _blocks_at(budget, pending, head, head_ts, block_time) if pending else {}
     for row in scan_windows:
-        row["start_block"] = block_for(row["start_ts"], row.get("start_block"))
-        row["end_block"] = max(
-            block_for(row["end_ts"], row.get("end_block")), row["start_block"],
-        )
+        if row.get("start_block") is None:
+            row["start_block"] = blocks[row["start_ts"]]
+        if row.get("end_block") is None:
+            row["end_block"] = blocks[row["end_ts"]]
+        row["end_block"] = max(row["end_block"], row["start_block"])
         if row["start_ts"] == drop["peak_ts"] and drop.get("peak_block") is None:
             drop["peak_block"] = row["start_block"]
         if row["end_ts"] == drop["trough_ts"] and drop.get("trough_block") is None:
@@ -1041,6 +1156,7 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
     additions = set()
     removals = []
     v4_additions = set()
+    removal_cache = {}
     for window in scan_windows:
         start, end = window["start_block"], window["end_block"]
         window_swaps, window_pools, window_v4_ids, window_manager = _swap_transactions(
@@ -1062,7 +1178,7 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
         ))
         window_removals, window_v4_additions = _liquidity_removals(
             cc, budget, report, token, start, end, unit, window_pools, window_v4_ids,
-            window_manager, chunk=filtered_chunk,
+            window_manager, chunk=filtered_chunk, cache=removal_cache,
         )
         removals.extend(window_removals)
         v4_additions.update(window_v4_additions)

@@ -15,6 +15,7 @@ DUMP_CALL_CAP = 1_200
 DUMP_LOG_CAP = 150_000
 STEEP_HOUR_CAP = 12
 STEEP_FALL_TARGET = 0.60
+BLOCK_LOOKUP_ROUNDS = 8
 
 FALLBACK_ERRORS = (
     RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
@@ -423,6 +424,76 @@ def _block_at(budget, timestamp, head, head_ts, block_time):
         else:
             hi = middle - 1
     return min(max(lo, floor), head)
+
+
+def _local_rate(points, block_time):
+    """Seconds per block between the newest point and the newest earlier one with another timestamp (neighbouring
+    blocks often share a timestamp)."""
+    block, timestamp = points[-1]
+    for other, other_ts in reversed(points[:-1]):
+        if timestamp is None or other_ts is None:
+            break
+        if other_ts != timestamp:
+            return (timestamp - other_ts) / (block - other)
+    return block_time
+
+
+def _blocks_at(budget, timestamps, head, head_ts, block_time):
+    """_block_at for many timestamps at once, one batch per round. Blocks share whole-second timestamps, so every probe
+    aims at the boundary half a second past the timestamp: a step from the closest known block after it at the local
+    block time while nothing before it is known, then interpolation between the two closest known blocks plus the
+    block after the guess, and the block after the closest one before it (a gap in block times). Quartiles replace
+    interpolation inside one second, and a midpoint joins when a bracket didn't halve. Timestamps still unresolved
+    after BLOCK_LOOKUP_ROUNDS fall back to _block_at."""
+    out = {}
+    brackets = {}
+    for timestamp in sorted(set(timestamps)):
+        if timestamp >= head_ts:
+            out[timestamp] = head
+            continue
+        floor = max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
+        # below: blocks known at or before the timestamp, the last one closest (below the floor counts, as in
+        # _block_at, without a known timestamp); above: blocks known after it, the last one closest
+        brackets[timestamp] = {"floor": floor, "below": [(floor - 1, None)], "above": [(head, head_ts)],
+                                "width": 2 * (head - floor + 1)}
+    for _ in range(BLOCK_LOOKUP_ROUNDS):
+        probes = {}
+        for timestamp, row in brackets.items():
+            (lo, lo_ts), (hi, hi_ts) = row["below"][-1], row["above"][-1]
+            if hi - lo <= 1:
+                continue
+            target = timestamp + 0.5
+            if lo_ts is None:
+                blocks = {hi - max(round((hi_ts - target) / _local_rate(row["above"], block_time)), 1)}
+            elif hi_ts - lo_ts <= 1:
+                blocks = {lo + (hi - lo) * quarter // 4 for quarter in (1, 2, 3)}
+            else:
+                guess = lo + int((target - lo_ts) / (hi_ts - lo_ts) * (hi - lo))
+                blocks = {guess, guess + 1, lo + 1}
+            if hi - lo > row["width"] // 2:
+                blocks.add((lo + hi) // 2)
+            row["width"] = hi - lo
+            probes[timestamp] = {block for block in blocks if lo < block < hi} or {(lo + hi) // 2}
+        if not probes:
+            break
+        wanted = sorted(set().union(*probes.values()))
+        rows = budget.batch([("eth_getBlockByNumber", [hex(block), False]) for block in wanted])
+        seen = {block: int(row["timestamp"], 16) for block, row in zip(wanted, rows) if row}
+        for timestamp, blocks in probes.items():
+            row = brackets[timestamp]
+            for block in sorted(block for block in blocks if block in seen):
+                if seen[block] <= timestamp:
+                    if block > row["below"][-1][0]:
+                        row["below"].append((block, seen[block]))
+                elif block < row["above"][-1][0]:
+                    row["above"].append((block, seen[block]))
+    for timestamp, row in brackets.items():
+        lo, hi = row["below"][-1][0], row["above"][-1][0]
+        if hi - lo <= 1:
+            out[timestamp] = min(max(lo, row["floor"]), head)
+        else:
+            out[timestamp] = _block_at(budget, timestamp, head, head_ts, block_time)
+    return out
 
 
 def _v4_coin_side(token, currency_quote, raw_ratio, listed, unit, quote_unit):
@@ -1015,20 +1086,18 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
             ],
         }
     scan_windows = _merge_scan_windows(windows)
-    block_cache = {}
-
-    def block_for(timestamp, known):
-        if known is not None:
-            return known
-        if timestamp not in block_cache:
-            block_cache[timestamp] = _block_at(budget, timestamp, head, head_ts, block_time)
-        return block_cache[timestamp]
-
+    pending = {
+        row[key.replace("block", "ts")]
+        for row in scan_windows for key in ("start_block", "end_block")
+        if row.get(key) is None
+    }
+    blocks = _blocks_at(budget, pending, head, head_ts, block_time) if pending else {}
     for row in scan_windows:
-        row["start_block"] = block_for(row["start_ts"], row.get("start_block"))
-        row["end_block"] = max(
-            block_for(row["end_ts"], row.get("end_block")), row["start_block"],
-        )
+        if row.get("start_block") is None:
+            row["start_block"] = blocks[row["start_ts"]]
+        if row.get("end_block") is None:
+            row["end_block"] = blocks[row["end_ts"]]
+        row["end_block"] = max(row["end_block"], row["start_block"])
         if row["start_ts"] == drop["peak_ts"] and drop.get("peak_block") is None:
             drop["peak_block"] = row["start_block"]
         if row["end_ts"] == drop["trough_ts"] and drop.get("trough_block") is None:

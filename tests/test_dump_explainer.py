@@ -1187,9 +1187,6 @@ class BoundsAndCards(unittest.TestCase):
         self.assertIn("early buyers <1% of sold", line)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class FakeChain:
     """eth_getBlockByNumber over a list of block timestamps, answered like a node (hex fields, null past the head)."""
@@ -1458,6 +1455,27 @@ class RemovalLookups(unittest.TestCase):
         self.assertEqual(methods[shared], 1)
         self.assertEqual(methods[self.tx(6)], 1)
 
+    def test_a_failed_quote_decimals_reply_is_not_asked_again(self):
+        budget = self.budget({1: [self.burn2(self.tx(8), 10)], 30: [self.burn2(self.tx(9), 31)]})
+        answer = budget.batch
+
+        def batch(calls):
+            answers = answer(calls)
+            return ["0x" if method == "eth_call" and params[0]["data"] == "0x313ce567" else value
+                    for (method, params), value in zip(calls, answers)]
+
+        budget.batch = batch
+        cache = {}
+        for start in (1, 30):
+            events, _ = de._liquidity_removals(
+                cc, budget, self.report(), self.token, start, start + 9, 10**9,
+                {self.pool2, self.pool3}, set(), None, cache=cache,
+            )
+            self.assertNotIn("amounts", events[0])
+        decimals = [params for method, params in budget.requests
+                    if method == "eth_call" and params[0]["data"] == "0x313ce567"]
+        self.assertEqual(len(decimals), 1)
+
     def test_a_window_with_only_fee_claims_makes_no_calls(self):
         budget = self.budget({1: [self.collect3(self.tx(7), 10, (10**9, 10**17))]})
         events, _ = de._liquidity_removals(
@@ -1465,3 +1483,7 @@ class RemovalLookups(unittest.TestCase):
         )
         self.assertEqual(events, [])
         self.assertEqual(budget.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -781,8 +781,9 @@ def _cached_quote_metadata(budget, report, pools, cache):
     known = cache.setdefault("quote", {})
     missing = set(pools) - set(known)
     if missing:
-        known.update(_quote_metadata(budget, report, missing))
-    return {pool: known[pool] for pool in pools if pool in known}
+        found = _quote_metadata(budget, report, missing)
+        known.update({pool: found.get(pool) for pool in missing})
+    return {pool: known[pool] for pool in pools if known.get(pool)}
 
 
 def _cached_token0(budget, pools, cache):

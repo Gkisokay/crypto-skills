@@ -10,6 +10,7 @@ Usage:  python3 launch_check.py <token address> [--chain ethereum|base|bsc|robin
 
 Public RPCs by default. PUBLICNODE_TOKEN (free, allnodes.com/publicnode) unlocks archive data on Ethereum, Base, BNB and HyperEVM;
 RPC_<CHAIN> (e.g. RPC_BASE) uses your own endpoint. Solana: HELIUS_API_KEY (free) or RPC_SOLANA.
+Robinhood Chain funders: BLOCKSCOUT_API_KEY (free, dev.blockscout.com), optional.
 Stdlib only. Reports what it found and what it could not check; it never says a coin is safe.
 Known infrastructure labels are empty until an exchange hot wallet, bridge or multisend contract is verified per chain.
 """
@@ -2302,7 +2303,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
             rpc, funding_order(rpc, people, recv), start, min(start + win, head), bt, local,
         )
         funding_cant = _stage_additions(cant_before, local.get("cant_check") or [])
-        if "cant_check" in local:
+        local.pop("cant_check", None)
+        if cant_before:
             local["cant_check"] = cant_before
         local["launch"]["funding_unresolved_count"] = unresolved
         local["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None

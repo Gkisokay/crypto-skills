@@ -354,5 +354,97 @@ class OtherChainsUnchanged(unittest.TestCase):
         self.assertEqual(cc.funding_order(Plain(), set(recv), recv), sorted(recv))
 
 
+class CreatorAndSerialHops(unittest.TestCase):
+    def test_creator_hops_use_blockscout_and_serial_reuses_the_cache(self):
+        import creator  # noqa: F401
+        import serial_launcher
+
+        creator_addr, hop1, hop2 = addr(1), addr(2), addr(3)
+        fake = FakeBlockscout({
+            ("txlist", creator_addr): ok([row(hop1, creator_addr, 10**18, T0 - 20 * DAY)]),
+            ("txlist", hop1): ok([row(hop2, hop1, 10**18, T0 - 25 * DAY)]),
+        })
+        rpc = PrunedRpc(source(fake))
+        first = cc.first_funder(rpc, creator_addr, T0, T0, BT, budget_s=30, lookback_days=30)
+        self.assertEqual(first, {"funder": hop1, "how": "direct native transfer", "block": T0 - 20 * DAY})
+        second = cc.first_funder(rpc, hop1, first["block"] - 1, first["block"] - 1, BT, budget_s=30, lookback_days=30)
+        self.assertEqual(second["funder"], hop2)
+        calls = len(fake.urls)
+        got = serial_launcher._creator_funding(cc, rpc, creator_addr, T0, BT, time.monotonic() + 30)
+        self.assertEqual(got, {"hop1": hop1, "hop2": hop2, "how": "direct native transfer"})
+        self.assertEqual(len(fake.urls), calls)
+        self.assertEqual((rpc.balance_batches, rpc.block_batches), (0, 0))
+
+    def test_creator_funded_before_thirty_days_stays_untraced(self):
+        creator_addr = addr(1)
+        fake = FakeBlockscout({("txlist", creator_addr): ok([row(addr(2), creator_addr, 10**18, T0 - 40 * DAY)])})
+        rpc = PrunedRpc(source(fake))
+        self.assertIsNone(cc.first_funder(rpc, creator_addr, T0, T0, BT, budget_s=30, lookback_days=30))
+
+
+class CreatorCantCheckKeepsTheKeyOut(unittest.TestCase):
+    def test_failing_blockscout_leaves_no_key_in_creator_lines(self):
+        import creator
+
+        class Rpc:
+            funder_source = source(FakeBlockscout(default=urllib.error.URLError(
+                f"https://api.blockscout.com/v2/api?apikey={KEY}")))
+
+            def call_once(self, method, params, deadline=None):
+                return self.call(method, params, deadline)
+
+            def call(self, method, params, deadline=None):
+                if method == "eth_getTransactionCount":
+                    return "0x5"
+                return []
+
+            def batch(self, calls, deadline=None):
+                if calls[0][0] == "eth_getBalance":
+                    raise cc.PrunedState("eth_getBalance: missing trie node")
+                return ["0x0" for _ in calls]
+
+            def logs(self, *a, **k):
+                return [], False
+
+        r = {"creator": addr(1), "chain": "robinhood", "launch": {"block_time_s": BT},
+             "market": {"pairs": []}, "notes": [], "extra_flags": []}
+        cant = creator.add_evm_creator_checks(cc, Rpc(), r, addr(99), "0x" + "aa" * 32, T0, 1700000000, T0 + 100,
+                                              1, 1_000_000.0, [], early_funders=[])
+        self.assertEqual(Rpc.funder_source.stopped, bf.FAILED)
+        self.assertNotIn(KEY, json.dumps([cant, r], default=str))
+
+
+class PoolWashOnBlockscout(unittest.TestCase):
+    def wrapped(self, src):
+        inner = PrunedRpc(src)
+        inner._funding_balance_pruned = True  # an earlier lookup already met the pruned RPC
+        inner.state = {"capped": False}
+        inner.deadline = time.monotonic() + 60
+
+        class Budget:
+            rpc = inner
+            batch_size = 10
+            state = inner.state
+            deadline = inner.deadline
+
+            def batch(self, calls, deadline=None):
+                return inner.batch(calls, deadline)
+
+            def call(self, method, params, deadline=None):
+                raise AssertionError((method, params))
+
+        return Budget()
+
+    def test_funder_found_through_the_budget_wrapper(self):
+        w, f = addr(1), addr(9)
+        fake = FakeBlockscout({("txlist", w): ok([row(f, w, 10**17, T0 - 5)])})
+        funder = cc.pool_wash_funder(T0, T0 + 3000, T0 + 50_000, BT)
+        self.assertEqual(funder(self.wrapped(source(fake)), w), f)
+
+    def test_wallet_never_funded_is_none_not_no_history(self):
+        funder = cc.pool_wash_funder(T0, T0 + 3000, T0 + 50_000, BT)
+        self.assertIsNone(funder(self.wrapped(source(FakeBlockscout())), addr(1), receiver=True))
+
+
 if __name__ == "__main__":
     unittest.main()

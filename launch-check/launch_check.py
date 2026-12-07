@@ -2638,15 +2638,19 @@ def pool_wash_funder(t0, end, head, bt):
         sends, _ = first_funders(rpc, [wallet], t0, stop, bt, scratch, budget_s=pool_wash.SECONDS)
         detail = scratch["launch"].get("funding_details", {}).get(wallet)
         hit = detail["funder"] if detail else (sends[0][0] if sends else None)
-        if hit is None and getattr(rpc, "_funding_balance_pruned", False):
+        method = scratch["launch"]["funding_method"]
+        searched = method.startswith("first-funded block")
+        if hit is None and not searched and getattr(rpc, "_funding_balance_pruned", False):
             raise pool_wash.NoBalanceHistory(wallet)
         if hit is None and (rpc.state["capped"] or MONO() >= rpc.deadline):
             raise TimeoutError("pool wash funder lookups ran out of budget")
-        if hit is None and not scratch["launch"]["funding_method"].startswith("first-funded block"):
+        if hit is None and not searched:
             raise pool_wash.FunderNotFound(wallet)  # the balance search failed and the block scan found nothing
         empty = bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
         if hit is None and not empty:  # funded before the lookback, or inside a contract call it can't attribute
             raise pool_wash.FunderNotFound(wallet)
+        if "from Blockscout" in method:  # Blockscout lists every deposit up to stop: none there means unfunded
+            return hit, False
         return hit, empty
 
     def nonce(rpc, wallet, block):

@@ -169,10 +169,18 @@ class SourceReplies(unittest.TestCase):
 
     def test_persistent_5xx_is_a_failure(self):
         fake = FakeBlockscout(default=http_error(502))
-        src = source(fake)
+        src = bf.Source("4663", KEY, fetch=fake, sleep=lambda s: None, workers=1)
         self.assertEqual(src.first_deposits([addr(1), addr(2)], END, time.monotonic() + 30), {})
         self.assertEqual(src.stopped, bf.FAILED)
         self.assertEqual(len(fake.urls), bf.TRIES)
+
+    def test_persistent_5xx_with_parallel_lookups_stays_bounded(self):
+        # lookups already retrying when the first one gives up finish their own tries at most
+        fake = FakeBlockscout(default=http_error(502))
+        src = source(fake)
+        self.assertEqual(src.first_deposits([addr(i) for i in range(1, 9)], END, time.monotonic() + 30), {})
+        self.assertEqual(src.stopped, bf.FAILED)
+        self.assertLessEqual(len(fake.urls), bf.WORKERS * bf.TRIES)
 
     def test_bad_key_is_a_failure_without_retry(self):
         fake = FakeBlockscout(default=http_error(401, b'{"error":"Unauthorized"}'))
@@ -218,6 +226,27 @@ class SourceReplies(unittest.TestCase):
         rate = (len(starts) - 1) / (starts[-1] - starts[0])
         self.assertLessEqual(rate, bf.RPS + 0.2)
         self.assertLessEqual(bf.RPS, 4.5)
+
+    def test_late_wakeups_never_put_more_than_four_starts_in_one_second(self):
+        starts, n, lock = [], [0], threading.Lock()
+
+        def sleep(s):  # a loaded run oversleeps now and then, so the other threads' requests go out together
+            with lock:
+                n[0] += 1
+                late = n[0] % 3 == 0
+            time.sleep(s + (0.5 if late else 0.0))
+
+        def fetch(url, timeout):
+            with lock:
+                starts.append(time.monotonic())
+            return NONE_FOUND
+
+        src = bf.Source("4663", KEY, fetch=fetch, sleep=sleep)
+        src.first_deposits([addr(i) for i in range(1, 11)], END, time.monotonic() + 30)
+        self.assertEqual(len(starts), 20)
+        busiest = max(sum(1 for t in starts if a <= t < a + 1.0) for a in starts)
+        self.assertLessEqual(busiest, bf.BURST)
+        self.assertLess(bf.BURST, 5)  # Blockscout allows 5 per 1-second window on a free key
 
     def test_at_most_four_requests_in_flight(self):
         active = [0, 0]
@@ -433,11 +462,17 @@ class CreatorAndSerialHops(unittest.TestCase):
 
 class CreatorCantCheckKeepsTheKeyOut(unittest.TestCase):
     def test_failing_blockscout_leaves_no_key_in_creator_lines(self):
+        url = f"https://api.blockscout.com/v2/api?apikey={KEY}"
+        for exc in (urllib.error.URLError(url), OSError(url), ValueError(url), TimeoutError(url), http_error(429),
+                    http_error(500, url.encode()), RuntimeError(url)):
+            with self.subTest(type(exc).__name__):
+                self.check_creator_lines(exc)
+
+    def check_creator_lines(self, exc):
         import creator
 
         class Rpc:
-            funder_source = source(FakeBlockscout(default=urllib.error.URLError(
-                f"https://api.blockscout.com/v2/api?apikey={KEY}")))
+            funder_source = source(FakeBlockscout(default=exc))
 
             def call_once(self, method, params, deadline=None):
                 return self.call(method, params, deadline)
@@ -459,8 +494,11 @@ class CreatorCantCheckKeepsTheKeyOut(unittest.TestCase):
              "market": {"pairs": []}, "notes": [], "extra_flags": []}
         cant = creator.add_evm_creator_checks(cc, Rpc(), r, addr(99), "0x" + "aa" * 32, T0, 1700000000, T0 + 100,
                                               1, 1_000_000.0, [], early_funders=[])
-        self.assertEqual(Rpc.funder_source.stopped, bf.FAILED)
-        self.assertNotIn(KEY, json.dumps([cant, r], default=str))
+        self.assertIsNotNone(Rpc.funder_source.stopped)
+        buyers = {"launch": {}, "notes": []}
+        cc.first_funders(PrunedRpc(source(FakeBlockscout(default=exc))), [addr(2), addr(3)], T0, END, BT, buyers)
+        self.assertTrue(buyers["cant_check"])
+        self.assertNotIn(KEY, json.dumps([cant, r, buyers], default=str))
 
 
 class PoolWashOnBlockscout(unittest.TestCase):

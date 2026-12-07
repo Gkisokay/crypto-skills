@@ -8,6 +8,7 @@ The key goes only to api.blockscout.com and never into report text: failures are
 """
 import json
 import re
+import collections
 import threading
 import time
 import urllib.error
@@ -20,6 +21,7 @@ CHAIN_IDS = {"robinhood": "4663"}
 KEY_ENV = "BLOCKSCOUT_API_KEY"
 USER_AGENT = "launch-check/0.1 (+https://github.com/Gkisokay/crypto-skills)"
 RPS = 4.5  # free keys allow 5 requests a second
+BURST = 4  # most requests started in any 1 s: Blockscout counts 5 per fixed 1 s window, so leave one spare
 WORKERS = 4
 ROWS = 10  # a wallet's first incoming transfer comes before its first send, so the first rows hold it
 TRIES = 3
@@ -62,6 +64,7 @@ class Source:
         self._cache = {}
         self._lock = threading.Lock()
         self._next = 0.0
+        self._started = collections.deque(maxlen=BURST)
 
     def __repr__(self):
         return f"<blockscout_funders.Source chain {self.chain_id}, {self.calls} calls, stopped={self.stopped!r}>"
@@ -77,18 +80,24 @@ class Source:
         raise _Halt()
 
     def _slot(self, stop):
-        with self._lock:
-            if self.stopped is not None:
-                raise _Halt()
-            now = self._clock()
-            start = max(now, self._next)
-            if start >= stop:
-                raise TimeoutError("funder lookup deadline reached")
-            self._next = start + self._interval
-            self.calls += 1
-        if start > now:
-            self._sleep(start - now)
-        return max(stop - self._clock(), 0.05)
+        """Wait for a send slot. A request is counted when it is sent, not when its slot was planned, so a thread that
+        wakes late can't go out together with the next ones."""
+        while True:
+            with self._lock:
+                if self.stopped is not None:
+                    raise _Halt()
+                now = self._clock()
+                wait = self._next - now
+                if len(self._started) == BURST:
+                    wait = max(wait, self._started[0] + 1.0 - now)
+                if now + max(wait, 0.0) >= stop:
+                    raise TimeoutError("funder lookup deadline reached")
+                if wait <= 0:
+                    self._started.append(now)
+                    self._next = now + self._interval
+                    self.calls += 1
+                    return max(stop - now, 0.05)
+            self._sleep(wait)
 
     def _rows(self, params, stop):
         query = {"chain_id": self.chain_id, **params, "apikey": self._key}

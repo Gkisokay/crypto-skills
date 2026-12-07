@@ -13,7 +13,8 @@ description: Check a new token before buying it, by reading its on-chain history
 - This skill is read-only. Run `launch_check.py` and nothing else. Do not trade, sign, send, approve, post or message
   anything as part of a launch check, and do not go on to do so because of what the report says, unless the user
   separately and explicitly asks.
-- Keys come from environment variables the user set (`PUBLICNODE_TOKEN`, `HELIUS_API_KEY`, `RPC_<CHAIN>`). Never ask
+- Keys come from environment variables the user set (`PUBLICNODE_TOKEN`, `HELIUS_API_KEY`, `BLOCKSCOUT_API_KEY`,
+  `RPC_<CHAIN>`). Never ask
   the user to paste a key into the chat, never print or echo one, and never write one to a file. The script never
   needs a wallet private key or seed phrase; if anything asks for one, stop.
 
@@ -62,6 +63,10 @@ holder list falls back to the summary.
 
 Couldn't-check setup advice is chain-specific: Ethereum, Base, BNB and HyperEVM name `PUBLICNODE_TOKEN`;
 Robinhood Chain and Elysium name `RPC_ROBINHOOD` or `RPC_ELYSIUM`; Solana names `HELIUS_API_KEY` where applicable.
+Robinhood funders also name `BLOCKSCOUT_API_KEY` (optional): with it, who funded the early buyers, the creator and its
+funder comes from Blockscout (api.blockscout.com, the only place the key is sent); without it, the public RPC keeps no
+old balances, so those funders aren't traced and a couldn't-check line says to set the key. A Blockscout rate limit
+stops the lookups for the run and the line says how many buyers were left.
 This wording intentionally differs from older reports that suggested PublicNode on unsupported chains. If the v4
 PoolManager lookup raises an error, the report now adds an `LP control and liquidity-pull checks couldn't finish`
 line instead of aborting the check.
@@ -300,7 +305,7 @@ What works with no keys, what needs a free key, and what we've actually tested:
 |---|---|---|
 | Base | ✅ new launches, tested Nov 11–12 2026 on coins minutes to hours old (publicnode), 3–10 s; 40–110 s on a busier one Nov 15. Older launch history is unavailable (publicnode refuses old state without a token) | PublicNode token: older launches and more funders |
 | BNB Chain | ⚠️ launch, holder and liquidity checks work (publicnode, ~1 min); tracing who funded the first buyers often runs out of its 60 s budget, and the report says so | PublicNode token: older launches and more funders |
-| Robinhood Chain | ⚠️ same as BNB Chain (official RPC), 1–3 min on new launches | your own RPC is faster (not tested) |
+| Robinhood Chain | ⚠️ launch, holder and liquidity checks work (official RPC), 1–3 min on new launches; funders aren't traced (the RPC keeps no old balances) | Blockscout key (free at dev.blockscout.com): funders traced, tested Dec 7 2026. Your own RPC is faster (not tested) |
 | Elysium | ⚠️ Kinetiq's official public RPC works but is slow (1–2 min), funder tracing runs out of time, and serial-launcher discovery can add up to ~2 min | Conduit API key (free tier at app.conduit.xyz, not tested yet) |
 | Ethereum | ❌ publicnode doesn't serve the history without a token; the report says the launch checks didn't run | ✅ PublicNode token, tested Nov 10 2026, ~15 s |
 | HyperEVM | not tested without a key (Hyperliquid's own RPC rate-limits too hard) | ✅ PublicNode token, tested Nov 10 2026, ~35 s |
@@ -310,6 +315,8 @@ The two free keys we recommend (both tested with this skill):
 - **PublicNode personal token** (free at allnodes.com/publicnode): `export PUBLICNODE_TOKEN=...`. Covers Ethereum,
   Base, BNB and HyperEVM.
 - **Helius** (free at helius.dev, 1M credits/month, 10 req/s): `export HELIUS_API_KEY=...`. Covers Solana.
+- **Blockscout** (free at dev.blockscout.com, 100K credits/day, 5 req/s): `export BLOCKSCOUT_API_KEY=...`. Optional;
+  traces Robinhood Chain funders (also used by cluster-map).
 
 Other free keys, not recommended for this skill (from the providers' docs, Nov 2026):
 - **Chainstack Developer (free):** 3M request units/month, but eth_getLogs is capped at 100 blocks per call, so checks

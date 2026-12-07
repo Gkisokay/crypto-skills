@@ -108,6 +108,8 @@ MIN_POOL_USD = 1000
 BUNDLE_WINDOW_S = 5
 MAX_AIRDROP_WALLETS = 60  # launch.airdropped keeps the creator's biggest recipients, as many as rug watch reads
 FUNDING_BUDGET_S = 60
+MULTISEND_TRADE_BUDGET_S = 30  # the pool-trade read on multisend candidates; past it they stay unknown contracts
+MAX_LOG_ADDRESSES = 10  # PublicNode refuses an eth_getLogs address list longer than this
 MONO = time.monotonic
 MAX_HUMAN_SPAN_S = 30 * 86400
 INFLIGHT_RECOVERY_REPLIES = 20
@@ -2120,8 +2122,17 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
 
         contracts = [a for a in senders if sender_kind.get(a) == "contract"]
         multisends = {a for a in contracts if team_paid(a)}
-        if multisends:
-            traded = rpc.logs({"address": sorted(multisends), "topics": [POOL_TRADE + [SWAP_V4]]}, t0, start - 1)[0]
+        stop = MONO() + MULTISEND_TRADE_BUDGET_S
+        candidates = sorted(multisends)
+        for i in range(0, len(candidates), MAX_LOG_ADDRESSES):
+            group = candidates[i:i + MAX_LOG_ADDRESSES]
+            try:
+                traded = rpc.logs({"address": group, "topics": [POOL_TRADE + [SWAP_V4]]}, t0, start - 1,
+                                  deadline=stop)[0]
+            # unread: they stay contracts that sent the coin out, so the cant_check line below says so
+            except (RuntimeError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+                multisends -= set(group)
+                continue
             multisends -= {l["address"].lower() for l in traded}
         for a in multisends:
             for _f, to, tx, amount in out[a]:

@@ -1311,7 +1311,9 @@ class RealRpcReplayParity(unittest.TestCase):
     DROPPED = ["0x" + f"{value:02x}" * 20 for value in range(0xc1, 0xc4)]
     UNLISTED = "0x" + "98" * 20
     VAULTS = ["0x" + f"{value:02x}" * 20 for value in range(0xe1, 0xe4)]
+    MULTISENDS = ["0x" + f"{value:02x}" * 20 for value in range(0x70, 0x7b)]
     TRADES = ()
+    TRADE_ERROR = None
 
     @staticmethod
     def transfer(frm, to, amount, block, tx_hash):
@@ -1383,6 +1385,10 @@ class RealRpcReplayParity(unittest.TestCase):
                 elif flt.get("address") == self.POOL and topics == [cc.POOL_TRADE]:
                     source = [{"blockNumber": hex(self.MINT_BLOCK + 10)}]
                 elif isinstance(flt.get("address"), list) and topics and cc.POOL_TRADE[0] in topics[0]:
+                    if len(flt["address"]) > 10:
+                        return {"error": {"code": -32602, "message": "A maximum of 10 addresses is allowed."}}
+                    if self.TRADE_ERROR:
+                        return {"error": self.TRADE_ERROR}
                     source = [row for row in self.TRADES if row["address"] in flt["address"]]
                 else:
                     source = []
@@ -1397,16 +1403,21 @@ class RealRpcReplayParity(unittest.TestCase):
                     return hex(max(balances.get("0x" + data[-40:], 0), 0))
                 raise AssertionError((method, params))
             if method == "eth_getCode":
-                return ("0x6080" if params[0] in (self.POOL, self.TOKEN, self.MULTISEND, self.UNLISTED, *self.VAULTS)
-                        else "0x")
+                return ("0x6080" if params[0] in (self.POOL, self.TOKEN, self.MULTISEND, self.UNLISTED, *self.VAULTS,
+                                                  *self.MULTISENDS) else "0x")
             if method == "eth_getTransactionCount":
                 return "0x1"
             raise AssertionError((method, params))
 
+        def reply(item):
+            got = result(item["method"], item["params"])
+            if isinstance(got, dict) and set(got) == {"error"}:
+                return {"jsonrpc": "2.0", "id": item["id"], **got}
+            return {"jsonrpc": "2.0", "id": item["id"], "result": got}
+
         def http_json(url, body=None, **kwargs):
             calls = body if isinstance(body, list) else [body]
-            replies = [{"jsonrpc": "2.0", "id": item["id"], "result": result(item["method"], item["params"])}
-                       for item in calls]
+            replies = [reply(item) for item in calls]
             return replies if isinstance(body, list) else replies[0]
 
         def holder_patterns(*args, **kwargs):
@@ -1635,6 +1646,36 @@ class RealRpcReplayParity(unittest.TestCase):
         self.assertEqual(air["wallets"], [self.TEAM])
         self.assertAlmostEqual(air["share"], 0.01)
         self.assertNotIn("funders_not_creator", air)
+
+    def many_multisends_history(self):
+        sends = []
+        for i, (contract, wallet) in enumerate(zip(self.MULTISENDS, self.recipients())):
+            tx = "0x" + f"{0x80 + i:064x}"
+            sends += [self.transfer(self.CREATOR, contract, 10, self.MINT_BLOCK + 3, tx),
+                      self.transfer(contract, wallet, 10, self.MINT_BLOCK + 3, tx)]
+        return self.multisend_history(*sends)
+
+    def recipients(self):
+        return ["0x" + f"{value:02x}" * 20 for value in range(0x40, 0x40 + len(self.MULTISENDS))]
+
+    def test_streaming_pool_trade_guard_asks_for_at_most_10_addresses_at_a_time(self):
+        with mock.patch.object(cc.Rpc, "_retry_sleep", lambda *a, **k: None):
+            report = self.assert_parity(0, history=self.many_multisends_history())
+
+        air = report["launch"]["airdropped"]
+        self.assertEqual(sorted(air["wallets"]), sorted(self.recipients()))
+        self.assertAlmostEqual(air["share"], 0.11)
+        self.assertFalse(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
+
+    def test_streaming_pool_trade_guard_error_keeps_the_contracts_as_unknown(self):
+        self.TRADE_ERROR = {"code": -32005, "message": "rate limited"}
+        with mock.patch.object(cc.Rpc, "_retry_sleep", lambda *a, **k: None):
+            report = self.assert_parity(0, history=self.multisend_history(
+                self.transfer(self.CREATOR, self.MULTISEND, 30, self.MINT_BLOCK + 5, "0x" + "42" * 32),
+                *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 5, "0x" + "42" * 32) for w in self.DROPPED),
+            ))
+
+        self.assert_not_a_multisend(report)
 
     def test_prestarted_v4_lookup_reuses_the_main_transfer_fetch(self):
         transfer_reads = []
@@ -2698,6 +2739,8 @@ class SwapSourcedBuyers(unittest.TestCase):
     SAFE = "0x" + "5a" * 20  # a team multisig
     DISPERSER = "0x" + "d1" * 20  # a multisend contract: takes the team's coin and passes it on in the same tx
     TEAM = "0x" + "7e" * 20
+    DISPERSERS = ["0x" + "%04x" % (0xd100 + i) * 10 for i in range(11)]
+    TRADE_ERROR = None
     POOL_BUYERS = ["0x" + "a%d" % i * 20 for i in range(1, 5)]
     DROPPED = ["0x" + "%04x" % (0xd000 + i) * 10 for i in range(50)]
     HEAD = 2_000_000
@@ -2742,7 +2785,8 @@ class SwapSourcedBuyers(unittest.TestCase):
             amt = int(l["data"], 16)
             balances["0x" + l["topics"][1][26:]] = balances.get("0x" + l["topics"][1][26:], 0) - amt
             balances["0x" + l["topics"][2][26:]] = balances.get("0x" + l["topics"][2][26:], 0) + amt
-        contracts = {t.POOL, t.TOKEN, t.HOP, t.CURVE, t.FACTORY, t.SAFE, t.DISPERSER, cc.V4_POOL_MANAGERS["base"]}
+        contracts = {t.POOL, t.TOKEN, t.HOP, t.CURVE, t.FACTORY, t.SAFE, t.DISPERSER, *t.DISPERSERS,
+                     cc.V4_POOL_MANAGERS["base"]}
         rows_all = [dict(l, address=t.TOKEN) for l in transfers] + list(events)
 
         class FakeRpc:
@@ -2791,7 +2835,12 @@ class SwapSourcedBuyers(unittest.TestCase):
             def block_at(self, ts, head, head_ts, bt):
                 return ts
 
-            def logs(self, flt, frm, to, cap=None):
+            def logs(self, flt, frm, to, cap=None, deadline=None):
+                if isinstance(flt["address"], list) and cc.POOL_TRADE[0] in flt["topics"][0]:
+                    if len(flt["address"]) > 10:
+                        raise RuntimeError("eth_getLogs: A maximum of 10 addresses is allowed.")
+                    if t.TRADE_ERROR:
+                        raise t.TRADE_ERROR
                 want = lambda v, f: v in f if isinstance(f, list) else v == f
                 rows = [l for l in rows_all if frm <= int(l["blockNumber"], 16) <= to
                         and want(l["address"], flt["address"]) and want(l["topics"][0], flt["topics"][0])
@@ -2955,6 +3004,23 @@ class SwapSourcedBuyers(unittest.TestCase):
         self.assertEqual(air["wallets"], [self.TEAM])
         self.assertAlmostEqual(air["share"], 0.01)
         self.assertNotIn("funders_not_creator", air)
+
+    def test_pool_trade_guard_asks_for_at_most_10_addresses_at_a_time(self):
+        sends = []
+        for i, (contract, w) in enumerate(zip(self.DISPERSERS, self.DROPPED)):
+            tx = "%x" % i
+            sends += [self.log(self.MAKER, contract, 10**22, self.MINT + 2, tx=tx),
+                      self.log(contract, w, 10**22, self.MINT + 2, tx=tx)]
+        r = self.run_check(self.launch() + sends + self.pool_buys())
+        self.assertEqual(sorted(r["launch"]["airdropped"]["wallets"]), sorted(self.DROPPED[:11]))
+        self.assertAlmostEqual(r["launch"]["airdropped"]["share"], 0.11)
+        self.assertNotIn(self.EARLIER_SENDER, r["cant_check"])
+
+    def test_pool_trade_guard_error_keeps_the_contracts_as_unknown(self):
+        self.TRADE_ERROR = TimeoutError("RPC deadline reached")
+        sends = [self.log(self.MAKER, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:3]]
+        self.assert_not_a_multisend(self.run_check(self.launch() + sends + self.pool_buys()))
 
     def test_no_pool_seen_sending_is_unknown_not_zero(self):
         spray = [self.log(self.SPRAYER, w, 10**21, self.MINT + 15) for w in self.DROPPED]

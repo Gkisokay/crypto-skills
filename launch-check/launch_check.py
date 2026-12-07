@@ -2297,9 +2297,13 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     import creator as creator_checks
 
     def funder_and_creator_context(local):
+        cant_before = list(local.get("cant_check") or [])
         sends, unresolved = first_funders(
             rpc, funding_order(rpc, people, recv), start, min(start + win, head), bt, local,
         )
+        funding_cant = _stage_additions(cant_before, local.get("cant_check") or [])
+        if "cant_check" in local:
+            local["cant_check"] = cant_before
         local["launch"]["funding_unresolved_count"] = unresolved
         local["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
         clusters = funder_clusters(sends, creator)
@@ -2319,7 +2323,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         local["clusters"] = build_funder_clusters(
             chain, sends, creator, recv, total, held_all, nonces, len(people),
         )
-        return creator_checks.add_evm_creator_context(
+        return funding_cant + creator_checks.add_evm_creator_context(
             sys.modules[__name__], rpc, local, addr, mint["transactionHash"], t0, t0_ts, head, unit, total,
             holder_logs, early_funders=sends, early_buys=recv,
         )
@@ -2372,6 +2376,15 @@ def funding_order(rpc, wallets, recv):
     if _funder_source(rpc) is None:
         return sorted(wallets)
     return sorted(wallets, key=lambda w: (-recv.get(w, 0), w))
+
+
+def _untraced_line(source, untraced, asked):
+    head = f"couldn't check: who funded {untraced} of {asked} early buyers: "
+    if source.stopped == blockscout_funders.NO_KEY:
+        return head + "the Robinhood RPC keeps no old balances; set BLOCKSCOUT_API_KEY to trace Robinhood funders."
+    if source.stopped == blockscout_funders.RATE_LIMITED:
+        return head + f"Blockscout's rate limit or daily quota was reached ({source.reason}), so funder lookups stopped."
+    return head + f"couldn't reach Blockscout ({source.reason}) and the Robinhood RPC keeps no old balances."
 
 
 def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=None):
@@ -2432,7 +2445,8 @@ def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=Non
 def _rpc_first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=None, source=None, asked=None):
     """Binary-searches each wallet's first funded block using old balances (any distance back, same cost on fast and
     slow chains); where the RPC has pruned that history, falls back to scanning blocks in the FUNDING_LOOKBACK_S before
-    the launch."""
+    the launch. With a Blockscout source (stopped or keyless), a scan that can't cover that hour is skipped and a
+    couldn't-check line says why: at 0.1 s blocks it reads minutes, and real funders came hours to months earlier."""
     budget = FUNDING_BUDGET_S if budget_s is None else min(FUNDING_BUDGET_S, max(float(budget_s), 0.0))
     stop = MONO() + budget
     timed_out = False
@@ -2571,6 +2585,11 @@ def _rpc_first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_day
         return sends, unresolved
     pre = int(FUNDING_LOOKBACK_S / bt)
     span = list(range(max(t0 - pre, 0), t0 + 1))[-MAX_FUND_BLOCKS:]
+    if source is not None and len(span) * bt < FUNDING_LOOKBACK_S:
+        r["launch"]["funding_method"] = "not traced: the RPC keeps no old balances"
+        r.setdefault("cant_check", []).append(_untraced_line(source, len(wallets), asked or len(wallets)))
+        set_timing()
+        return [], len(wallets)
     r["launch"]["funding_method"] = f"block scan of the {len(span)} blocks (~{len(span) * bt / 60:.0f} min) before launch"
     seen = set()
     wallet_set = set(wallets)

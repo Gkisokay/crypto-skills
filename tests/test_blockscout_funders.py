@@ -317,6 +317,55 @@ class FirstFundersOnRobinhood(unittest.TestCase):
         _, _, sends, _ = self.run_funders(source(fake), ws)
         self.assertEqual(sends, [(f, w) for w in sorted(ws)])
 
+    def test_rate_limit_stops_and_names_untraced_buyers(self):
+        ws, f = [addr(i) for i in range(1, 5)], addr(9)
+        fake = FakeBlockscout({("txlist", ws[0]): ok([row(f, ws[0], 10**17, T0 - 5)])}, default=http_error(429))
+        src = bf.Source("4663", KEY, fetch=fake, sleep=lambda s: None, workers=1)
+        rpc, r, sends, unresolved = self.run_funders(src, ws)
+        self.assertEqual((sends, unresolved), ([(f, ws[0])], 3))
+        self.assertEqual(len(fake.urls), 2)
+        self.assertEqual(rpc.block_batches, 0)
+        (line,) = r["cant_check"]
+        self.assertIn("3 of 4 early buyers", line)
+        self.assertIn("rate limit", line)
+        self.assertFalse(any("faster RPC" in n for n in r["notes"]), r["notes"])
+        self.assertNotIn(KEY, json.dumps(r, default=str))
+
+    def test_no_key_skips_the_short_block_scan_and_says_how_to_fix_it(self):
+        rpc, r, sends, unresolved = self.run_funders(source(FakeBlockscout(), key=""), [addr(1), addr(2)])
+        self.assertEqual((sends, unresolved), ([], 2))
+        self.assertEqual(rpc.block_batches, 0)  # 8,000 blocks at 0.1 s is 13 min: no funder lands there
+        (line,) = r["cant_check"]
+        self.assertIn("2 of 2 early buyers", line)
+        self.assertIn("set BLOCKSCOUT_API_KEY to trace Robinhood funders", line)
+        self.assertFalse(any("faster RPC" in n for n in r["notes"]), r["notes"])
+
+    def test_blockscout_failure_skips_the_scan_and_says_it_couldnt_reach_blockscout(self):
+        fake = FakeBlockscout(default=http_error(401, f'{{"error":"bad {KEY}"}}'.encode()))
+        rpc, r, sends, unresolved = self.run_funders(source(fake), [addr(1)])
+        self.assertEqual((sends, unresolved, rpc.block_batches), ([], 1, 0))
+        (line,) = r["cant_check"]
+        self.assertIn("couldn't reach Blockscout", line)
+        self.assertNotIn(KEY, json.dumps(r, default=str))
+
+    def test_archive_rpc_still_traces_when_blockscout_has_no_key(self):
+        w, f = addr(1), addr(9)
+
+        class ArchiveRpc:
+            batch_size = 10
+            funder_source = source(FakeBlockscout(), key="")
+
+            def batch(self, calls, deadline=None):
+                if calls[0][0] == "eth_getBalance":
+                    return ["0x1" if int(p[1], 16) >= T0 - 7 else "0x0" for _, p in calls]
+                return [{"transactions": [{"from": f, "to": w, "value": "0x1"}]} for _ in calls]
+
+        r = {"launch": {}, "notes": []}
+        sends, unresolved = cc.first_funders(ArchiveRpc(), [w], T0, END, BT, r)
+        self.assertEqual((sends, unresolved), ([(f, w)], 0))
+        self.assertNotIn("cant_check", r)
+
+
 class OtherChainsUnchanged(unittest.TestCase):
     def test_a_pruned_rpc_without_a_funder_source_still_scans_blocks(self):
         rpc = PrunedRpc()

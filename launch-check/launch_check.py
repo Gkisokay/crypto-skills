@@ -1229,7 +1229,7 @@ def lp_v2_state(rpc, pool, frm, to):
 
 
 def lp_v3_state(rpc, pool, frm, to):
-    mints, _ = rpc.logs({"address": pool, "topics": [MINT_V3]}, frm, to)
+    mints, _ = rpc.logs({"address": pool, "topics": [[MINT_V3, MINT_RAMSES]]}, frm, to)
     if not mints:
         return None
     burns, _ = rpc.logs({"address": pool, "topics": [BURN_V3]}, frm, to)
@@ -1246,7 +1246,8 @@ def lp_v3_state(rpc, pool, frm, to):
     for l in mints:
         owner = "0x" + l["topics"][1][26:]
         ws = words(l["data"])
-        liq = ws[1] if len(ws) > 1 else 0
+        at = 2 if l["topics"][0] == MINT_RAMSES else 1
+        liq = ws[at] if len(ws) > at else 0
         if liq <= 0:
             continue
         ids = token_ids[(l["transactionHash"], owner)]

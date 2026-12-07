@@ -3824,6 +3824,7 @@ class LpControl(unittest.TestCase):
     LOCKER = "0x1111111111111111111111111111111111111111"
     MANAGER = "0x03a520b32c04bf3beef7beb72e919cf822ed34f1"
     MINT_V3 = "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde"
+    MINT_RAMSES = "0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3"
     INCREASE_V3 = "0x3067048beee31b25b2f1681f88dac838c8bba36af25bfb2b7cf7473a5847e35f"
 
     def topic(self, addr):
@@ -3890,8 +3891,9 @@ class LpControl(unittest.TestCase):
                 topics = flt.get("topics") or []
                 if topics == [cc.TRANSFER]:
                     source = transfer_logs
-                elif topics == [LpControl.MINT_V3]:
-                    source = mint_logs
+                elif topics and LpControl.MINT_V3 in (topics[0] if isinstance(topics[0], list) else [topics[0]]):
+                    kinds = topics[0] if isinstance(topics[0], list) else [topics[0]]
+                    source = [x for x in mint_logs if x["topics"][0] in kinds]
                 elif topics == [cc.BURN_V3]:
                     source = burn_logs
                 else:
@@ -4003,6 +4005,15 @@ class LpControl(unittest.TestCase):
         burns = [self.burn_v3(tx, user, 5000)]
         flags, notes = cc.lp_control(self.fake_rpc(mint_logs=mints, burn_logs=burns), {self.POOL}, self.CREATOR, 0, 1)
         self.assertEqual((flags, notes), ([], []))
+
+    def test_ramses_v3_direct_position_reads_liquidity_after_the_index(self):
+        user = "0x9999999999999999999999999999999999999999"
+        mint = {"address": self.POOL, "transactionHash": "0x" + "e" * 64,
+                "topics": [self.MINT_RAMSES, self.topic(user), "0x" + "0" * 63 + "1", "0x" + "0" * 63 + "2"],
+                "data": "0x" + self.word(1) + self.word(7) + self.word(5000) + self.word(2) + self.word(3)}
+        held, total, burned = cc.lp_v3_state(self.fake_rpc(mint_logs=[mint]), self.POOL, 0, 1)
+        self.assertEqual(dict(held), {user: 5000})
+        self.assertEqual(total, 5000)
 
     def test_v3_burned_nft_position_is_skipped(self):
         tx = "0x" + "d" * 64

@@ -456,6 +456,7 @@ class FirstFundersOnRobinhood(unittest.TestCase):
         self.assertNotIn("unfunded", r["launch"]["funding_unresolved"])
         (line,) = r["cant_check"]
         self.assertIn("1 of 2 early buyers", line)
+        self.assertIn("so the first funder may lie further back than this check reads.", line)
 
     def test_blockscout_failure_skips_the_scan_and_says_it_couldnt_reach_blockscout(self):
         fake = FakeBlockscout(default=http_error(503, f'{{"error":"bad {KEY}"}}'.encode()))
@@ -640,6 +641,32 @@ class PoolWashOnBlockscout(unittest.TestCase):
         self.assertEqual(src.stopped, bf.RATE_LIMITED)
         with self.assertRaises(cc.pool_wash.NoBalanceHistory):  # later lookups: no source left that can say
             funder(self.wrapped(src), addr(2), receiver=True)
+
+    def test_rpc_fallback_after_blockscout_halts_keeps_its_unfunded_reading(self):
+        w, f = addr(1), addr(9)
+        funded, last_tx, end = T0 + 500, T0 + 510, T0 + 3000  # spent it all: the search to `end` reads unfunded
+        src = source(FakeBlockscout(default=http_error(429)))
+
+        class ArchiveBudget:
+            """An RPC that keeps old balances: w holds coin from `funded` until its one transaction at `last_tx`."""
+            batch_size = 10
+            funder_source = src
+            state = {"capped": False}
+            deadline = time.monotonic() + 60
+
+            def batch(self, calls, deadline=None):
+                if calls[0][0] == "eth_getBalance":
+                    return ["0x1" if funded <= int(p[1], 16) < last_tx else "0x0" for _, p in calls]
+                return [{"transactions": [{"from": f, "to": w, "value": "0x1"}] if int(p[0], 16) == funded else []}
+                        for _, p in calls]
+
+            def call(self, method, params, deadline=None):
+                assert method == "eth_getTransactionCount", method
+                return "0x1" if int(params[1], 16) >= last_tx else "0x0"
+
+        funder = cc.pool_wash_funder(T0, end, T0 + 50_000, BT)
+        self.assertEqual(funder(ArchiveBudget(), w), f)
+        self.assertEqual(src.stopped, bf.RATE_LIMITED)
 
 if __name__ == "__main__":
     unittest.main()

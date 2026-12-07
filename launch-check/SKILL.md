@@ -211,7 +211,9 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   not check. Solana is unchanged and does not run this check.
 - **Liquidity can be pulled:** on Uniswap v2/v3/v4-style pools, if one plain wallet controls most removable
   liquidity, it can be withdrawn at any time. That is a risk, not something that has happened. If the liquidity sits
-  in a contract, it may be a launchpad, a locker or a smart wallet, so check whether it can withdraw and when.
+  in a contract, it may be a launchpad, a locker or a smart wallet, so check whether it can withdraw and when. A v3
+  NFT position whose position manager answers in an unknown layout isn't counted, and a note says how many, so the
+  control share may be understated.
 - **Liquidity pulled:** one wallet took out (net of anything it put back) at least as much of the pool's other token
   (WETH, BNB, USDC…) as the pool still holds. If it's the creator wallet, lead with it: give the amount, the time
   after launch, what is left in the pool, and the tx. If it's another wallet, it may be an ordinary LP leaving; give

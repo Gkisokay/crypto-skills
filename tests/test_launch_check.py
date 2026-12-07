@@ -1305,6 +1305,15 @@ class RealRpcReplayParity(unittest.TestCase):
     MINT_BLOCK = 1_000
     MINT_TX = "0x" + "11" * 32
     LP_TX = "0x" + "12" * 32
+    MULTISEND = "0x" + "95" * 20
+    TEAM = "0x" + "96" * 20
+    OUTSIDER = "0x" + "97" * 20
+    DROPPED = ["0x" + f"{value:02x}" * 20 for value in range(0xc1, 0xc4)]
+    UNLISTED = "0x" + "98" * 20
+    VAULTS = ["0x" + f"{value:02x}" * 20 for value in range(0xe1, 0xe4)]
+    MULTISENDS = ["0x" + f"{value:02x}" * 20 for value in range(0x70, 0x7b)]
+    TRADES = ()
+    TRADE_ERROR = None
 
     @staticmethod
     def transfer(frm, to, amount, block, tx_hash):
@@ -1375,6 +1384,12 @@ class RealRpcReplayParity(unittest.TestCase):
                     source = logs
                 elif flt.get("address") == self.POOL and topics == [cc.POOL_TRADE]:
                     source = [{"blockNumber": hex(self.MINT_BLOCK + 10)}]
+                elif isinstance(flt.get("address"), list) and topics and cc.POOL_TRADE[0] in topics[0]:
+                    if len(flt["address"]) > 10:
+                        return {"error": {"code": -32602, "message": "A maximum of 10 addresses is allowed."}}
+                    if self.TRADE_ERROR:
+                        return {"error": self.TRADE_ERROR}
+                    source = [row for row in self.TRADES if row["address"] in flt["address"]]
                 else:
                     source = []
                 return [row for row in source if frm <= int(row["blockNumber"], 16) <= to]
@@ -1388,15 +1403,21 @@ class RealRpcReplayParity(unittest.TestCase):
                     return hex(max(balances.get("0x" + data[-40:], 0), 0))
                 raise AssertionError((method, params))
             if method == "eth_getCode":
-                return "0x6080" if params[0] in (self.POOL, self.TOKEN) else "0x"
+                return ("0x6080" if params[0] in (self.POOL, self.TOKEN, self.MULTISEND, self.UNLISTED, *self.VAULTS,
+                                                  *self.MULTISENDS) else "0x")
             if method == "eth_getTransactionCount":
                 return "0x1"
             raise AssertionError((method, params))
 
+        def reply(item):
+            got = result(item["method"], item["params"])
+            if isinstance(got, dict) and set(got) == {"error"}:
+                return {"jsonrpc": "2.0", "id": item["id"], **got}
+            return {"jsonrpc": "2.0", "id": item["id"], "result": got}
+
         def http_json(url, body=None, **kwargs):
             calls = body if isinstance(body, list) else [body]
-            replies = [{"jsonrpc": "2.0", "id": item["id"], "result": result(item["method"], item["params"])}
-                       for item in calls]
+            replies = [reply(item) for item in calls]
             return replies if isinstance(body, list) else replies[0]
 
         def holder_patterns(*args, **kwargs):
@@ -1508,6 +1529,158 @@ class RealRpcReplayParity(unittest.TestCase):
 
         self.assertEqual(report["launch"]["airdropped"]["share"], 0.05)
         self.assertEqual(report["launch"]["airdropped"]["wallets"], [early])
+
+    def multisend_history(self, *sends):
+        return ([self.transfer(cc.ZERO, self.CREATOR, 1_000, self.MINT_BLOCK, self.MINT_TX),
+                 self.transfer(self.CREATOR, self.POOL, 800, self.MINT_BLOCK + 1, self.LP_TX)]
+                + list(sends)
+                + [self.transfer(self.POOL, buyer, 10, self.MINT_BLOCK + 10 + index, "0x" + f"{20 + index:064x}")
+                   for index, buyer in enumerate(self.BUYERS)])
+
+    def test_streaming_creator_paid_multisend_before_the_pool_is_an_airdrop(self):
+        tx = "0x" + "31" * 32
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.MULTISEND, 30, self.MINT_BLOCK + 5, tx),
+            *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 5, tx) for w in self.DROPPED),
+        )
+
+        report = self.assert_parity(0, history=history)
+
+        air = report["launch"]["airdropped"]
+        self.assertEqual(sorted(air["wallets"]), sorted(self.DROPPED))
+        self.assertAlmostEqual(air["share"], 0.03)
+        self.assertNotIn("funders_not_creator", air)
+        self.assertFalse(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
+        self.assertEqual(report["launch"]["early_buyers"], 4)
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same).", cc.fmt(report).splitlines())
+
+    def test_streaming_team_wallet_paid_multisend_names_the_funder(self):
+        tx = "0x" + "32" * 32
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.TEAM, 40, self.MINT_BLOCK + 3, "0x" + "33" * 32),
+            self.transfer(self.TEAM, self.MULTISEND, 30, self.MINT_BLOCK + 5, tx),
+            *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 5, tx) for w in self.DROPPED),
+        )
+
+        report = self.assert_parity(0, history=history)
+
+        air = report["launch"]["airdropped"]
+        self.assertEqual(sorted(air["wallets"]), sorted(self.DROPPED + [self.TEAM]))
+        self.assertEqual(air["funders_not_creator"], [self.TEAM])
+        self.assertAlmostEqual(air["share"], 0.04)
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same); 1 team wallet other than the creator paid it.", cc.fmt(report).splitlines())
+
+    def test_streaming_contract_paid_by_an_outsider_once_is_not_a_multisend(self):
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.MULTISEND, 20, self.MINT_BLOCK + 4, "0x" + "34" * 32),
+            *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 4, "0x" + "34" * 32) for w in self.DROPPED[:2]),
+            self.transfer(self.CREATOR, self.OUTSIDER, 20, self.MINT_BLOCK + 3, "0x" + "35" * 32),
+            self.transfer(self.OUTSIDER, self.DESTINATIONS[0], 5, self.MINT_BLOCK + 3, "0x" + "36" * 32),
+            self.transfer(self.OUTSIDER, self.MULTISEND, 10, self.MINT_BLOCK + 5, "0x" + "37" * 32),
+            self.transfer(self.MULTISEND, self.DROPPED[2], 10, self.MINT_BLOCK + 5, "0x" + "37" * 32),
+        )
+
+        report = self.assert_parity(0, history=history)
+
+        self.assertEqual(report["launch"]["airdropped"]["wallets"], [self.OUTSIDER])
+        self.assertNotIn("funders_not_creator", report["launch"]["airdropped"])
+        self.assertTrue(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
+
+    def assert_not_a_multisend(self, report, airdropped=None):
+        self.assertNotIn("multisend", cc.fmt(report))
+        self.assertEqual(report["launch"].get("airdropped", {}).get("wallets"), airdropped)
+        self.assertNotIn("funders_not_creator", report["launch"].get("airdropped", {}))
+        self.assertTrue(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
+
+    def test_streaming_creator_paid_contract_that_logged_a_pool_trade_is_not_a_multisend(self):
+        tx = "0x" + "38" * 32
+        self.TRADES = [{"address": self.MULTISEND, "blockNumber": hex(self.MINT_BLOCK + 5), "transactionHash": tx,
+                        "topics": [cc.POOL_TRADE[0]], "data": "0x" + "0" * 128}]
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.MULTISEND, 30, self.MINT_BLOCK + 5, tx),
+            *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 5, tx) for w in self.DROPPED),
+        )
+
+        self.assert_not_a_multisend(self.assert_parity(0, history=history))
+
+    def test_streaming_contract_paid_by_another_contract_is_not_a_multisend(self):
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.UNLISTED, 50, self.MINT_BLOCK + 2, "0x" + "39" * 32),
+            *[row for i, w in enumerate(self.DROPPED) for row in (
+                self.transfer(self.UNLISTED, self.MULTISEND, 10, self.MINT_BLOCK + 4 + i, "0x" + f"{0x60 + i:064x}"),
+                self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 4 + i, "0x" + f"{0x60 + i:064x}"))],
+        )
+
+        self.assert_not_a_multisend(self.assert_parity(0, history=history))
+
+    def test_streaming_payer_the_creator_never_paid_is_not_a_team_wallet(self):
+        tx = "0x" + "3a" * 32
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.TEAM, 40, self.MINT_BLOCK + 2, "0x" + "3b" * 32),
+            self.transfer(self.TEAM, self.OUTSIDER, 30, self.MINT_BLOCK + 3, "0x" + "3c" * 32),
+            self.transfer(self.OUTSIDER, self.MULTISEND, 30, self.MINT_BLOCK + 5, tx),
+            *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 5, tx) for w in self.DROPPED),
+        )
+
+        self.assert_not_a_multisend(self.assert_parity(0, history=history), [self.TEAM])
+
+    def test_streaming_team_payment_smaller_than_the_send_is_not_a_multisend(self):
+        tx = "0x" + "3d" * 32
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.OUTSIDER, 50, self.MINT_BLOCK + 2, "0x" + "3e" * 32),
+            self.transfer(self.OUTSIDER, self.MULTISEND, 50, self.MINT_BLOCK + 3, "0x" + "3f" * 32),
+            self.transfer(self.CREATOR, self.MULTISEND, 1, self.MINT_BLOCK + 5, tx),
+            *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 5, tx) for w in self.DROPPED),
+        )
+
+        self.assert_not_a_multisend(self.assert_parity(0, history=history), [self.OUTSIDER])
+
+    def test_streaming_multisend_to_contracts_only_names_no_funder(self):
+        tx = "0x" + "40" * 32
+        history = self.multisend_history(
+            self.transfer(self.CREATOR, self.TEAM, 40, self.MINT_BLOCK + 3, "0x" + "41" * 32),
+            self.transfer(self.TEAM, self.MULTISEND, 30, self.MINT_BLOCK + 5, tx),
+            *(self.transfer(self.MULTISEND, v, 10, self.MINT_BLOCK + 5, tx) for v in self.VAULTS),
+        )
+
+        report = self.assert_parity(0, history=history)
+
+        air = report["launch"]["airdropped"]
+        self.assertEqual(air["wallets"], [self.TEAM])
+        self.assertAlmostEqual(air["share"], 0.01)
+        self.assertNotIn("funders_not_creator", air)
+
+    def many_multisends_history(self):
+        sends = []
+        for i, (contract, wallet) in enumerate(zip(self.MULTISENDS, self.recipients())):
+            tx = "0x" + f"{0x80 + i:064x}"
+            sends += [self.transfer(self.CREATOR, contract, 10, self.MINT_BLOCK + 3, tx),
+                      self.transfer(contract, wallet, 10, self.MINT_BLOCK + 3, tx)]
+        return self.multisend_history(*sends)
+
+    def recipients(self):
+        return ["0x" + f"{value:02x}" * 20 for value in range(0x40, 0x40 + len(self.MULTISENDS))]
+
+    def test_streaming_pool_trade_guard_asks_for_at_most_10_addresses_at_a_time(self):
+        with mock.patch.object(cc.Rpc, "_retry_sleep", lambda *a, **k: None):
+            report = self.assert_parity(0, history=self.many_multisends_history())
+
+        air = report["launch"]["airdropped"]
+        self.assertEqual(sorted(air["wallets"]), sorted(self.recipients()))
+        self.assertAlmostEqual(air["share"], 0.11)
+        self.assertIn("Before the pool, the team's multisends sent 11.0% of supply to 11 wallets (airdrop-style; "
+                      "same-transaction presale payouts look the same).", cc.fmt(report).splitlines())
+        self.assertFalse(any("before the listed pool" in c for c in report["cant_check"]), report["cant_check"])
+
+    def test_streaming_pool_trade_guard_error_keeps_the_contracts_as_unknown(self):
+        self.TRADE_ERROR = {"code": -32005, "message": "rate limited"}
+        with mock.patch.object(cc.Rpc, "_retry_sleep", lambda *a, **k: None):
+            report = self.assert_parity(0, history=self.multisend_history(
+                self.transfer(self.CREATOR, self.MULTISEND, 30, self.MINT_BLOCK + 5, "0x" + "42" * 32),
+                *(self.transfer(self.MULTISEND, w, 10, self.MINT_BLOCK + 5, "0x" + "42" * 32) for w in self.DROPPED),
+            ))
+
+        self.assert_not_a_multisend(report)
 
     def test_prestarted_v4_lookup_reuses_the_main_transfer_fetch(self):
         transfer_reads = []
@@ -2569,6 +2742,10 @@ class SwapSourcedBuyers(unittest.TestCase):
     CURVE = "0x" + "c0" * 20  # a launchpad bonding curve DexScreener doesn't list
     FACTORY = "0x" + "fa" * 20  # a launchpad factory that mints the coin and adds the pool
     SAFE = "0x" + "5a" * 20  # a team multisig
+    DISPERSER = "0x" + "d1" * 20  # a multisend contract: takes the team's coin and passes it on in the same tx
+    TEAM = "0x" + "7e" * 20
+    DISPERSERS = ["0x" + "%04x" % (0xd100 + i) * 10 for i in range(11)]
+    TRADE_ERROR = None
     POOL_BUYERS = ["0x" + "a%d" % i * 20 for i in range(1, 5)]
     DROPPED = ["0x" + "%04x" % (0xd000 + i) * 10 for i in range(50)]
     HEAD = 2_000_000
@@ -2613,7 +2790,8 @@ class SwapSourcedBuyers(unittest.TestCase):
             amt = int(l["data"], 16)
             balances["0x" + l["topics"][1][26:]] = balances.get("0x" + l["topics"][1][26:], 0) - amt
             balances["0x" + l["topics"][2][26:]] = balances.get("0x" + l["topics"][2][26:], 0) + amt
-        contracts = {t.POOL, t.TOKEN, t.HOP, t.CURVE, t.FACTORY, t.SAFE, cc.V4_POOL_MANAGERS["base"]}
+        contracts = {t.POOL, t.TOKEN, t.HOP, t.CURVE, t.FACTORY, t.SAFE, t.DISPERSER, *t.DISPERSERS,
+                     cc.V4_POOL_MANAGERS["base"]}
         rows_all = [dict(l, address=t.TOKEN) for l in transfers] + list(events)
 
         class FakeRpc:
@@ -2662,7 +2840,12 @@ class SwapSourcedBuyers(unittest.TestCase):
             def block_at(self, ts, head, head_ts, bt):
                 return ts
 
-            def logs(self, flt, frm, to, cap=None):
+            def logs(self, flt, frm, to, cap=None, deadline=None):
+                if isinstance(flt["address"], list) and cc.POOL_TRADE[0] in flt["topics"][0]:
+                    if len(flt["address"]) > 10:
+                        raise RuntimeError("eth_getLogs: A maximum of 10 addresses is allowed.")
+                    if t.TRADE_ERROR:
+                        raise t.TRADE_ERROR
                 want = lambda v, f: v in f if isinstance(f, list) else v == f
                 rows = [l for l in rows_all if frm <= int(l["blockNumber"], 16) <= to
                         and want(l["address"], flt["address"]) and want(l["topics"][0], flt["topics"][0])
@@ -2752,6 +2935,102 @@ class SwapSourcedBuyers(unittest.TestCase):
                                             self.log(self.SPRAYER, self.DROPPED[0], 10**21, self.MINT + 1)] + self.pool_buys())
         self.assertEqual(r["launch"]["early_buyers"], 4)
         self.assertFalse(any("before the listed pool" in c for c in r["cant_check"]), r["cant_check"])
+
+    def test_creator_paid_multisend_before_the_pool_is_an_airdrop(self):
+        sends = [self.log(self.MAKER, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:3]]
+        r = self.run_check(self.launch() + sends + self.pool_buys())
+        self.assertEqual(sorted(r["launch"]["airdropped"]["wallets"]), sorted(self.DROPPED[:3]))
+        self.assertAlmostEqual(r["launch"]["airdropped"]["share"], 0.03)
+        self.assertNotIn("funders_not_creator", r["launch"]["airdropped"])
+        self.assertNotIn(self.EARLIER_SENDER, r["cant_check"])
+        self.assertEqual(r["launch"]["early_buyers"], 4)
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same).", cc.fmt(r).splitlines())
+
+    def test_team_wallet_paid_multisend_names_the_funder(self):
+        sends = [self.log(self.MAKER, self.TEAM, 4 * 10**22, self.MINT + 1, tx="e"),
+                 self.log(self.TEAM, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:3]]
+        r = self.run_check(self.launch() + sends + self.pool_buys())
+        air = r["launch"]["airdropped"]
+        self.assertEqual(sorted(air["wallets"]), sorted(self.DROPPED[:3] + [self.TEAM]))
+        self.assertEqual(air["funders_not_creator"], [self.TEAM])
+        self.assertAlmostEqual(air["share"], 0.04)
+        self.assertNotIn(self.EARLIER_SENDER, r["cant_check"])
+        self.assertIn("Before the pool, the team's multisend sent 3.0% of supply to 3 wallets (airdrop-style; same-transaction presale payouts look the same); 1 team wallet other than the creator paid it.", cc.fmt(r).splitlines())
+
+    def test_contract_paid_by_an_outsider_once_is_not_a_multisend(self):
+        sends = [self.log(self.MAKER, self.DISPERSER, 2 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:2]]
+        sends += [self.log(self.MAKER, self.SPRAYER, 2 * 10**22, self.MINT + 1, tx="e"),
+                  self.log(self.SPRAYER, self.DROPPED[9], 10**21, self.MINT + 1, tx="f"),
+                  self.log(self.SPRAYER, self.DISPERSER, 10**22, self.MINT + 3, tx="1"),
+                  self.log(self.DISPERSER, self.DROPPED[2], 10**22, self.MINT + 3, tx="1")]
+        r = self.run_check(self.launch() + sends + self.pool_buys())
+        self.assertEqual(r["launch"]["airdropped"]["wallets"], [self.SPRAYER])
+        self.assertNotIn("funders_not_creator", r["launch"]["airdropped"])
+        self.assertIn(self.EARLIER_SENDER, r["cant_check"])
+
+    def assert_not_a_multisend(self, r, airdropped=None):
+        self.assertNotIn("multisend", cc.fmt(r))
+        self.assertEqual(r["launch"].get("airdropped", {}).get("wallets"), airdropped)
+        self.assertNotIn("funders_not_creator", r["launch"].get("airdropped", {}))
+        self.assertIn(self.EARLIER_SENDER, r["cant_check"])
+
+    def test_creator_paid_contract_that_logged_a_pool_trade_is_not_a_multisend(self):
+        sends = [self.log(self.MAKER, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:3]]
+        r = self.run_check(self.launch() + sends + self.pool_buys(), events=[self.sync(self.DISPERSER, self.MINT + 2)])
+        self.assert_not_a_multisend(r)
+
+    def test_contract_paid_by_another_contract_is_not_a_multisend(self):
+        sends = [self.log(self.MAKER, self.CURVE, 5 * 10**22, self.MINT + 1, tx="e")]
+        for i, w in enumerate(self.DROPPED[:3]):
+            sends += [self.log(self.CURVE, self.HOP, 10**22, self.MINT + 2 + i, tx=str(i + 1)),
+                      self.log(self.HOP, w, 10**22, self.MINT + 2 + i, tx=str(i + 1))]
+        self.assert_not_a_multisend(self.run_check(self.launch() + sends + self.pool_buys()))
+
+    def test_payer_the_creator_never_paid_is_not_a_team_wallet(self):
+        sends = [self.log(self.MAKER, self.TEAM, 4 * 10**22, self.MINT + 1, tx="e"),
+                 self.log(self.TEAM, self.SPRAYER, 3 * 10**22, self.MINT + 1, tx="f"),
+                 self.log(self.SPRAYER, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:3]]
+        self.assert_not_a_multisend(self.run_check(self.launch() + sends + self.pool_buys()), [self.TEAM])
+
+    def test_team_payment_smaller_than_the_send_is_not_a_multisend(self):
+        sends = [self.log(self.MAKER, self.SPRAYER, 5 * 10**22, self.MINT + 1, tx="e"),
+                 self.log(self.SPRAYER, self.DISPERSER, 5 * 10**22, self.MINT + 1, tx="f"),
+                 self.log(self.MAKER, self.DISPERSER, 10**18, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:3]]
+        self.assert_not_a_multisend(self.run_check(self.launch() + sends + self.pool_buys()), [self.SPRAYER])
+
+    def test_multisend_to_contracts_only_names_no_funder(self):
+        sends = [self.log(self.MAKER, self.TEAM, 4 * 10**22, self.MINT + 1, tx="e"),
+                 self.log(self.TEAM, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, c, 10**22, self.MINT + 2, tx="d") for c in (self.SAFE, self.FACTORY, self.HOP)]
+        r = self.run_check(self.launch() + sends + self.pool_buys())
+        air = r["launch"]["airdropped"]
+        self.assertEqual(air["wallets"], [self.TEAM])
+        self.assertAlmostEqual(air["share"], 0.01)
+        self.assertNotIn("funders_not_creator", air)
+        self.assertNotIn("multisend", cc.fmt(r))
+
+    def test_pool_trade_guard_asks_for_at_most_10_addresses_at_a_time(self):
+        sends = []
+        for i, (contract, w) in enumerate(zip(self.DISPERSERS, self.DROPPED)):
+            tx = "%x" % i
+            sends += [self.log(self.MAKER, contract, 10**22, self.MINT + 2, tx=tx),
+                      self.log(contract, w, 10**22, self.MINT + 2, tx=tx)]
+        r = self.run_check(self.launch() + sends + self.pool_buys())
+        self.assertEqual(sorted(r["launch"]["airdropped"]["wallets"]), sorted(self.DROPPED[:11]))
+        self.assertAlmostEqual(r["launch"]["airdropped"]["share"], 0.11)
+        self.assertNotIn(self.EARLIER_SENDER, r["cant_check"])
+
+    def test_pool_trade_guard_error_keeps_the_contracts_as_unknown(self):
+        self.TRADE_ERROR = TimeoutError("RPC deadline reached")
+        sends = [self.log(self.MAKER, self.DISPERSER, 3 * 10**22, self.MINT + 2, tx="d")]
+        sends += [self.log(self.DISPERSER, w, 10**22, self.MINT + 2, tx="d") for w in self.DROPPED[:3]]
+        self.assert_not_a_multisend(self.run_check(self.launch() + sends + self.pool_buys()))
 
     def test_no_pool_seen_sending_is_unknown_not_zero(self):
         spray = [self.log(self.SPRAYER, w, 10**21, self.MINT + 15) for w in self.DROPPED]

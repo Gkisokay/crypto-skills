@@ -217,6 +217,12 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
 - **Hand-off fan-out:** one early buyer sending small amounts on to many wallets that didn't buy. That makes the
   holder count look larger and a big buy look smaller. It can also be an airdrop or a payout; check what the receivers
   hold now and report it as a pattern, not as proof.
+- **Multisend before the pool (EVM):** a contract that sent the coin out before the listed pool opened is read as the
+  team's multisend when, in every transaction it sent from, the creator (or a wallet the creator paid that sent the
+  coin only to that contract) paid it at least what it sent, and it never logged a pool trade. Its receivers count as
+  airdropped and the report says what share went to how many wallets. Known limit: a presale contract that pays its
+  buyers out in the same transaction the team funds it reads as an airdrop too. Any other contract that sent the coin
+  out before the pool stays a couldn't-check line.
 - **Busy funders on EVM:** a wallet with 1,000+ transactions that funded many buyers is shown as a busy cluster;
   it can be an exchange, faucet or bot hub, or one operator. Exchange-scale wallets with 20,000+ transactions and
   labeled infrastructure are excluded from serial-launcher and self-seeding links. Solana still skips busy funders.

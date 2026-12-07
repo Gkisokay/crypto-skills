@@ -18,6 +18,7 @@ PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 DBC = "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN"  # Meteora Dynamic Bonding Curve (Bags and other launchpads)
 DBC_CREATES = {hashlib.sha256(b"global:" + name).digest()[:8]
                for name in (b"initialize_virtual_pool_with_spl_token", b"initialize_virtual_pool_with_token2022")}
+DBC_SWAPS = {hashlib.sha256(b"global:" + name).digest()[:8] for name in (b"swap", b"swap2")}
 MAX_SIG_PAGES = 30   # 1,000 signatures each; older history than this and the launch checks are skipped
 MAX_EARLY_TXS = 150  # first-minutes transactions read in full
 TX_PAGE = 100        # getTransactionsForAddress returns up to 100 full transactions a call
@@ -169,23 +170,37 @@ def instructions(tx):
     return out
 
 
-def dbc_creator(tx, mint):
-    """The creator of a Meteora DBC create of `mint` in tx: the instruction's `creator` account (2), or, when that is
-    also the fee payer and one other wallet besides the mint signed (Bags: its launch wallet pays and is named
-    creator, the dev co-signs), that wallet. None when tx has no such create."""
-    payer = fee_payer(tx)
+def dbc_accounts(tx, mint, discriminators, mint_at):
+    """Account lists of the Meteora DBC instructions in tx with one of `discriminators` and `mint` at index mint_at."""
+    out = []
     for ix in instructions(tx):
         accounts = ix.get("accounts") or []
-        if ix.get("programId") != DBC or len(accounts) < 4 or accounts[3] != mint:
+        if ix.get("programId") != DBC or len(accounts) <= mint_at or accounts[mint_at] != mint:
             continue
         n = 0
         for ch in ix.get("data") or "":
             n = n * 58 + B58.index(ch)
-        if n.to_bytes(max((n.bit_length() + 7) // 8, 8), "big")[:8] not in DBC_CREATES:
-            continue
-        others = [w for w in signers(tx) if w not in (payer, mint)]
-        return others[0] if accounts[2] == payer and len(others) == 1 else accounts[2]
-    return None
+        if n.to_bytes(max((n.bit_length() + 7) // 8, 8), "big")[:8] in discriminators:
+            out.append(accounts)
+    return out
+
+
+def dbc_creator(tx, mint):
+    """The creator of a Meteora DBC create of `mint` in tx: the instruction's `creator` account (2), or, when that is
+    also the fee payer (Bags: its launch wallet pays and is named creator, the dev co-signs), the one other signer
+    besides the mint, or with several, the one that is the `payer` (9) of a DBC swap inside the create. None when tx
+    has no such create."""
+    creates = dbc_accounts(tx, mint, DBC_CREATES, 3)
+    if not creates:
+        return None
+    payer, named = fee_payer(tx), creates[0][2]
+    others = [w for w in signers(tx) if w not in (payer, mint)]
+    if named != payer or not others:
+        return named
+    if len(others) == 1:
+        return others[0]
+    swappers = {a[9] for a in dbc_accounts(tx, mint, DBC_SWAPS, 7) if len(a) > 9} & set(others)
+    return swappers.pop() if len(swappers) == 1 else named
 
 
 def launch_sigs(call, url, mint, window_s=180):
@@ -357,6 +372,9 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             r["notes"].append(f"The create transaction had {len(others)} signer{'s' if len(others) > 1 else ''} besides "
                               "its fee payer and the mint; the fee payer, read as the creator, may be a launchpad or "
                               "relayer paying for someone else's coin.")
+        elif creator == fee_payer(first) and len(others) > 1:
+            r["notes"].append(f"The Meteora DBC create's fee payer is also its named creator, which looks like a "
+                              f"launchpad wallet, and {len(others)} other wallets signed it; the creator may be wrong.")
         creator = creator or fee_payer(first)
         slot0 = first["slot"]
         r["creator"] = creator

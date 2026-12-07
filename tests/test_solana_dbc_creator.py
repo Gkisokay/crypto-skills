@@ -135,6 +135,31 @@ class DbcCreator(unittest.TestCase):
         self.assertIn("The create transaction had 1 signer besides its fee payer and the mint; the fee payer, read as "
                       "the creator, may be a launchpad or relayer paying for someone else's coin.", out["notes"])
 
+    def two_extra_signers(self):
+        # the B00B5 create co-signed by one more wallet (a relayer, say) besides Bags' launch wallet, the mint and the dev
+        d, _, _, create, _ = self.b00b5()
+        create = copy.deepcopy(create)
+        create["transaction"]["message"]["accountKeys"].append(
+            {"pubkey": "CoSigner11111111111111111111111111111111111", "signer": True, "writable": False})
+        return dict(d, txs=[create]), create
+
+    def test_two_extra_signers_pick_the_in_create_swap_payer(self):
+        d, create = self.two_extra_signers()
+        out = self.run_check(d, {})
+        self.assertEqual(out["creator"], signers(create)[2])
+        self.assertFalse([n for n in out["notes"] if "may be wrong" in n], out["notes"])
+
+    def test_two_extra_signers_without_a_matching_swap_keep_account_2_with_a_note(self):
+        d, create = self.two_extra_signers()
+        ixs = create["transaction"]["message"]["instructions"]
+        create["transaction"]["message"]["instructions"] = [
+            ix for ix in ixs if not (ix.get("programId") == solana_check.DBC and len(ix.get("accounts") or []) == 15)]
+        out = self.run_check(d, {})
+        self.assertEqual(out["creator"], solana_check.fee_payer(create))
+        self.assertIn("The Meteora DBC create's fee payer is also its named creator, which looks like a launchpad "
+                      "wallet, and 2 other wallets signed it; the creator may be wrong.", out["notes"])
+
+
 
 class DbcAtomicCreator(unittest.TestCase):
     """The atomic-bundle check names the same creator as the header: on Bags, the dev, not the launch wallet that paid."""

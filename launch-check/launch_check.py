@@ -10,6 +10,7 @@ Usage:  python3 launch_check.py <token address> [--chain ethereum|base|bsc|robin
 
 Public RPCs by default. PUBLICNODE_TOKEN (free, allnodes.com/publicnode) unlocks archive data on Ethereum, Base, BNB and HyperEVM;
 RPC_<CHAIN> (e.g. RPC_BASE) uses your own endpoint. Solana: HELIUS_API_KEY (free) or RPC_SOLANA.
+Robinhood Chain funders: BLOCKSCOUT_API_KEY (free, dev.blockscout.com), optional.
 Stdlib only. Reports what it found and what it could not check; it never says a coin is safe.
 Known infrastructure labels are empty until an exchange hot wallet, bridge or multisend contract is verified per chain.
 """
@@ -30,6 +31,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import atomic_bundle
+import blockscout_funders
 import cluster_selling
 import copycat
 import holder_patterns
@@ -1910,6 +1912,9 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         settings["url"], settings["chunk"], settings["workers"], settings["batch"],
         settings["rps"], settings["max_inflight"],
     )
+    source = funder_source(chain)
+    if source is not None:
+        rpc.funder_source = source
     r.update({"address": addr, "chain": chain, "market": m, "notes": []})
     timer.rpc = rpc
     timer.stage("token_info")
@@ -2293,9 +2298,14 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     import creator as creator_checks
 
     def funder_and_creator_context(local):
+        cant_before = list(local.get("cant_check") or [])
         sends, unresolved = first_funders(
-            rpc, sorted(people), start, min(start + win, head), bt, local,
+            rpc, funding_order(rpc, people, recv), start, min(start + win, head), bt, local,
         )
+        funding_cant = _stage_additions(cant_before, local.get("cant_check") or [])
+        local.pop("cant_check", None)
+        if cant_before:
+            local["cant_check"] = cant_before
         local["launch"]["funding_unresolved_count"] = unresolved
         local["launch"]["funding_unresolved_share"] = unresolved / len(people) if people else None
         clusters = funder_clusters(sends, creator)
@@ -2315,7 +2325,7 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         local["clusters"] = build_funder_clusters(
             chain, sends, creator, recv, total, held_all, nonces, len(people),
         )
-        return creator_checks.add_evm_creator_context(
+        return funding_cant + creator_checks.add_evm_creator_context(
             sys.modules[__name__], rpc, local, addr, mint["transactionHash"], t0, t0_ts, head, unit, total,
             holder_logs, early_funders=sends, early_buys=recv,
         )
@@ -2346,10 +2356,110 @@ def first_buy_block(logs, creator, token):
     return hit[0] if hit else None
 
 
+def funder_source(chain):
+    """The run's Blockscout funder source on chains Blockscout covers (Robinhood), keyed or not; None elsewhere."""
+    chain_id = blockscout_funders.CHAIN_IDS.get(chain)
+    if chain_id is None:
+        return None
+    return blockscout_funders.Source(chain_id, os.environ.get(blockscout_funders.KEY_ENV, "").strip())
+
+
+def _funder_source(rpc):
+    while rpc is not None:  # pool wash and other budgets wrap the run's RPC
+        source = getattr(rpc, "funder_source", None)
+        if source is not None:
+            return source
+        rpc = getattr(rpc, "rpc", None)
+    return None
+
+
+def funding_order(rpc, wallets, recv):
+    """Biggest buyers first where lookups go one wallet at a time (Blockscout), so a deadline drops the smallest."""
+    if _funder_source(rpc) is None:
+        return sorted(wallets)
+    return sorted(wallets, key=lambda w: (-recv.get(w, 0), w))
+
+
+def _untraced_line(source, untraced, asked):
+    head = f"couldn't check: who funded {untraced} of {asked} early buyers: "
+    if source.stopped == blockscout_funders.NO_KEY:
+        return head + "the Robinhood RPC keeps no old balances; set BLOCKSCOUT_API_KEY to trace Robinhood funders."
+    if source.stopped == blockscout_funders.RATE_LIMITED:
+        return head + f"Blockscout's rate limit or daily quota was reached ({source.reason}), so funder lookups stopped."
+    if source.stopped == blockscout_funders.REFUSED:
+        return head + f"Blockscout refused the request ({source.reason}); check BLOCKSCOUT_API_KEY."
+    return head + f"couldn't reach Blockscout ({source.reason}) and the Robinhood RPC keeps no old balances."
+
+
 def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=None):
-    """Who first sent each wallet native coin. Binary-searches each wallet's first funded block using old balances
-    (any distance back, same cost on fast and slow chains); where the RPC has pruned that history, falls back to
-    scanning blocks in the FUNDING_LOOKBACK_S before the launch."""
+    """Who first sent each wallet native coin. On chains with a Blockscout source and key, each wallet's first incoming
+    native transfer from Blockscout; otherwise, or for the wallets left when Blockscout stops, the RPC lookup."""
+    source = _funder_source(rpc)
+    if source is None or not source.usable:
+        return _rpc_first_funders(rpc, wallets, t0, end, bt, r, budget_s, lookback_days, source, len(wallets))
+    budget = FUNDING_BUDGET_S if budget_s is None else min(FUNDING_BUDGET_S, max(float(budget_s), 0.0))
+    stop = MONO() + budget
+    days = FUNDING_LOOKBACK_DAYS if lookback_days is None else max(float(lookback_days), 0.0)
+    lo0 = max(t0 - int(days * 86400 / bt), 1)
+    started, calls_before = MONO(), source.calls
+    found = source.first_deposits(wallets, end, stop)
+    launch = r.setdefault("launch", {})
+    why = launch.setdefault("funding_unresolved", collections.Counter())
+    details = launch.setdefault("funding_details", {})
+    sends, unresolved, by_block = [], 0, collections.defaultdict(list)
+    unread = 0
+    for w in sorted(found):
+        hit = found[w]
+        if hit is None:
+            why["unfunded"] += 1
+            unresolved += 1
+        elif hit == blockscout_funders.UNREAD:
+            why["unread"] += 1
+            unresolved += 1
+            unread += 1
+        elif hit[0] < lo0:
+            why["older"] += 1
+            unresolved += 1
+        elif hit[2] == "txlist":
+            sends.append((hit[1], w))
+            details[w] = {"funder": hit[1], "how": "direct native transfer", "block": hit[0]}
+        else:  # funded inside a contract call (multisend/disperse): group by block, as the RPC lookup does
+            by_block[hit[0]].append(w)
+    for b, ws in sorted(by_block.items()):
+        if len(ws) >= 3:
+            sends += [(f"contract call in block {b}", w) for w in ws]
+            for w in ws:
+                details[w] = {"funder": f"contract call in block {b}", "how": "contract call", "block": b}
+        else:
+            unresolved += len(ws)
+    method = f"first-funded block per wallet from Blockscout, up to {days:g} days back"
+    timing = {"balance_search_s": 0.0, "block_scan_s": 0.0, "calls": 0,
+              "blockscout_s": round(MONO() - started, 3), "blockscout_calls": source.calls - calls_before}
+    launch["funding_method"], launch["funding_timing"] = method, timing
+    if unread:
+        r.setdefault("cant_check", []).append(
+            f"couldn't check: who funded {unread} of {len(wallets)} early buyers: Blockscout's first page of their "
+            f"transactions showed no readable deposit, so the first funder lies further back than this check reads.")
+    rest = [w for w in wallets if w not in found]
+    if not rest:
+        return sends, unresolved
+    if source.usable:  # out of time, Blockscout still fine
+        r.setdefault("notes", []).append(f"Funding lookups stopped after {budget:g} s; {len(wallets) - len(rest)} of "
+                                         f"{len(wallets)} early buyers looked up through Blockscout.")
+        return sends, unresolved + len(rest)
+    more, left = _rpc_first_funders(rpc, rest, t0, end, bt, r, max(stop - MONO(), 0.0), lookback_days, source,
+                                    len(wallets))
+    launch["funding_method"] = f"{method}; after Blockscout stopped, {launch['funding_method']}"
+    launch["funding_timing"] = {k: round(timing.get(k, 0) + launch["funding_timing"].get(k, 0), 3)
+                                for k in dict.fromkeys(list(timing) + list(launch["funding_timing"]))}
+    return sends + more, unresolved + left
+
+
+def _rpc_first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=None, source=None, asked=None):
+    """Binary-searches each wallet's first funded block using old balances (any distance back, same cost on fast and
+    slow chains); where the RPC has pruned that history, falls back to scanning blocks in the FUNDING_LOOKBACK_S before
+    the launch. With a Blockscout source (stopped or keyless), a scan that can't cover that hour is skipped and a
+    couldn't-check line says why: at 0.1 s blocks it reads minutes, and real funders came hours to months earlier."""
     budget = FUNDING_BUDGET_S if budget_s is None else min(FUNDING_BUDGET_S, max(float(budget_s), 0.0))
     stop = MONO() + budget
     timed_out = False
@@ -2488,6 +2598,11 @@ def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=Non
         return sends, unresolved
     pre = int(FUNDING_LOOKBACK_S / bt)
     span = list(range(max(t0 - pre, 0), t0 + 1))[-MAX_FUND_BLOCKS:]
+    if source is not None and len(span) * bt < FUNDING_LOOKBACK_S:
+        r["launch"]["funding_method"] = "not traced: the RPC keeps no old balances"
+        r.setdefault("cant_check", []).append(_untraced_line(source, len(wallets), asked or len(wallets)))
+        set_timing()
+        return [], len(wallets)
     r["launch"]["funding_method"] = f"block scan of the {len(span)} blocks (~{len(span) * bt / 60:.0f} min) before launch"
     seen = set()
     wallet_set = set(wallets)
@@ -2555,15 +2670,19 @@ def pool_wash_funder(t0, end, head, bt):
         sends, _ = first_funders(rpc, [wallet], t0, stop, bt, scratch, budget_s=pool_wash.SECONDS)
         detail = scratch["launch"].get("funding_details", {}).get(wallet)
         hit = detail["funder"] if detail else (sends[0][0] if sends else None)
-        if hit is None and getattr(rpc, "_funding_balance_pruned", False):
+        method = scratch["launch"]["funding_method"]
+        searched = method.startswith("first-funded block")
+        if hit is None and not searched and getattr(rpc, "_funding_balance_pruned", False):
             raise pool_wash.NoBalanceHistory(wallet)
         if hit is None and (rpc.state["capped"] or MONO() >= rpc.deadline):
             raise TimeoutError("pool wash funder lookups ran out of budget")
-        if hit is None and not scratch["launch"]["funding_method"].startswith("first-funded block"):
+        if hit is None and not searched:
             raise pool_wash.FunderNotFound(wallet)  # the balance search failed and the block scan found nothing
         empty = bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
-        if hit is None and not empty:  # funded before the lookback, or inside a contract call it can't attribute
+        if hit is None and not empty:  # funded before the lookback, inside a contract call it can't attribute, or unread
             raise pool_wash.FunderNotFound(wallet)
+        if "from Blockscout" in method:  # a short Blockscout page with no deposit means unfunded; a full one is unread
+            return hit, False
         return hit, empty
 
     def nonce(rpc, wallet, block):

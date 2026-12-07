@@ -2868,6 +2868,17 @@ class SwapSourcedBuyers(unittest.TestCase):
     def pool_buys(self):
         return [self.log(self.POOL, b, 2 * 10**22, self.MINT + 10 + i) for i, b in enumerate(self.POOL_BUYERS)]
 
+    def test_funder_lookup_cant_check_line_reaches_the_report_once(self):
+        line = "couldn't check: who funded 4 of 4 early buyers: test reason."
+
+        def funders(rpc, wallets, t0, end, bt, r):
+            r.setdefault("cant_check", []).append(line)
+            return [], len(wallets)
+
+        cc.first_funders = funders
+        r = self.run_check(self.launch() + self.pool_buys())
+        self.assertEqual(r["cant_check"].count(line), 1, r["cant_check"])
+
     def test_creator_airdrop_to_50_wallets_adds_no_early_buyers(self):
         drops = [self.log(self.MAKER, w, 8 * 10**21, self.MINT + 20) for w in self.DROPPED]
         r = self.run_check(self.launch() + self.pool_buys() + drops)

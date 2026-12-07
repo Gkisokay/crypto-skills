@@ -2957,8 +2957,7 @@ def finish(r, rpc, addr, unit, total, burned, t0, head, logs=None, rug_from=None
         "Funding sent as tokens (USDC/USDT) rather than the native coin.",
         "Funding through a bridge or an exchange withdrawal (the funder can look like a busy wallet).",
         "Who controls the creator wallet, or whether its tokens are promised to an airdrop or vesting.",
-        "Contract functions found only by name (a renamed mint or blacklist function is missed); sell simulation runs only on "
-        "Uniswap v2 and PancakeSwap v2 pairs against the wrapped native coin (Ethereum, Base, BNB Chain, Robinhood Chain).",
+        "Contract functions found only by name (a renamed mint or blacklist function is missed); sell simulation needs a v2-style pool.",
         "LP control and liquidity pulls cover Uniswap v2/v3/v4-style pools; Aerodrome and other non-Uniswap designs are not covered yet.",
         "Pools DexScreener doesn't list. Pool addresses, pool age and liquidity figures come from DexScreener, not from the chain.",
         "On v3/v4 pools, shares are of liquidity units; positions in different price ranges aren't directly comparable.",

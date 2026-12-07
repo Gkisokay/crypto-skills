@@ -1251,8 +1251,8 @@ def lp_v3_state(rpc, pool, frm, to):
         if liq <= 0:
             continue
         ids = token_ids[(l["transactionHash"], owner)]
-        if ids:  # positions() holds liquidity at word 5 on the Ramses-style manager, word 7 on Uniswap's
-            nft.add((owner, ids.pop(0), 5 if l["topics"][0] == MINT_RAMSES else 7))
+        if ids:
+            nft.add((owner, ids.pop(0)))
         else:
             direct[(owner, l["topics"][2], l["topics"][3])] += liq
     for l in burns:
@@ -1266,13 +1266,16 @@ def lp_v3_state(rpc, pool, frm, to):
             held[owner] += liq
     nft = sorted(nft)
     if nft:
-        res = rpc.batch([("eth_call", [{"to": mgr, "data": "0x99fbab88" + word_u256(tid)}, "latest"]) for mgr, tid, _ in nft])
+        res = rpc.batch([("eth_call", [{"to": mgr, "data": "0x99fbab88" + word_u256(tid)}, "latest"]) for mgr, tid in nft])
         live = []
-        for (mgr, tid, at), x in zip(nft, res):
+        for (mgr, tid), x in zip(nft, res):
             if x is None:
                 continue
             ws = words(x)
-            if len(ws) > at and ws[at] > 0:
+            # positions() is 12 words on Uniswap's manager (liquidity at word 7) and 10 on the Ramses-style one (word 5);
+            # any other reply is not read
+            at = {12: 7, 10: 5}.get(len(ws))
+            if at is not None and ws[at] > 0:
                 live.append((mgr, tid, ws[at]))
         if live:
             own = rpc.batch([("eth_call", [{"to": mgr, "data": "0x6352211e" + word_u256(tid)}, "latest"]) for mgr, tid, _ in live])

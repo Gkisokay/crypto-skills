@@ -4029,6 +4029,29 @@ class LpControl(unittest.TestCase):
         self.assertEqual(dict(held), {self.CREATOR: 4000})
         self.assertEqual(total, 4000)
 
+    def ramses_nft_mint(self, tx, token_id, liq):
+        return {"address": self.POOL, "transactionHash": tx,
+                "topics": [self.MINT_RAMSES, self.topic(self.MANAGER), "0x" + "0" * 63 + "1", "0x" + "0" * 63 + "2"],
+                "data": "0x" + self.word(1) + self.word(token_id) + self.word(liq) + self.word(2) + self.word(3)}
+
+    def test_ramses_mint_with_a_uniswap_layout_manager_reads_liquidity_at_word_7(self):
+        tx = "0x" + "1f" * 32
+        negative_tick = "f" * 64
+        pos = {9: "0x" + self.word(0) * 5 + negative_tick + self.word(0) + self.word(4000) + self.word(0) * 4}
+        held, total, _ = cc.lp_v3_state(self.fake_rpc(mint_logs=[self.ramses_nft_mint(tx, 9, 4000)],
+                                                      receipts={tx: {"logs": [self.increase_log(9)]}}, positions=pos,
+                                                      owners={9: self.owner_resp(self.CREATOR)}), self.POOL, 0, 1)
+        self.assertEqual(dict(held), {self.CREATOR: 4000})
+        self.assertEqual(total, 4000)
+
+    def test_positions_reply_of_an_unknown_length_is_not_read(self):
+        tx = "0x" + "2f" * 32
+        pos = {9: "0x" + self.word(0) * 7 + self.word(4000) + self.word(0) * 3}
+        held, total, _ = cc.lp_v3_state(self.fake_rpc(mint_logs=[self.mint_v3(tx, self.MANAGER, 4000)],
+                                                      receipts={tx: {"logs": [self.increase_log(9)]}}, positions=pos,
+                                                      owners={9: self.owner_resp(self.CREATOR)}), self.POOL, 0, 1)
+        self.assertEqual((dict(held), total), ({}, 0))
+
     def test_v3_burned_nft_position_is_skipped(self):
         tx = "0x" + "d" * 64
         mints = [self.mint_v3(tx, self.MANAGER, 1000), self.mint_v3(tx, self.MANAGER, 2000, tick_lo="0x" + "0" * 63 + "3", tick_hi="0x" + "0" * 63 + "4")]

@@ -2386,6 +2386,8 @@ def _untraced_line(source, untraced, asked):
         return head + "the Robinhood RPC keeps no old balances; set BLOCKSCOUT_API_KEY to trace Robinhood funders."
     if source.stopped == blockscout_funders.RATE_LIMITED:
         return head + f"Blockscout's rate limit or daily quota was reached ({source.reason}), so funder lookups stopped."
+    if source.stopped == blockscout_funders.REFUSED:
+        return head + f"Blockscout refused the request ({source.reason}); check BLOCKSCOUT_API_KEY."
     return head + f"couldn't reach Blockscout ({source.reason}) and the Robinhood RPC keeps no old balances."
 
 
@@ -2405,11 +2407,16 @@ def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=Non
     why = launch.setdefault("funding_unresolved", collections.Counter())
     details = launch.setdefault("funding_details", {})
     sends, unresolved, by_block = [], 0, collections.defaultdict(list)
+    unread = 0
     for w in sorted(found):
         hit = found[w]
         if hit is None:
             why["unfunded"] += 1
             unresolved += 1
+        elif hit == blockscout_funders.UNREAD:
+            why["unread"] += 1
+            unresolved += 1
+            unread += 1
         elif hit[0] < lo0:
             why["older"] += 1
             unresolved += 1
@@ -2429,6 +2436,10 @@ def first_funders(rpc, wallets, t0, end, bt, r, budget_s=None, lookback_days=Non
     timing = {"balance_search_s": 0.0, "block_scan_s": 0.0, "calls": 0,
               "blockscout_s": round(MONO() - started, 3), "blockscout_calls": source.calls - calls_before}
     launch["funding_method"], launch["funding_timing"] = method, timing
+    if unread:
+        r.setdefault("cant_check", []).append(
+            f"couldn't check: who funded {unread} of {len(wallets)} early buyers: Blockscout's first page of their "
+            f"transactions showed no readable deposit, so the first funder lies further back than this check reads.")
     rest = [w for w in wallets if w not in found]
     if not rest:
         return sends, unresolved
@@ -2668,9 +2679,9 @@ def pool_wash_funder(t0, end, head, bt):
         if hit is None and not searched:
             raise pool_wash.FunderNotFound(wallet)  # the balance search failed and the block scan found nothing
         empty = bool(scratch["launch"].get("funding_unresolved", {}).get("unfunded"))
-        if hit is None and not empty:  # funded before the lookback, or inside a contract call it can't attribute
+        if hit is None and not empty:  # funded before the lookback, inside a contract call it can't attribute, or unread
             raise pool_wash.FunderNotFound(wallet)
-        if "from Blockscout" in method:  # Blockscout lists every deposit up to stop: none there means unfunded
+        if "from Blockscout" in method:  # a short Blockscout page with no deposit means unfunded; a full one is unread
             return hit, False
         return hit, empty
 

@@ -23,10 +23,13 @@ USER_AGENT = "launch-check/0.1 (+https://github.com/Gkisokay/crypto-skills)"
 RPS = 4.5  # free keys allow 5 requests a second
 BURST = 4  # most requests started in any 1 s: Blockscout counts 5 per fixed 1 s window, so leave one spare
 WORKERS = 4
-ROWS = 10  # a wallet's first incoming transfer comes before its first send, so the first rows hold it
+ROWS = 10  # a wallet's first incoming transfer comes before its first send, so the first rows hold it; a full page
+# without one leaves the wallet unread, not unfunded
 TRIES = 3
 TIMEOUT_S = 20
-NO_KEY, RATE_LIMITED, FAILED = "no key", "rate limited", "failed"
+NO_KEY, RATE_LIMITED, REFUSED, FAILED = "no key", "rate limited", "refused", "failed"
+UNREAD = "unread"  # first_deposit: no deposit in a full page (or a row it couldn't read), so the funder is unknown
+KEY_TEXT = re.compile(r"api key|unauthori[sz]ed|forbidden", re.I)
 LIMIT_TEXT = re.compile(r"rate limit|max calls|credit|quota|too many", re.I)
 EMPTY_TEXT = re.compile(r"no (transactions|records|internal transactions) found", re.I)
 
@@ -110,6 +113,8 @@ class Source:
             except urllib.error.HTTPError as e:
                 if e.code == 429:
                     self._halt(RATE_LIMITED, "HTTP 429")
+                if 400 <= e.code < 500:
+                    self._halt(REFUSED, f"HTTP {e.code}")
                 if e.code >= 500 and not last:
                     self._backoff(attempt, stop)
                     continue
@@ -129,6 +134,8 @@ class Source:
                 self._halt(RATE_LIMITED, "rate limit reply")
             if EMPTY_TEXT.search(text):
                 return []
+            if KEY_TEXT.search(text):
+                self._halt(REFUSED, "invalid key reply")
             self._halt(FAILED, "error reply")
 
     def _backoff(self, attempt, stop):
@@ -137,15 +144,15 @@ class Source:
             self._sleep(wait)
 
     def first_deposit(self, wallet, end, stop):
-        """(block, sender, list) of the wallet's first incoming native transfer at or before block end, or None.
-        Both lists are read, as a wallet paid inside a contract call (multisend) may get a direct send later; the
-        earlier block wins, and in the same block the direct sender. Raises TimeoutError past stop and _Halt once
-        Blockscout is off."""
+        """(block, sender, list) of the wallet's first incoming native transfer at or before block end, None when
+        there is none, or UNREAD when a full page held none and the deposit could lie past it. Both lists are read, as
+        a wallet paid inside a contract call (multisend) may get a direct send later; the earlier block wins, and in
+        the same block the direct sender. Raises TimeoutError past stop and _Halt once Blockscout is off."""
         wallet = wallet.lower()
         key = (wallet, end)
         if key in self._cache:
             return self._cache[key]
-        hit = None
+        hit, horizon = None, None
         for action in ("txlist", "txlistinternal"):
             rows = self._rows({"module": "account", "action": action, "address": wallet, "sort": "asc",
                                "page": 1, "offset": ROWS, "startblock": 0, "endblock": end}, stop)
@@ -155,11 +162,17 @@ class Source:
                     if hit is None or _int(t["blockNumber"]) < hit[0]:
                         hit = (_int(t["blockNumber"]), (t.get("from") or "").lower(), action)
                     break
+            else:
+                if len(rows) >= ROWS:  # rows come oldest first: an unread deposit is at or after the last one
+                    last = _int(rows[-1].get("blockNumber"))
+                    horizon = last if horizon is None else min(horizon, last)
+        if horizon is not None and (hit is None or hit[0] >= horizon):
+            hit = UNREAD
         self._cache[key] = hit
         return hit
 
     def first_deposits(self, wallets, end, stop):
-        """{wallet: first_deposit or None} for the wallets looked up before stop or a halt, taken in the order given."""
+        """{wallet: first_deposit} for the wallets looked up before stop or a halt, taken in the order given."""
         out = {}
 
         def one(wallet):
@@ -167,6 +180,8 @@ class Source:
                 out[wallet] = self.first_deposit(wallet, end, stop)
             except (TimeoutError, _Halt):
                 pass
+            except (ValueError, TypeError, KeyError, AttributeError):  # a malformed row: this wallet's funder is unknown
+                out[wallet] = UNREAD
 
         if not self.usable or not wallets:
             return out

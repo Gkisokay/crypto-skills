@@ -151,6 +151,43 @@ class SourceReplies(unittest.TestCase):
         })
         self.assertEqual(source(fake).first_deposit(w, END, time.monotonic() + 30), (T0 - 50, direct, "txlist"))
 
+    def test_full_page_without_a_deposit_is_unread_not_unfunded(self):
+        w = addr(1)
+        sends = [row(w, addr(5), 1, T0 - 100 + i) for i in range(bf.ROWS)]
+        fake = FakeBlockscout({("txlist", w): ok(sends), ("txlistinternal", w): ok(sends)})
+        self.assertEqual(source(fake).first_deposit(w, END, time.monotonic() + 30), bf.UNREAD)
+
+    def test_short_page_without_a_deposit_is_none(self):
+        w = addr(1)
+        fake = FakeBlockscout({("txlist", w): ok([row(w, addr(5), 1, T0 - 100 + i) for i in range(bf.ROWS - 1)])})
+        self.assertIsNone(source(fake).first_deposit(w, END, time.monotonic() + 30))
+
+    def test_full_page_of_sends_after_a_contract_call_deposit_keeps_that_deposit(self):
+        w, contract = addr(1), addr(9)
+        fake = FakeBlockscout({
+            ("txlist", w): ok([row(w, addr(5), 1, T0 - 100 + i) for i in range(bf.ROWS)]),
+            ("txlistinternal", w): ok([row(contract, w, 10**16, T0 - 200, type="call")]),
+        })
+        self.assertEqual(source(fake).first_deposit(w, END, time.monotonic() + 30),
+                         (T0 - 200, contract, "txlistinternal"))
+
+    def test_deposit_after_a_full_page_of_the_other_list_is_unread(self):
+        w, contract = addr(1), addr(9)
+        fake = FakeBlockscout({
+            ("txlist", w): ok([row(w, addr(5), 1, T0 - 100 + i) for i in range(bf.ROWS)]),
+            ("txlistinternal", w): ok([row(contract, w, 10**16, T0 - 10, type="call")]),
+        })
+        self.assertEqual(source(fake).first_deposit(w, END, time.monotonic() + 30), bf.UNREAD)
+
+    def test_malformed_row_makes_that_wallet_unread_without_stopping_the_rest(self):
+        bad, good, f = addr(1), addr(2), addr(9)
+        fake = FakeBlockscout({("txlist", bad): ok([row(f, bad, "0x", T0 - 5)]),
+                               ("txlist", good): ok([row(f, good, 10**17, T0 - 5)])})
+        src = source(fake)
+        got = src.first_deposits([bad, good], END, time.monotonic() + 30)
+        self.assertEqual(got, {bad: bf.UNREAD, good: (T0 - 5, f, "txlist")})
+        self.assertIsNone(src.stopped)
+
     def test_failed_and_late_rows_are_skipped(self):
         w = addr(1)
         fake = FakeBlockscout({("txlist", w): ok([
@@ -212,7 +249,7 @@ class SourceReplies(unittest.TestCase):
         fake = FakeBlockscout(default=http_error(401, b'{"error":"Unauthorized"}'))
         src = source(fake)
         src.first_deposits([addr(1)], END, time.monotonic() + 30)
-        self.assertEqual(src.stopped, bf.FAILED)
+        self.assertEqual(src.stopped, bf.REFUSED)
         self.assertIn("401", src.reason)
         self.assertEqual(len(fake.urls), 1)
 
@@ -396,8 +433,32 @@ class FirstFundersOnRobinhood(unittest.TestCase):
         self.assertIn("set BLOCKSCOUT_API_KEY to trace Robinhood funders", line)
         self.assertFalse(any("faster RPC" in n for n in r["notes"]), r["notes"])
 
+    def test_blockscout_refusal_names_the_key_setting(self):
+        for reply in (http_error(401, f'{{"error":"bad {KEY}"}}'.encode()), http_error(403),
+                      {"status": "0", "message": "NOTOK", "result": "Invalid API Key"}):
+            with self.subTest(reply=type(reply).__name__):
+                rpc, r, sends, unresolved = self.run_funders(source(FakeBlockscout(default=reply)), [addr(1)])
+                self.assertEqual((sends, unresolved, rpc.block_batches), ([], 1, 0))
+                (line,) = r["cant_check"]
+                self.assertIn("Blockscout refused the request", line)
+                self.assertIn("check BLOCKSCOUT_API_KEY", line)
+                self.assertNotIn("couldn't reach", line)
+                self.assertNotIn(KEY, json.dumps(r, default=str))
+
+    def test_full_pages_count_as_unread_in_a_couldnt_check_line(self):
+        w, ok_w, f = addr(1), addr(2), addr(9)
+        sends = [row(w, addr(5), 1, T0 - 100 + i) for i in range(bf.ROWS)]
+        fake = FakeBlockscout({("txlist", w): ok(sends), ("txlistinternal", w): ok(sends),
+                               ("txlist", ok_w): ok([row(f, ok_w, 10**17, T0 - 5)])})
+        _, r, sends_, unresolved = self.run_funders(source(fake), [w, ok_w])
+        self.assertEqual((sends_, unresolved), ([(f, ok_w)], 1))
+        self.assertEqual(r["launch"]["funding_unresolved"]["unread"], 1)
+        self.assertNotIn("unfunded", r["launch"]["funding_unresolved"])
+        (line,) = r["cant_check"]
+        self.assertIn("1 of 2 early buyers", line)
+
     def test_blockscout_failure_skips_the_scan_and_says_it_couldnt_reach_blockscout(self):
-        fake = FakeBlockscout(default=http_error(401, f'{{"error":"bad {KEY}"}}'.encode()))
+        fake = FakeBlockscout(default=http_error(503, f'{{"error":"bad {KEY}"}}'.encode()))
         rpc, r, sends, unresolved = self.run_funders(source(fake), [addr(1)])
         self.assertEqual((sends, unresolved, rpc.block_batches), ([], 1, 0))
         (line,) = r["cant_check"]
@@ -559,6 +620,15 @@ class PoolWashOnBlockscout(unittest.TestCase):
         funder = cc.pool_wash_funder(T0, T0 + 3000, T0 + 50_000, BT)
         self.assertIsNone(funder(self.wrapped(source(FakeBlockscout())), addr(1), receiver=True))
 
+
+    def test_wallet_behind_a_full_page_is_not_found_not_unfunded(self):
+        w = addr(1)
+        sends = [row(w, addr(5), 1, T0 - 100 + i) for i in range(bf.ROWS)]
+        fake = FakeBlockscout({("txlist", w): ok(sends), ("txlistinternal", w): ok(sends)})
+        funder = cc.pool_wash_funder(T0, T0 + 3000, T0 + 50_000, BT)
+        for receiver in (False, True):
+            with self.assertRaises(cc.pool_wash.FunderNotFound):
+                funder(self.wrapped(source(fake)), w, receiver=receiver)
 
     def test_blockscout_halting_mid_lookup_is_not_found_not_unfunded(self):
         w = addr(1)

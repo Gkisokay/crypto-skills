@@ -542,8 +542,9 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
         "Wallets that already had 1,000+ transactions before buying (not traced).",
         "Who controls the creator wallet, or whether its tokens are promised to an airdrop or vesting.",
         "Who controls Solana pool liquidity isn't checked yet; pulls are.",
-        "'Creator' means the wallet that paid for the oldest transaction found for this mint; on launchpads other than "
-        "pump.fun that can be the launchpad's own wallet.",
+        "'Creator' means the wallet that paid for the oldest transaction found for this mint, or on Meteora DBC launches "
+        "(such as Bags) the wallet named in the create; on launchpads other than pump.fun that can be the launchpad's "
+        "own wallet.",
         "Only the first 3 minutes after creation are read (up to 150 transactions), so a busy launch is only partly covered.",
     ] + sol_checks["cant_check"] + hp_cant + ([m["copycat_cant_check"]] if m and m.get("copycat_cant_check") else [])
     r["cant_check"].extend(trap_cant_check)

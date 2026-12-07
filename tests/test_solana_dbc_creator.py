@@ -98,6 +98,9 @@ class DbcCreator(unittest.TestCase):
         launch_wallet, dev = solana_check.fee_payer(create), signers(create)[2]
         out = self.run_check(d, history, busy={launch_wallet})
         self.assertIn(self.FLIP_NOTE, out["notes"])
+        self.assertIn("'Creator' means the wallet that paid for the oldest transaction found for this mint, or on "
+                      "Meteora DBC launches (such as Bags) the wallet named in the create; on launchpads other than "
+                      "pump.fun that can be the launchpad's own wallet.", out["cant_check"])
         self.assertEqual(out["creator"], dev)
         self.assertNotIn(out["creator"], (admin, launch_wallet))
         self.assertEqual((out["launch"]["block"], out["launch"]["ts"]), (create["slot"], create["blockTime"]))

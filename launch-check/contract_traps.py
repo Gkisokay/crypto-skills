@@ -30,6 +30,8 @@ FACTORY_TO_ROUTER = {
     "0x8909dc15e40173ff4699343b6eb8132c65e18ec6": ROUTER_BY_CHAIN["base"],
     "0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f": ROUTER_BY_CHAIN["robinhood"],
 }
+DEX_BY_FACTORY = {"0xca143ce32fe78f1f7019d7d551a6402fc5350c73": "PancakeSwap v2"}
+FALLBACK_PAIRS_TRIED = 5
 
 RHO = (
     (0, 36, 3, 41, 18),
@@ -288,33 +290,59 @@ def _resolve_implementation(rpc, token):
 
 
 def _main_pool_and_router(rpc, chain, token, market):
+    """(pool, router, wrapped, couldn't-run line, note naming a fallback pool)."""
     if chain not in ROUTER_BY_CHAIN or chain not in WRAPPED_BY_CHAIN:
-        return None, None, None, f"Sell simulation couldn't run on {chain}: no known v2-style router mapping for this chain."
+        return None, None, None, f"Sell simulation couldn't run on {chain}: no known v2-style router mapping for this chain.", None
     pairs = [p.lower() for p in (market or {}).get("pairs") or [] if isinstance(p, str) and len(p) == 42]
     if not pairs:
-        return None, None, None, f"Sell simulation couldn't run on {chain}: no v2-style pool address was available for this token."
+        return None, None, None, f"Sell simulation couldn't run on {chain}: no v2-style pool address was available for this token.", None
     pair_liq = {k.lower(): v for k, v in ((market or {}).get("pair_liquidity") or {}).items()}
     pool = max(pairs, key=lambda p: pair_liq.get(p, 0.0))
     wrapped = WRAPPED_BY_CHAIN[chain]
     t0 = _decode_addr(_eth_call(rpc, {"to": pool, "data": "0x0dfe1681"}))
     t1 = _decode_addr(_eth_call(rpc, {"to": pool, "data": "0xd21220a7"}))
     if token not in (t0, t1) or wrapped not in (t0, t1):
-        return None, None, None, f"Sell simulation couldn't run on {chain}: main pool {pool} is not a token/wrapped pair."
+        return None, None, None, f"Sell simulation couldn't run on {chain}: main pool {pool} is not a token/wrapped pair.", None
     quote_usd = _pool_quote_usd(market, pool)
     if quote_usd is not None and quote_usd < EMPTY_POOL_USD:
         return None, None, None, (f"Sell simulation couldn't run: main pool {pool} holds under ${EMPTY_POOL_USD} of real money, "
-                                  "so the pool is empty; sell not simulated.")
+                                  "so the pool is empty; sell not simulated."), None
     factory = _decode_addr(_eth_call(rpc, {"to": pool, "data": "0xc45a0155"}))
     router = FACTORY_TO_ROUTER.get(factory or "")
     if not router:
+        others = sorted((p for p in pairs if p != pool), key=lambda p: pair_liq.get(p, 0.0), reverse=True)
+        v2_pool, v2_factory = _largest_known_v2_pair(rpc, token, wrapped, others[:FALLBACK_PAIRS_TRIED])
+        if v2_pool:
+            dex = DEX_BY_FACTORY.get(v2_factory, "Uniswap v2")
+            quote_usd = _pool_quote_usd(market, v2_pool)
+            if quote_usd is not None and quote_usd < EMPTY_POOL_USD:
+                return None, None, None, (f"Sell simulation couldn't run: main pool {pool} isn't a v2 pair and the {dex} pool "
+                                          f"{v2_pool} holds under ${EMPTY_POOL_USD} of real money, so the pool is empty; "
+                                          "sell not simulated."), None
+            return v2_pool, FACTORY_TO_ROUTER[v2_factory], wrapped, None, f"Sell simulated on the {dex} pool {v2_pool}, not the main pool."
         try:
             is_v3 = _decode_u256(_eth_call(rpc, {"to": pool, "data": "0xddca3f43"})) is not None
         except RuntimeError:
             is_v3 = False
         shape = "a v3-style pool" if is_v3 else "not a Uniswap v2 or PancakeSwap v2 pair"
         return None, None, None, (f"Sell simulation couldn't run: main pool {pool} (factory {factory}) is {shape}; "
-                                  "only v2-style pairs are simulated.")
-    return pool, router, wrapped, None
+                                  "only v2-style pairs are simulated."), None
+    return pool, router, wrapped, None, None
+
+
+def _largest_known_v2_pair(rpc, token, wrapped, pools):
+    """First of `pools` (largest first) made by a known v2 factory and pairing the token with the wrapped coin."""
+    for p in pools:
+        try:
+            factory = _decode_addr(_eth_call(rpc, {"to": p, "data": "0xc45a0155"}))
+            if factory not in FACTORY_TO_ROUTER:
+                continue
+            tokens = {_decode_addr(_eth_call(rpc, {"to": p, "data": sel})) for sel in ("0x0dfe1681", "0xd21220a7")}
+        except RuntimeError:
+            continue  # pools without factory()/token0() (v4 ids, other designs) can't be v2 pairs
+        if tokens == {token, wrapped}:
+            return p, factory
+    return None, None
 
 
 def _pool_quote_usd(market, pool):
@@ -399,10 +427,14 @@ def _layout_candidates(namespaced_slot):
 
 
 def _simulate_sell(rpc, token, chain, market, total_supply_raw):
-    pool, router, wrapped, cant = _main_pool_and_router(rpc, chain, token, market)
+    pool, router, wrapped, cant, note = _main_pool_and_router(rpc, chain, token, market)
     if cant:
         return [], [cant]
+    flags, cant = _simulate_sell_on(rpc, token, pool, router, wrapped, total_supply_raw)
+    return flags, ([note] if note else []) + cant
 
+
+def _simulate_sell_on(rpc, token, pool, router, wrapped, total_supply_raw):
     amount_in = max(int(total_supply_raw // 10**6), 10**6)
     bal_layout, allow_layout, layout_cant = _probe_layout(rpc, token, router, amount_in)
     if layout_cant:

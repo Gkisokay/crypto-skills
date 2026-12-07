@@ -9,6 +9,7 @@ import contract_traps as ct  # noqa: E402
 
 TOKEN = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 POOL = "0xcccccccccccccccccccccccccccccccccccccccc"
+POOL2 = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 ROUTER = "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24"
 WETH = "0x4200000000000000000000000000000000000006"
 OWNER = "0xdddddddddddddddddddddddddddddddddddddddd"
@@ -71,7 +72,9 @@ class FakeRpc:
                  beacon=None,
                  pool_reverts=False,
                  swap_error=None,
-                 swap_error_from=0):
+                 swap_error_from=0,
+                 other_pools=None):
+        self.other_pools = dict(other_pools or {})  # pool -> factory; each is a token/wrapped pair with no fee()
         self.swap_error = swap_error
         self.swap_error_from = swap_error_from
         self.swap_calls = 0
@@ -178,6 +181,15 @@ class FakeRpc:
             if sel == "0xdd62ed3e":
                 return hex(self._allowance_from_override(params))
             return "0x"
+
+        if to in self.other_pools:
+            if sel == "0x0dfe1681":
+                return self._owner_word(TOKEN)
+            if sel == "0xd21220a7":
+                return self._owner_word(self.wrapped)
+            if sel == "0xc45a0155":
+                return self._owner_word(self.other_pools[to])
+            raise RuntimeError("eth_call: execution reverted")
 
         if to == POOL:
             if self.pool_reverts:
@@ -303,6 +315,36 @@ class ContractTraps(unittest.TestCase):
         out = self.check(rpc)
         self.assertFalse(any("Selling reverts" in x for x in out["flags"]), out["flags"])
         self.assertTrue(any("0x420dd381b31aef6683db6b902084cb0ffece40da" in x for x in out["cant_check"]), out["cant_check"])
+
+    def test_v3_main_pool_falls_back_to_the_largest_known_v2_pair(self):
+        rpc = FakeRpc(factory=BASE_V3_FACTORY, pool_fee=10000, tax_percent=35.0,
+                      other_pools={"0x9999999999999999999999999999999999999999": "0x420dd381b31aef6683db6b902084cb0ffece40da",
+                                   POOL2: BASE_V2_FACTORY})
+        market = {"pairs": [POOL, POOL2, "0x9999999999999999999999999999999999999999"],
+                  "pair_liquidity": {POOL: 42000.0, "0x9999999999999999999999999999999999999999": 9000.0, POOL2: 5000.0}}
+        out = self.check(rpc, market=market)
+        self.assertTrue(any("Selling loses about" in x and POOL2 in x for x in out["flags"]), out["flags"])
+        self.assertIn(f"Sell simulated on the Uniswap v2 pool {POOL2}, not the main pool.", out["cant_check"])
+        self.assertFalse(any("only v2-style pairs are simulated" in x for x in out["cant_check"]), out["cant_check"])
+
+    def test_unknown_main_pool_without_a_known_v2_pair_keeps_the_couldnt_run_line(self):
+        rpc = FakeRpc(factory=BASE_V3_FACTORY, pool_fee=10000, honeypot=True,
+                      other_pools={POOL2: "0x420dd381b31aef6683db6b902084cb0ffece40da"})
+        out = self.check(rpc, market={"pairs": [POOL, POOL2], "pair_liquidity": {POOL: 42000.0, POOL2: 5000.0}})
+        self.assertFalse(any("Selling" in x for x in out["flags"]), out["flags"])
+        self.assertTrue(any(f"main pool {POOL}" in x and "v3-style pool" in x for x in out["cant_check"]), out["cant_check"])
+        self.assertFalse(any(x.startswith("Sell simulated on") for x in out["cant_check"]), out["cant_check"])
+        self.assertFalse(any(p[0].get("to") == ROUTER for m, p in rpc.calls if m == "eth_call"))
+
+    def test_known_v2_fallback_pair_under_100_real_is_an_empty_pool(self):
+        rpc = FakeRpc(factory=BASE_V3_FACTORY, pool_fee=10000, honeypot=True, other_pools={POOL2: BASE_V2_FACTORY})
+        market = {"pairs": [POOL, POOL2], "pair_liquidity": {POOL: 42000.0, POOL2: 150.0},
+                  "pair_real_liquidity": {POOL: 21000.0, POOL2: 40.0}}
+        out = self.check(rpc, market=market)
+        self.assertFalse(any("Selling" in x for x in out["flags"]), out["flags"])
+        self.assertTrue(any(POOL2 in x and "sell not simulated" in x and "under $100" in x for x in out["cant_check"]),
+                        out["cant_check"])
+        self.assertFalse(any(p[0].get("to") == ROUTER for m, p in rpc.calls if m == "eth_call"))
 
     def test_reverting_tax_getter_leaves_the_sell_simulation_intact(self):
         sel = ct.selector("sellTax()")

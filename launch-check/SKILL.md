@@ -159,8 +159,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   aggregator contract in the same transaction is the wallet's sell. Liquidity adds, removes and fee collects on a
   linked wallet's own positions (a v3/v4 position NFT while it held it, a v3 position in its name, v2 pair tokens
   minted to or sent from it) aren't buys or sells; other people's liquidity events in the same transaction (a hook,
-  another LP) don't change its trades, and a swap in the same transaction as its own v2/v3 add or remove (a zap) still
-  counts. Each position is measured coin and quote in against out: a closed position that gave back less coin sold it
+  another LP) don't change its trades, and a swap in the same transaction as its own add or remove (a zap; on v4,
+  the transaction's Swap events) still counts, as does a sell beside a v4 fee collect. Each position is measured coin and quote in against out: a closed position that gave back less coin sold it
   through the pool ("sold X% of supply through liquidity positions (Y coin out for Z quote)"), one that gave back more
   coin for quote bought it ("bought X% … (A quote in for B coin)", which counts toward the net take); the same coin
   back or a still-open position is neither. The largest single removal is shown as a share of the pool's liquidity
@@ -170,7 +170,8 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   wallets paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one
   hop further out are missed; v4 removes include the fees they collect (slightly raising "out for" and "bought"), a
   native-ETH quote on v4 isn't measured, and another token moved through the v4 PoolManager in the same transaction
-  counts toward that position; over 20,000 liquidity events in the coin's pools, an unreadable liquidity history or
+  counts toward that position; a v3 Collect or v2 Burn paid to a router (a remove to native ETH) in a transaction
+  where the wallet also swaps reads as a bigger sell by the amount collected; over 20,000 liquidity events in the coin's pools, an unreadable liquidity history or
   its own budget (60 s, 2,000 calls) running out says so and leaves the linked wallets' liquidity moves counted as
   trades; a team that only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
   the same; a dust transfer sent before the payment makes a wallet look paid after it had the coin (zero-amount

@@ -1088,6 +1088,56 @@ class LiquidityPositions(unittest.TestCase):
                             receipts, self.calls(self.POOL, self.COIN, self.QUOTE), trades)
         self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.1, 0, 0))
 
+    def test_a_v4_fee_collect_with_a_sell_in_the_same_transaction_keeps_the_sell(self):
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        add, both = "0x" + "c4" * 32, "0x" + "c5" * 32
+        key = [cc.MODIFY_V4, pid, topic(self.PM)]
+        plus = self.log(10, 1, add, mgr, key, [600, 1200, 5000, 7])
+        fees = self.log(20, 1, both, mgr, key, [600, 1200, 0, 7])
+        receipts = [{"transactionHash": add, "logs": [plus, self.transfer(10, 0, add, self.COIN, self.W, mgr,
+                                                                             SUPPLY // 10)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 10, add)
+        trades.add(20, mgr, self.W, E18, both)  # 1 coin of fees
+        trades.add(20, self.W, mgr, SUPPLY // 20, both)  # and a sell
+        found = self.run_lp([plus, fees, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["sells"], found["buys"]), (1, 0))
+        self.assertAlmostEqual(found["sold"], 0.05 - E18 / SUPPLY)
+
+    def test_a_v4_zap_into_an_open_position_counts_the_swapped_half_as_a_sell(self):
+        mgr, pid = addr(0x4444), "0x" + "ee" * 32
+        zap = "0x" + "c6" * 32
+        plus = self.log(10, 2, zap, mgr, [cc.MODIFY_V4, pid, topic(self.PM)], [600, 1200, 5000, 7])
+        swap = self.log(10, 1, zap, mgr, [cc.SWAP_V4, pid, topic(self.PM)], [-(SUPPLY // 20), 10 ** 6, 0, 0, 0, 0])
+        init = self.log(5, 1, "0x" + "c7" * 32, mgr, [cc.INITIALIZE_V4, pid, topic(self.COIN), topic(self.QUOTE)],
+                        [3000, 60, 0, 0, 0])
+        receipts = [{"transactionHash": zap, "logs": [swap, plus, self.transfer(10, 0, zap, self.COIN, self.W, mgr,
+                                                                                   SUPPLY // 10)]}]
+        trades = cs.TradeStats({mgr}, 0)
+        trades.add(10, self.W, mgr, SUPPLY // 10, zap)
+        found = self.run_lp([plus, init, self.nft(10, zap, self.PM, ZERO_ADDR, self.W, 7)], receipts,
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
+        self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.05, 0, 0))
+
+    def test_a_fee_mint_to_the_fee_address_doesnt_keep_a_closed_v2_position_open(self):
+        add, rem = "0x" + "b5" * 32, "0x" + "b6" * 32
+        mint = self.log(10, 2, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, 1000 * E18])
+        lp_in = self.transfer(10, 1, add, self.POOL, ZERO_ADDR, self.W, 100)
+        fee_mint = self.transfer(30, 0, rem, self.POOL, ZERO_ADDR, addr(0xFEE), 1)
+        lp_back = self.transfer(30, 1, rem, self.POOL, self.W, self.POOL, 100)
+        lp_out = self.transfer(30, 2, rem, self.POOL, self.POOL, ZERO_ADDR, 100)
+        burn = self.log(30, 4, rem, self.POOL, [cc.BURN_V2, topic(self.OTHER), topic(self.W)],
+                        [int(1.5 * 10 ** 6), 500 * E18])
+        receipts = [{"transactionHash": add, "logs": [lp_in, mint]},
+                    {"transactionHash": rem, "logs": [fee_mint, lp_back, lp_out, burn]}]
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, 1000 * E18, add)
+        trades.add(30, self.POOL, self.W, 500 * E18, rem)
+        found = self.run_lp([mint, burn, lp_in, lp_back, lp_out], receipts, self.calls(self.POOL, self.QUOTE, self.COIN),
+                            trades)
+        self.assertEqual(found["lp_sold"], 500 * E18 / SUPPLY)
+
     def test_without_lp_data_assess_counts_as_before(self):
         trades = cs.TradeStats({self.POOL}, 0)
         trades.add(10, self.W, self.POOL, 5, "0x" + "d1" * 32)

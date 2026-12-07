@@ -311,6 +311,26 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
     def coin_of(pool, a0, a1):
         return a0 if tokens[pool][0] == coin else a1
 
+    ids = {i.lower() for i in v4_ids}
+    swaps = {h: [l for l in (rc or {}).get("logs") or [] if len(l.get("topics") or []) > 1
+                 and l["topics"][0] == cc.SWAP_V4 and l["topics"][1].lower() in ids
+                 and l["address"].lower() == (manager or "").lower()] for h, rc in receipts.items()}
+    currencies = {}
+    if any(swaps.values()):
+        for l in read({"address": manager, "topics": [cc.INITIALIZE_V4, sorted(ids)]}):
+            currencies[l["topics"][1].lower()] = ("0x" + l["topics"][2][26:], "0x" + l["topics"][3][26:])
+
+    def swapped(tx):
+        """token -> what the swapper got (+) or paid (-) in this transaction's v4 swaps on the coin's pools."""
+        got = collections.Counter()
+        for l in swaps.get(tx, ()):
+            pair = currencies.get(l["topics"][1].lower())
+            if pair:
+                ws = cc.words(l["data"])
+                got[pair[0]] += cc.signed(ws[0], 256)
+                got[pair[1]] += cc.signed(ws[1], 256)
+        return got
+
     found = {}
     for w, evs in own.items():
         txs = {}
@@ -318,8 +338,14 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
         for e in evs:
             per_tx[e[0]["transactionHash"]].append(e)
         for tx in (set(per_tx) | set(v3_txs[w])) & set(mine[w]):
-            if any(len(e[1]) == 5 for e in per_tx.get(tx, ())):
-                txs[tx] = None  # v4: the receipt's transfers with the manager are the position's, swap legs and all
+            own_v4 = [e for e in per_tx.get(tx, ()) if len(e[1]) == 5]
+            if own_v4:
+                block, _buys, bought, _sells, sold = mine[w][tx]
+                if any(e[2] for e in own_v4):  # the swap legs are the transaction's v4 Swap events
+                    rest = -swapped(tx).get(coin, 0)
+                else:  # a fee collect: what it got is fees, not a buy; what it sent beyond them is a sell
+                    rest = max(sold - bought, 0)
+                txs[tx] = [block, 0, 0, 1, rest] if rest > 0 else [block, 1, -rest, 0, 0] if rest < 0 else None
                 continue
             lp_in = lp_out = 0
             for l, k, _delta, _before in per_tx.get(tx, ()):
@@ -359,6 +385,10 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
                         p["out"].update(q["out"])
                         del pos[other]
                 flows = _flows(cc, rc, v4[0][0]["address"].lower())
+                for token, raw in swapped(tx).items():  # a swap's legs in the same transaction aren't the position's
+                    if token != "0x" + "0" * 40:
+                        flows[token] += raw
+                flows = {t: raw for t, raw in flows.items() if raw}
                 for token, raw in flows.items():
                     p["in" if raw > 0 else "out"][token] += abs(raw)
                 quote = next((t for t in flows if t != coin), None)
@@ -387,7 +417,7 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
                     if delta < 0 and before > 0:
                         removals.append((-delta / before, int(l["blockNumber"], 16), quote, "units"))
                     continue
-                p["liq"] -= _flows(cc, rc, "0x" + "0" * 40).get(pool, 0)  # pair tokens minted, less those burned
+                p["liq"] += _flows(cc, rc, w).get(pool, 0)  # the wallet's own pair tokens: minted to it, less sent back
                 p["add"] = p["add"] or side == "in"
                 sync = [cc.words(x["data"]) for x in (rc or {}).get("logs") or []
                         if x.get("address", "").lower() == pool and (x.get("topics") or [None])[0] == cc.POOL_TRADE[0]]

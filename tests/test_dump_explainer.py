@@ -298,7 +298,7 @@ class PriceHistory(unittest.TestCase):
         self.assertEqual(result["price_source"], "on-chain hourly samples")
         self.assertEqual(
             result["cant_check"],
-            ["couldn't check dump sellers: drop window too long to scan on this RPC (~103 calls)"],
+            ["couldn't check dump sellers: drop window too long to scan on this RPC (~181 calls)"],
         )
 
     def test_onchain_drop_blocks_are_reused_without_timestamp_search(self):
@@ -957,7 +957,7 @@ class BoundsAndCards(unittest.TestCase):
         ]
         budget = mock.Mock()
         budget.state = {"calls": 0}
-        budget.call_cap = 100
+        budget.call_cap = 1_000
         budget.rpc.chunk = 100
         budget.logs.return_value = ([], True)
         with mock.patch.object(de, "_block_timestamp", side_effect=[10_000, 9_000]), \
@@ -1262,7 +1262,7 @@ class BlockLookup(unittest.TestCase):
         self.assertEqual(chain.single, 0)
         self.assertLessEqual(len(chain.batches), de.BLOCK_LOOKUP_ROUNDS)
 
-    def test_batched_lookup_falls_back_to_the_binary_search_when_rounds_run_out(self):
+    def test_batched_lookup_bisects_to_the_same_blocks_when_rounds_run_out(self):
         targets = self.targets()
         chain = FakeChain(self.timestamps)
         expected = {
@@ -1273,8 +1273,53 @@ class BlockLookup(unittest.TestCase):
         with mock.patch.object(de, "BLOCK_LOOKUP_ROUNDS", 1):
             got = de._blocks_at(chain, targets, self.head, self.head_ts, self.block_time)
         self.assertEqual(got, expected)
-        self.assertEqual(len(chain.batches), 1)
-        self.assertGreater(chain.single, 0)
+        self.assertEqual(chain.single, 0)
+
+    def test_unfinished_lookups_bisect_inside_their_known_bracket(self):
+        import random
+
+        rng, now, timestamps = random.Random(5), 1_700_000_000, []
+        for _ in range(300_000):
+            now += 1 if rng.random() < 0.1 else 0
+            timestamps.append(now)
+        head, head_ts = len(timestamps) - 1, timestamps[-1]
+        block_time = (head_ts - timestamps[head - 1000]) / 1000
+        targets = [head_ts - hours * 3600 for hours in (1, 2, 5, 7)]
+        restart = []
+        for timestamp in targets:
+            chain = FakeChain(timestamps)
+            de._block_at(chain, timestamp, head, head_ts, block_time)
+            restart.append(chain.single)
+        chain = FakeChain(timestamps)
+        with mock.patch.object(de, "BLOCK_LOOKUP_ROUNDS", 4):
+            got = de._blocks_at(chain, targets, head, head_ts, block_time)
+        self.assertEqual(got, {
+            timestamp: de._block_at(FakeChain(timestamps), timestamp, head, head_ts, block_time)
+            for timestamp in targets
+        })
+        self.assertGreater(min(restart), 15)
+        self.assertEqual(chain.single, 0)
+        self.assertLessEqual(len(chain.batches) - 4, 8)
+
+    def test_scan_preflight_counts_the_worst_case_block_lookup(self):
+        drop = {"drop_share": 0.60, "peak_ts": 0, "trough_ts": 7200, "peak_price": 100, "trough_price": 40}
+        windows = [{"index": 1, "start_ts": 0, "end_ts": 7200, "start_block": None, "end_block": None, "fall": 60}]
+        budget = mock.Mock()
+        budget.state = {"calls": 0}
+        budget.call_cap = 100
+        budget.rpc.chunk = 100
+        with mock.patch.object(de, "_block_timestamp", side_effect=[20_000, 19_000]), \
+                mock.patch.object(de, "_load_price_history", return_value=[(0, 100), (7200, 40)]), \
+                mock.patch.object(de, "largest_drop", return_value=drop), \
+                mock.patch.object(de, "_steepest_windows", return_value=(windows, 1.0)), \
+                mock.patch.object(de, "_blocks_at") as blocks_at, \
+                mock.patch.object(de, "_estimated_scan_calls", return_value=1):
+            result = de._run_evm(cc, BoundsAndCards.report(self), addr(99), 500, 1, budget)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertRegex(result["cant_check"][0], r"^couldn't check dump sellers: drop window too long to scan "
+                                                  r"on this RPC \(~\d+ calls\)$")
+        blocks_at.assert_not_called()
+        budget.logs.assert_not_called()
 
     def test_run_resolves_every_window_boundary_in_one_lookup(self):
         drop = {
@@ -1287,7 +1332,7 @@ class BlockLookup(unittest.TestCase):
         ]
         budget = mock.Mock()
         budget.state = {"calls": 0}
-        budget.call_cap = 100
+        budget.call_cap = 1_000
         budget.rpc.chunk = 100
         budget.logs.return_value = ([], True)
         blocks = {0: 10, 3600: 20, 7200: 30, 10800: 40}

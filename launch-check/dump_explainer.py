@@ -412,7 +412,7 @@ def _block_timestamp(budget, block):
 def _block_at(budget, timestamp, head, head_ts, block_time):
     if timestamp >= head_ts:
         return head
-    floor = max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
+    floor = _lookup_floor(head, head_ts, timestamp, block_time)
     # probes sit on block_grid's fixed grid; one below the floor counts as at or before the timestamp and one past the
     # head as after it, without a call
     lo, hi = block_grid.bracket(floor, head)
@@ -438,20 +438,33 @@ def _local_rate(points, block_time):
     return block_time
 
 
+def _lookup_floor(head, head_ts, timestamp, block_time):
+    return max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
+
+
+def _block_lookup_calls(head, head_ts, timestamp, block_time):
+    """Worst case calls _blocks_at spends on one timestamp: up to 4 probes a round, then bisecting what's left."""
+    if timestamp >= head_ts:
+        return 0
+    floor = _lookup_floor(head, head_ts, timestamp, block_time)
+    return BLOCK_LOOKUP_ROUNDS * 4 + (head - floor + 1).bit_length()
+
+
 def _blocks_at(budget, timestamps, head, head_ts, block_time):
     """_block_at for many timestamps at once, one batch per round. Blocks share whole-second timestamps, so every probe
     aims at the boundary half a second past the timestamp: a step from the closest known block after it at the local
     block time while nothing before it is known, then interpolation between the two closest known blocks plus the
     block after the guess, and the block after the closest one before it (a gap in block times). Quartiles replace
-    interpolation inside one second, and a midpoint joins when a bracket didn't halve. Timestamps still unresolved
-    after BLOCK_LOOKUP_ROUNDS fall back to _block_at."""
+    interpolation inside one second, and a midpoint joins when a bracket didn't halve. Brackets still open after
+    BLOCK_LOOKUP_ROUNDS are bisected, one batched midpoint each per round: for non-decreasing timestamps that is the
+    answer _block_at's search of the whole range gives."""
     out = {}
     brackets = {}
     for timestamp in sorted(set(timestamps)):
         if timestamp >= head_ts:
             out[timestamp] = head
             continue
-        floor = max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
+        floor = _lookup_floor(head, head_ts, timestamp, block_time)
         # below: blocks known at or before the timestamp, the last one closest (below the floor counts, as in
         # _block_at, without a known timestamp); above: blocks known after it, the last one closest
         brackets[timestamp] = {"floor": floor, "below": [(floor - 1, None)], "above": [(head, head_ts)],
@@ -487,12 +500,25 @@ def _blocks_at(budget, timestamps, head, head_ts, block_time):
                         row["below"].append((block, seen[block]))
                 elif block < row["above"][-1][0]:
                     row["above"].append((block, seen[block]))
+    while True:
+        middles = {
+            timestamp: (row["below"][-1][0] + row["above"][-1][0]) // 2
+            for timestamp, row in brackets.items() if row["above"][-1][0] - row["below"][-1][0] > 1
+        }
+        if not middles:
+            break
+        wanted = sorted(set(middles.values()))
+        rows = budget.batch([("eth_getBlockByNumber", [hex(block), False]) for block in wanted])
+        seen = {}
+        for block, row in zip(wanted, rows):
+            if not row:
+                raise RuntimeError(f"block {block} was unavailable")
+            seen[block] = int(row["timestamp"], 16)
+        for timestamp, block in middles.items():
+            side = "below" if seen[block] <= timestamp else "above"
+            brackets[timestamp][side].append((block, seen[block]))
     for timestamp, row in brackets.items():
-        lo, hi = row["below"][-1][0], row["above"][-1][0]
-        if hi - lo <= 1:
-            out[timestamp] = min(max(lo, row["floor"]), head)
-        else:
-            out[timestamp] = _block_at(budget, timestamp, head, head_ts, block_time)
+        out[timestamp] = min(max(row["below"][-1][0], row["floor"]), head)
     return out
 
 
@@ -1094,7 +1120,9 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
             scans += _estimated_scan_calls(
                 cc, report, start, max(end, start), chunk=filtered_chunk,
             )
-        return scans + len(lookup_timestamps)
+        return scans + sum(
+            _block_lookup_calls(head, head_ts, timestamp, block_time) for timestamp in lookup_timestamps
+        )
 
     estimated = scan_estimate(windows)
     remaining = max(budget.call_cap - budget.state.get("calls", 0), 0)

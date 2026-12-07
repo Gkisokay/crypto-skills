@@ -112,7 +112,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   from a single signer: a bundle pays one tip, so tips in the run from 2+ different fee payers (on a create, buy, sell
   or transfer) are separate snipers' bundles and stay on the sniper/creation-slot lines. Buys are coin leaving the curve or a pool, counted per owner wallet (not per token
   account); coin minted straight to the creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+
-  wallets of 0.25%+ each, 5%+ in all, not counting the creator (the create's fee payer); the creator's buys of 0.25%+
+  wallets of 0.25%+ each, 5%+ in all, not counting the creator (as in rule 6); the creator's buys of 0.25%+
   in those 5 transactions (inside the create or after it) are added as their own sentence ("The creator took 17.9% in
   the tipped run."), and a
   tipped creator buy of 5%+ inside the create that isn't part of a bundle is a note ("The creator took 17.9% of supply
@@ -129,7 +129,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   into another program account), so a run tipped only by a sniper after the coin migrates isn't counted; the
   known-pool cut only matches where the DexScreener pair address owns the pool's token accounts (PumpSwap does;
   Raydium v4/CPMM and Meteora hold them under a vault authority), so on those only the curve emptying ends the run;
-  the creator is the create's fee payer, so a relayer or launchpad paying for the create is read as the creator; untipped buys signed by several wallets aren't this flag; a second bundle landing right
+  the creator follows rule 6, so outside Meteora DBC a relayer or launchpad paying for the create is read as the creator; untipped buys signed by several wallets aren't this flag; a second bundle landing right
   after the first (transactions 6 on) isn't added; the 5-transaction window always starts at the create, so a bundle
   that starts a transaction or more after it is cut short; when the bundle folds into the creation-slot line, that
   line's later buys in the same slot (outside the bundle) aren't shown; it needs Helius

@@ -372,7 +372,8 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             kinds[p] = "program"
         launch_total = launch_supply(total, txs, mint, kinds)
         import solana_atomic
-        atomic, atomic_cant = solana_atomic.check(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total, pools)
+        atomic, atomic_cant = solana_atomic.check(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total, pools,
+                                                    creator)
         bought, slot_of, first_ts, handoffs, hand_times, peak_held = early_flows(txs, mint, kinds, t0)
         people = [w for w in sorted({w for w in owners if kinds.get(w) == "person"}) if bought.get(w, 0) > 0]
         r["launch"]["early_buyers"] = len(people)
@@ -412,7 +413,8 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             lines += [x + suffix if snipers.EARLY_TAKERS_RE.search(x) else x
                       for x in bundle_flags_with_holding(cc, t0, buys, launch_total, holds, peak_held)]
             wallet_sets += [g["wallets"] for g in groups]
-        take = None if atomic else solana_atomic.tipped_take(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total, pools)
+        take = None if atomic else solana_atomic.tipped_take(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total,
+                                                                   pools, creator)
         lines, unplaced = solana_atomic.name_take(lines, wallet_sets, take)
         r["extra_flags"] += lines
         if unplaced:

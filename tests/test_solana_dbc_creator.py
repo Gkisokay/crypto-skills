@@ -17,6 +17,7 @@ import creator  # noqa: E402
 import creator_network  # noqa: E402
 import dump_explainer  # noqa: E402
 import launch_check  # noqa: E402
+import solana_atomic  # noqa: E402
 import solana_check  # noqa: E402
 import solana_cluster_selling  # noqa: E402
 
@@ -133,6 +134,36 @@ class DbcCreator(unittest.TestCase):
         self.assertEqual(out["creator"], solana_check.fee_payer(create))
         self.assertIn("The create transaction had 1 signer besides its fee payer and the mint; the fee payer, read as "
                       "the creator, may be a launchpad or relayer paying for someone else's coin.", out["notes"])
+
+
+class DbcAtomicCreator(unittest.TestCase):
+    """The atomic-bundle check names the same creator as the header: on Bags, the dev, not the launch wallet that paid."""
+
+    def tipped_launch(self):
+        d = load("solana_dbc_creator.json.gz")["b00b5"]
+        txs = copy.deepcopy(d["txs"][1:])  # from the create on, as check_solana passes them
+        create = txs[0]
+        keys = create["transaction"]["message"]["accountKeys"]
+        keys.append({"pubkey": next(iter(solana_atomic.TIP_ACCOUNTS)), "signer": False, "writable": True})
+        for tx in txs:
+            n = len(tx["transaction"]["message"]["accountKeys"])
+            tx["meta"]["preBalances"] = [0] * n
+            tx["meta"]["postBalances"] = [0] * (n - 1) + [1000] if tx is create else [0] * n
+        rows = [{"signature": t["transaction"]["signatures"][0], "slot": t["slot"],
+                 "transactionIndex": t["transactionIndex"]} for t in txs]
+        return d, rows, txs, signers(create)[2]
+
+    def test_dev_buy_inside_a_tipped_create_is_the_creators(self):
+        d, rows, txs, dev = self.tipped_launch()
+        with mock.patch.object(solana_atomic.atomic_bundle, "MIN_SHARE", 0.001), \
+                mock.patch.object(solana_atomic.atomic_bundle, "MIN_RECIPIENTS", 1), \
+                mock.patch.object(solana_atomic.atomic_bundle, "MIN_TOTAL", 0.001):
+            found, cant = solana_atomic.check(rows, txs, d["mint"], d["owner_kinds"], d["supply_ui"], creator=dev)
+            take = solana_atomic.tipped_take(rows, txs, d["mint"], d["owner_kinds"], d["supply_ui"], creator=dev)
+        self.assertEqual(cant, [])
+        self.assertIsNone(found)  # the dev is the only buyer and never a bundle wallet
+        self.assertEqual(solana_atomic.take_text(take),
+                         "The creator took 0.1% of supply inside the create transaction, with a Jito tip.")
 
 
 if __name__ == "__main__":

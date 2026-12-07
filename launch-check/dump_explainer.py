@@ -687,6 +687,12 @@ def _tx_senders(budget, hashes):
     return {tx: ((row or {}).get("from") or "").lower() for tx, row in zip(hashes, txs)}
 
 
+def _cached_senders(budget, hashes, cache):
+    known = cache.setdefault("senders", {})
+    known.update(_tx_senders(budget, {tx for tx in hashes if tx} - set(known)))
+    return known
+
+
 def _optional_batch(budget, calls, reserve=2):
     if not calls:
         return []
@@ -745,6 +751,24 @@ def _quote_metadata(budget, report, pools, block="latest"):
     return out
 
 
+def _cached_quote_metadata(budget, report, pools, cache):
+    known = cache.setdefault("quote", {})
+    missing = set(pools) - set(known)
+    if missing:
+        known.update(_quote_metadata(budget, report, missing))
+    return {pool: known[pool] for pool in pools if pool in known}
+
+
+def _cached_token0(budget, pools, cache):
+    known = cache.setdefault("token0", {})
+    missing = sorted(set(pools) - set(known))
+    values = budget.batch([
+        ("eth_call", [{"to": pool, "data": "0x0dfe1681"}, "latest"]) for pool in missing
+    ]) if missing else []
+    known.update({pool: "0x" + value[-40:].lower() if value else None for pool, value in zip(missing, values)})
+    return {pool: known[pool] for pool in pools if known.get(pool)}
+
+
 def _human_amounts(amount0, amount1, coin_is_token0, unit, coin_symbol, quote):
     if coin_is_token0 is None or not quote:
         return None
@@ -768,7 +792,9 @@ def _coin_equivalent(amount0, amount1, coin_is_token0, unit, quote, coin_price):
 
 
 def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_ids, manager,
-                        chunk=None):
+                        chunk=None, cache=None):
+    """cache: a dict shared across one run's windows, so pool token0, quote details and tx senders are read once."""
+    cache = {} if cache is None else cache
     events = []
     additions = set()
     if pools:
@@ -781,16 +807,10 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
         )
         if not complete:
             raise RuntimeError("liquidity-removal log cap reached")
-        senders = _tx_senders(budget, [log.get("transactionHash") for log in logs])
-        token0_values = budget.batch([
-            ("eth_call", [{"to": pool, "data": "0x0dfe1681"}, "latest"])
-            for pool in sorted(pools)
-        ]) if pools else []
-        token0 = {
-            pool: "0x" + value[-40:].lower()
-            for pool, value in zip(sorted(pools), token0_values) if value
-        }
-        quote = _quote_metadata(budget, report, pools)
+        burns = any((log.get("topics") or [None])[0] != cc.COLLECT_V3 for log in logs)
+        token0 = _cached_token0(budget, pools, cache) if burns else {}
+        quote = _cached_quote_metadata(budget, report, pools, cache) if burns else {}
+        pool_events = []
         pair_prices = {
             pool.lower(): price
             for pool, price in ((report.get("market") or {}).get("pair_price_native") or {}).items()
@@ -822,7 +842,7 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
                 continue
             tx = log.get("transactionHash")
             event = {
-                "pool": pool, "remover": senders.get(tx, ""),
+                "pool": pool, "remover": "",
                 "size": coin_amount / unit, "transaction": tx,
             }
             value = _coin_equivalent(
@@ -836,7 +856,12 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
             )
             if amounts:
                 event["amounts"] = amounts
-            events.append(event)
+            pool_events.append(event)
+        # only removals need a sender: fee claims (Collect, or a zero-liquidity Burn poke) are skipped above
+        senders = _cached_senders(budget, [event["transaction"] for event in pool_events], cache)
+        for event in pool_events:
+            event["remover"] = senders.get(event["transaction"], "")
+        events.extend(pool_events)
     if manager and v4_ids:
         kwargs = {"cap": DUMP_LOG_CAP}
         if chunk is not None:
@@ -856,9 +881,9 @@ def _liquidity_removals(cc, budget, report, token, start, end, unit, pools, v4_i
             if delta > 0 and log.get("transactionHash")
         )
         removed = [log for log, delta in deltas if delta < 0]
-        senders = _tx_senders(budget, [log.get("transactionHash") for log in removed])
+        senders = _cached_senders(budget, [log.get("transactionHash") for log in removed], cache)
         pool_ids = {log["topics"][1].lower() for log in removed}
-        quote = _quote_metadata(budget, report, pool_ids)
+        quote = _cached_quote_metadata(budget, report, pool_ids, cache)
         state_values = _optional_batch(budget, [
             ("eth_call", [{"to": manager, "data": "0x1e2eaeaf" + _v4_state_slot(log["topics"][1].lower())},
                           log.get("blockNumber") or "latest"])
@@ -1110,6 +1135,7 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
     additions = set()
     removals = []
     v4_additions = set()
+    removal_cache = {}
     for window in scan_windows:
         start, end = window["start_block"], window["end_block"]
         window_swaps, window_pools, window_v4_ids, window_manager = _swap_transactions(
@@ -1131,7 +1157,7 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
         ))
         window_removals, window_v4_additions = _liquidity_removals(
             cc, budget, report, token, start, end, unit, window_pools, window_v4_ids,
-            window_manager, chunk=filtered_chunk,
+            window_manager, chunk=filtered_chunk, cache=removal_cache,
         )
         removals.extend(window_removals)
         v4_additions.update(window_v4_additions)

@@ -16,6 +16,8 @@ DUMP_LOG_CAP = 150_000
 STEEP_HOUR_CAP = 12
 STEEP_FALL_TARGET = 0.60
 BLOCK_LOOKUP_ROUNDS = 8
+BLOCK_LOOKUP_CALLS = 20  # scan preflight charge per boundary: measured ~16 on Robinhood, fewer elsewhere; the call cap
+# catches the rare worse lookup
 
 FALLBACK_ERRORS = (
     RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
@@ -440,14 +442,6 @@ def _local_rate(points, block_time):
 
 def _lookup_floor(head, head_ts, timestamp, block_time):
     return max(int(head - (head_ts - timestamp) / block_time * 1.5) - 1000, 0)
-
-
-def _block_lookup_calls(head, head_ts, timestamp, block_time):
-    """Worst case calls _blocks_at spends on one timestamp: up to 4 probes a round, then bisecting what's left."""
-    if timestamp >= head_ts:
-        return 0
-    floor = _lookup_floor(head, head_ts, timestamp, block_time)
-    return BLOCK_LOOKUP_ROUNDS * 4 + (head - floor + 1).bit_length()
 
 
 def _blocks_at(budget, timestamps, head, head_ts, block_time):
@@ -1121,9 +1115,7 @@ def _run_evm(cc, report, token, head, unit, budget, before_classify=None):
             scans += _estimated_scan_calls(
                 cc, report, start, max(end, start), chunk=filtered_chunk,
             )
-        return scans + sum(
-            _block_lookup_calls(head, head_ts, timestamp, block_time) for timestamp in lookup_timestamps
-        )
+        return scans + BLOCK_LOOKUP_CALLS * len(lookup_timestamps)
 
     estimated = scan_estimate(windows)
     remaining = max(budget.call_cap - budget.state.get("calls", 0), 0)

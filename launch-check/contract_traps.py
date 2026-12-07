@@ -31,7 +31,6 @@ FACTORY_TO_ROUTER = {
     "0x8bceaa40b9acdfaedf85adf4ff01f5ad6517937f": ROUTER_BY_CHAIN["robinhood"],
 }
 DEX_BY_FACTORY = {"0xca143ce32fe78f1f7019d7d551a6402fc5350c73": "PancakeSwap v2"}
-FALLBACK_PAIRS_TRIED = 5
 
 RHO = (
     (0, 36, 3, 41, 18),
@@ -310,8 +309,10 @@ def _main_pool_and_router(rpc, chain, token, market):
     factory = _decode_addr(_eth_call(rpc, {"to": pool, "data": "0xc45a0155"}))
     router = FACTORY_TO_ROUTER.get(factory or "")
     if not router:
-        others = sorted((p for p in pairs if p != pool), key=lambda p: pair_liq.get(p, 0.0), reverse=True)
-        v2_pool, v2_factory = _largest_known_v2_pair(rpc, token, wrapped, others[:FALLBACK_PAIRS_TRIED])
+        quotes = {k.lower(): (v or "").lower() for k, v in ((market or {}).get("pair_quote_tokens") or {}).items()}
+        others = sorted((p for p in pairs if p != pool and quotes.get(p, wrapped) == wrapped),
+                        key=lambda p: pair_liq.get(p, 0.0), reverse=True)
+        v2_pool, v2_factory = _largest_known_v2_pair(rpc, token, wrapped, others)
         if v2_pool:
             dex = DEX_BY_FACTORY.get(v2_factory, "Uniswap v2")
             quote_usd = _pool_quote_usd(market, v2_pool)

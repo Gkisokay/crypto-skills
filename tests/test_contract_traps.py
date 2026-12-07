@@ -327,6 +327,17 @@ class ContractTraps(unittest.TestCase):
         self.assertIn(f"Sell simulated on the Uniswap v2 pool {POOL2}, not the main pool.", out["cant_check"])
         self.assertFalse(any("only v2-style pairs are simulated" in x for x in out["cant_check"]), out["cant_check"])
 
+    def test_fallback_skips_pairs_quoted_in_other_coins_and_finds_a_small_v2_pair(self):
+        others = {f"0x{i:040x}": "0x420dd381b31aef6683db6b902084cb0ffece40da" for i in range(1, 7)}
+        rpc = FakeRpc(factory=BASE_V3_FACTORY, pool_fee=10000, tax_percent=35.0, other_pools={**others, POOL2: BASE_V2_FACTORY})
+        usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        market = {"pairs": [POOL, POOL2, *others],
+                  "pair_liquidity": {POOL: 42000.0, POOL2: 5000.0, **{a: 9000.0 for a in others}},
+                  "pair_quote_tokens": {POOL: WETH, POOL2: WETH, **{a: usdc for a in others}}}
+        out = self.check(rpc, market=market)
+        self.assertIn(f"Sell simulated on the Uniswap v2 pool {POOL2}, not the main pool.", out["cant_check"])
+        self.assertFalse(any(p[0].get("to") in others for m, p in rpc.calls if m == "eth_call"))
+
     def test_unknown_main_pool_without_a_known_v2_pair_keeps_the_couldnt_run_line(self):
         rpc = FakeRpc(factory=BASE_V3_FACTORY, pool_fee=10000, honeypot=True,
                       other_pools={POOL2: "0x420dd381b31aef6683db6b902084cb0ffece40da"})

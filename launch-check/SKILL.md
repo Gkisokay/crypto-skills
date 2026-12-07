@@ -88,9 +88,11 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
 6. "Creator" means the wallet that sent the token's first mint transaction. On launchpads this can be the launchpad's
    own wallet. On Solana it's the fee payer of the oldest transaction, except on a Meteora DBC create (Bags and other
    DBC launchpads): there the launch is the create itself, found by its instruction, and the creator is the pool's
-   `creator` account, or the one other signer besides the mint when that account also paid (Bags' launch wallet pays
-   and the dev co-signs); with several other signers, the one that pays for a DBC swap inside the create, and when none
-   matches, the paying account with a note that the creator may be wrong. A DBC create past the oldest transaction's
+   `creator` account. When that account also paid and looks like a launchpad wallet (1,000+ transactions; Bags' launch
+   wallet pays and the dev co-signs), the creator is the one other signer besides the mint, or with several, the one
+   that pays for a DBC swap inside the create, with a note; a dev who paid with a friend co-signing stays the creator.
+   With several other signers and no matching swap, the paying account stays, with a note that the creator may be
+   wrong. A DBC create past the oldest transaction's
    first 150 transactions or 3 minutes isn't found, and the fee-payer rule applies. A create from another program
    signed by more wallets than its fee payer and the mint gets a note saying so. Say "the creator wallet", not "the team" or "the dev".
 7. This is not financial advice, and the checks can be wrong or incomplete. Say so once, briefly, at the end.

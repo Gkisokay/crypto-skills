@@ -186,21 +186,21 @@ def dbc_accounts(tx, mint, discriminators, mint_at):
 
 
 def dbc_creator(tx, mint):
-    """The creator of a Meteora DBC create of `mint` in tx: the instruction's `creator` account (2), or, when that is
-    also the fee payer (Bags: its launch wallet pays and is named creator, the dev co-signs), the one other signer
-    besides the mint, or with several, the one that is the `payer` (9) of a DBC swap inside the create. None when tx
-    has no such create."""
+    """(named, co-signer) for a Meteora DBC create of `mint` in tx, or None when tx has no such create. named: the
+    instruction's `creator` account (2). co-signer: when named is also the fee payer (Bags: its launch wallet pays and
+    is named creator, the dev co-signs), the one other signer besides the mint, or with several, the one that is the
+    `payer` (9) of a DBC swap inside the create; else None. The caller decides whether named looks like a platform."""
     creates = dbc_accounts(tx, mint, DBC_CREATES, 3)
     if not creates:
         return None
     payer, named = fee_payer(tx), creates[0][2]
     others = [w for w in signers(tx) if w not in (payer, mint)]
     if named != payer or not others:
-        return named
+        return named, None
     if len(others) == 1:
-        return others[0]
+        return named, others[0]
     swappers = {a[9] for a in dbc_accounts(tx, mint, DBC_SWAPS, 7) if len(a) > 9} & set(others)
-    return swappers.pop() if len(swappers) == 1 else named
+    return named, (swappers.pop() if len(swappers) == 1 else None)
 
 
 def launch_sigs(call, url, mint, window_s=180):
@@ -366,13 +366,19 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             rest = [s for s in in_window[:MAX_EARLY_TXS] if s["signature"] not in have]
             have.update(zip((s["signature"] for s in rest), launch_txs(call, rpc.url, mint, rest, r["notes"])))
             txs = [have[s["signature"]] for s in in_window[:MAX_EARLY_TXS]]
-        creator = dbc_creator(first, mint)
+        dbc = dbc_creator(first, mint)
+        creator, cosigner = dbc or (None, None)
         others = [w for w in signers(first) if w not in (fee_payer(first), mint)]
         if not creator and others and not any(ix.get("programId") == PUMP for ix in instructions(first)):
             r["notes"].append(f"The create transaction had {len(others)} signer{'s' if len(others) > 1 else ''} besides "
                               "its fee payer and the mint; the fee payer, read as the creator, may be a launchpad or "
                               "relayer paying for someone else's coin.")
-        elif creator == fee_payer(first) and len(others) > 1:
+        elif cosigner and len(call("getSignaturesForAddress", [creator, {"limit": 1000}])) >= 1000:
+            # a paying, named wallet this busy is a launchpad's, not a dev's; otherwise the dev paid and a friend signed
+            creator = cosigner
+            r["notes"].append("Creator read as the co-signer: the create's paying, named wallet looks like a launchpad "
+                              "wallet (1,000+ transactions).")
+        elif not cosigner and creator == fee_payer(first) and len(others) > 1:
             r["notes"].append(f"The Meteora DBC create's fee payer is also its named creator, which looks like a "
                               f"launchpad wallet, and {len(others)} other wallets signed it; the creator may be wrong.")
         creator = creator or fee_payer(first)

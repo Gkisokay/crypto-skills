@@ -32,8 +32,9 @@ def signers(tx):
 
 
 class DbcCreator(unittest.TestCase):
-    def run_check(self, d, history):
-        """check_solana with the RPC and unrelated stages stubbed; creator history answers from `history`."""
+    def run_check(self, d, history, busy=()):
+        """check_solana with the RPC and unrelated stages stubbed; creator history answers from `history`; wallets in
+        `busy` have 1,000 signatures."""
         txs = d["txs"]
         by_sig = {t["transaction"]["signatures"][0]: t for t in txs}
         rows = [{"signature": t["transaction"]["signatures"][0], "slot": t["slot"], "blockTime": t["blockTime"],
@@ -55,7 +56,7 @@ class DbcCreator(unittest.TestCase):
                 if method in ("getTokenLargestAccounts", "getMultipleAccounts"):
                     return {"value": []}
                 if method == "getSignaturesForAddress":
-                    return []
+                    return [{"signature": f"s{i}"} for i in range(1000)] if params[0] in busy else []
                 raise AssertionError((method, params))
 
         kinds = d["owner_kinds"]
@@ -89,10 +90,14 @@ class DbcCreator(unittest.TestCase):
         history = {admin: [{"address": f"OtherBagsCoin{i}", "ts": fee_config["blockTime"] - 3600 * i} for i in range(1, 6)]}
         return d, admin, fee_config, create, history
 
+    FLIP_NOTE = ("Creator read as the co-signer: the create's paying, named wallet looks like a launchpad wallet "
+                 "(1,000+ transactions).")
+
     def test_b00b5_creator_is_the_dev_not_bags_admin_wallet(self):
         d, admin, _, create, history = self.b00b5()
         launch_wallet, dev = solana_check.fee_payer(create), signers(create)[2]
-        out = self.run_check(d, history)
+        out = self.run_check(d, history, busy={launch_wallet})
+        self.assertIn(self.FLIP_NOTE, out["notes"])
         self.assertEqual(out["creator"], dev)
         self.assertNotIn(out["creator"], (admin, launch_wallet))
         self.assertEqual((out["launch"]["block"], out["launch"]["ts"]), (create["slot"], create["blockTime"]))
@@ -145,9 +150,26 @@ class DbcCreator(unittest.TestCase):
 
     def test_two_extra_signers_pick_the_in_create_swap_payer(self):
         d, create = self.two_extra_signers()
-        out = self.run_check(d, {})
+        out = self.run_check(d, {}, busy={solana_check.fee_payer(create)})
         self.assertEqual(out["creator"], signers(create)[2])
+        self.assertIn(self.FLIP_NOTE, out["notes"])
         self.assertFalse([n for n in out["notes"] if "may be wrong" in n], out["notes"])
+
+    def test_two_extra_signers_keep_a_named_payer_that_isnt_busy(self):
+        d, create = self.two_extra_signers()
+        out = self.run_check(d, {})
+        self.assertEqual(out["creator"], solana_check.fee_payer(create))
+        self.assertNotIn(self.FLIP_NOTE, out["notes"])
+
+    def test_dev_paid_create_with_a_friend_cosigning_keeps_the_dev(self):
+        # non-Bags DBC create: the dev is fee payer and named creator; a friend co-signs; the dev isn't busy
+        d = load("solana_dbc_creator.json.gz")["dbc_plain"]
+        create = copy.deepcopy(d["txs"][0])
+        create["transaction"]["message"]["accountKeys"].append(
+            {"pubkey": "Friend1111111111111111111111111111111111111", "signer": True, "writable": False})
+        out = self.run_check(dict(d, txs=[create]), {})
+        self.assertEqual(out["creator"], solana_check.fee_payer(create))
+        self.assertFalse([n for n in out["notes"] if "co-signer" in n or "may be wrong" in n], out["notes"])
 
     def test_two_extra_signers_without_a_matching_swap_keep_account_2_with_a_note(self):
         d, create = self.two_extra_signers()

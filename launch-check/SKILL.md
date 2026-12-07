@@ -86,7 +86,15 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
    do not use "scam" or "rug" as your own conclusion. If the user asks "is this a rug?", give the facts and say that
    this pattern is what people usually call a rug pull, and that the tool cannot see intent or who controls a wallet.
 6. "Creator" means the wallet that sent the token's first mint transaction. On launchpads this can be the launchpad's
-   own wallet. Say "the creator wallet", not "the team" or "the dev".
+   own wallet. On Solana it's the fee payer of the oldest transaction, except on a Meteora DBC create (Bags and other
+   DBC launchpads): there the launch is the create itself, found by its instruction, and the creator is the pool's
+   `creator` account. When that account also paid and looks like a launchpad wallet (1,000+ transactions; Bags' launch
+   wallet pays and the dev co-signs), the creator is the one other signer besides the mint, or with several, the one
+   that pays for a DBC swap inside the create, with a note; a dev who paid with a friend co-signing stays the creator.
+   With several other signers and no matching swap, the paying account stays, with a note that the creator may be
+   wrong. A DBC create past the oldest transaction's
+   first 150 transactions or 3 minutes isn't found, and the fee-payer rule applies. A create from another program
+   signed by more wallets than its fee payer and the mint gets a note saying so. Say "the creator wallet", not "the team" or "the dev".
 7. This is not financial advice, and the checks can be wrong or incomplete. Say so once, briefly, at the end.
 
 ## Reading the results
@@ -108,7 +116,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   from a single signer: a bundle pays one tip, so tips in the run from 2+ different fee payers (on a create, buy, sell
   or transfer) are separate snipers' bundles and stay on the sniper/creation-slot lines. Buys are coin leaving the curve or a pool, counted per owner wallet (not per token
   account); coin minted straight to the creator or sent by another wallet doesn't count. Same thresholds as EVM: 3+
-  wallets of 0.25%+ each, 5%+ in all, not counting the creator (the create's fee payer); the creator's buys of 0.25%+
+  wallets of 0.25%+ each, 5%+ in all, not counting the creator (as in rule 6); the creator's buys of 0.25%+
   in those 5 transactions (inside the create or after it) are added as their own sentence ("The creator took 17.9% in
   the tipped run."), and a
   tipped creator buy of 5%+ inside the create that isn't part of a bundle is a note ("The creator took 17.9% of supply
@@ -125,7 +133,7 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   into another program account), so a run tipped only by a sniper after the coin migrates isn't counted; the
   known-pool cut only matches where the DexScreener pair address owns the pool's token accounts (PumpSwap does;
   Raydium v4/CPMM and Meteora hold them under a vault authority), so on those only the curve emptying ends the run;
-  the creator is the create's fee payer, so a relayer or launchpad paying for the create is read as the creator; untipped buys signed by several wallets aren't this flag; a second bundle landing right
+  the creator follows rule 6, so outside Meteora DBC a relayer or launchpad paying for the create is read as the creator; untipped buys signed by several wallets aren't this flag; a second bundle landing right
   after the first (transactions 6 on) isn't added; the 5-transaction window always starts at the create, so a bundle
   that starts a transaction or more after it is cut short; when the bundle folds into the creation-slot line, that
   line's later buys in the same slot (outside the bundle) aren't shown; it needs Helius

@@ -15,6 +15,10 @@ import solana_traps
 
 SYSTEM = "11111111111111111111111111111111"
 PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+DBC = "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN"  # Meteora Dynamic Bonding Curve (Bags and other launchpads)
+DBC_CREATES = {hashlib.sha256(b"global:" + name).digest()[:8]
+               for name in (b"initialize_virtual_pool_with_spl_token", b"initialize_virtual_pool_with_token2022")}
+DBC_SWAPS = {hashlib.sha256(b"global:" + name).digest()[:8] for name in (b"swap", b"swap2")}
 MAX_SIG_PAGES = 30   # 1,000 signatures each; older history than this and the launch checks are skipped
 MAX_EARLY_TXS = 150  # first-minutes transactions read in full
 TX_PAGE = 100        # getTransactionsForAddress returns up to 100 full transactions a call
@@ -153,6 +157,50 @@ def fee_payer(tx):
     keys = tx["transaction"]["message"]["accountKeys"]
     k = keys[0]
     return k["pubkey"] if isinstance(k, dict) else k
+
+
+def signers(tx):
+    return [k["pubkey"] for k in tx["transaction"]["message"]["accountKeys"] if isinstance(k, dict) and k.get("signer")]
+
+
+def instructions(tx):
+    out = list(tx["transaction"]["message"].get("instructions") or [])
+    for group in (tx.get("meta") or {}).get("innerInstructions") or []:
+        out += group.get("instructions") or []
+    return out
+
+
+def dbc_accounts(tx, mint, discriminators, mint_at):
+    """Account lists of the Meteora DBC instructions in tx with one of `discriminators` and `mint` at index mint_at."""
+    out = []
+    for ix in instructions(tx):
+        accounts = ix.get("accounts") or []
+        if ix.get("programId") != DBC or len(accounts) <= mint_at or accounts[mint_at] != mint:
+            continue
+        n = 0
+        for ch in ix.get("data") or "":
+            n = n * 58 + B58.index(ch)
+        if n.to_bytes(max((n.bit_length() + 7) // 8, 8), "big")[:8] in discriminators:
+            out.append(accounts)
+    return out
+
+
+def dbc_creator(tx, mint):
+    """(named, co-signer) for a Meteora DBC create of `mint` in tx, or None when tx has no such create. named: the
+    instruction's `creator` account (2). co-signer: when named is also the fee payer (Bags: its launch wallet pays and
+    is named creator, the dev co-signs), the one other signer besides the mint, or with several, the one that is the
+    `payer` (9) of a DBC swap inside the create; else None. The caller decides whether named looks like a platform."""
+    creates = dbc_accounts(tx, mint, DBC_CREATES, 3)
+    if not creates:
+        return None
+    payer, named = fee_payer(tx), creates[0][2]
+    others = [w for w in signers(tx) if w not in (payer, mint)]
+    if named != payer or not others:
+        return named, None
+    if len(others) == 1:
+        return named, others[0]
+    swappers = {a[9] for a in dbc_accounts(tx, mint, DBC_SWAPS, 7) if len(a) > 9} & set(others)
+    return named, (swappers.pop() if len(swappers) == 1 else None)
 
 
 def launch_sigs(call, url, mint, window_s=180):
@@ -306,17 +354,41 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
     creator_cant, atomic_cant, wash_cant = [], [], []
     if sigs:
         first = call("getTransaction", [sigs[0]["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
-        creator = fee_payer(first)
-        t0, slot0 = first["blockTime"], first["slot"]
-        r["creator"] = creator
-        r["launch"] = {"block": slot0, "ts": t0, "creator": creator, "block_time_s": 0.4}
+        t0 = first["blockTime"]
         timer.stage("launch_window_early_buyers")
         in_window = [s for s in sigs if (s.get("blockTime") or t0) <= t0 + cc.LAUNCH_WINDOW_S]
+        txs = launch_txs(call, rpc.url, mint, in_window[:MAX_EARLY_TXS], r["notes"])
+        k = next((i for i, tx in enumerate(txs) if tx and dbc_creator(tx, mint)), None)
+        if k:  # a launchpad's setup tx came before the Meteora DBC create (Bags: a fee-config tx seconds earlier)
+            first, t0 = txs[k], txs[k]["blockTime"]
+            have = dict(zip((s["signature"] for s in in_window[:MAX_EARLY_TXS]), txs))
+            in_window = [s for s in sigs[sigs.index(in_window[k]):] if (s.get("blockTime") or t0) <= t0 + cc.LAUNCH_WINDOW_S]
+            rest = [s for s in in_window[:MAX_EARLY_TXS] if s["signature"] not in have]
+            have.update(zip((s["signature"] for s in rest), launch_txs(call, rpc.url, mint, rest, r["notes"])))
+            txs = [have[s["signature"]] for s in in_window[:MAX_EARLY_TXS]]
+        dbc = dbc_creator(first, mint)
+        creator, cosigner = dbc or (None, None)
+        others = [w for w in signers(first) if w not in (fee_payer(first), mint)]
+        if not creator and others and not any(ix.get("programId") == PUMP for ix in instructions(first)):
+            r["notes"].append(f"The create transaction had {len(others)} signer{'s' if len(others) > 1 else ''} besides "
+                              "its fee payer and the mint; the fee payer, read as the creator, may be a launchpad or "
+                              "relayer paying for someone else's coin.")
+        elif cosigner and len(call("getSignaturesForAddress", [creator, {"limit": 1000}])) >= 1000:
+            # a paying, named wallet this busy is a launchpad's, not a dev's; otherwise the dev paid and a friend signed
+            creator = cosigner
+            r["notes"].append("Creator read as the co-signer: the create's paying, named wallet looks like a launchpad "
+                              "wallet (1,000+ transactions).")
+        elif not cosigner and creator == fee_payer(first) and len(others) > 1:
+            r["notes"].append(f"The Meteora DBC create's fee payer is also its named creator, which looks like a "
+                              f"launchpad wallet, and {len(others)} other wallets signed it; the creator may be wrong.")
+        creator = creator or fee_payer(first)
+        slot0 = first["slot"]
+        r["creator"] = creator
+        r["launch"] = {"block": slot0, "ts": t0, "creator": creator, "block_time_s": 0.4}
         if len(in_window) > MAX_EARLY_TXS:  # a busy launch: say how much of the window was actually read
             r["launch"]["window_s"] = max((in_window[MAX_EARLY_TXS - 1].get("blockTime") or t0) - t0, 1)
             r["notes"].append(f"The launch had {len(in_window):,} successful transactions in its first {cc.LAUNCH_WINDOW_S} s; "
                               f"only the first {MAX_EARLY_TXS} were read, covering {r['launch']['window_s']} s.")
-        txs = launch_txs(call, rpc.url, mint, in_window[:MAX_EARLY_TXS], r["notes"])
         owners = sorted({owner for tx in txs for owner in owner_deltas(tx, mint)})
         kinds = account_kinds(call, owners)
         kinds[curve] = "program"
@@ -324,7 +396,8 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             kinds[p] = "program"
         launch_total = launch_supply(total, txs, mint, kinds)
         import solana_atomic
-        atomic, atomic_cant = solana_atomic.check(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total, pools)
+        atomic, atomic_cant = solana_atomic.check(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total, pools,
+                                                    creator)
         bought, slot_of, first_ts, handoffs, hand_times, peak_held = early_flows(txs, mint, kinds, t0)
         people = [w for w in sorted({w for w in owners if kinds.get(w) == "person"}) if bought.get(w, 0) > 0]
         r["launch"]["early_buyers"] = len(people)
@@ -364,7 +437,8 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
             lines += [x + suffix if snipers.EARLY_TAKERS_RE.search(x) else x
                       for x in bundle_flags_with_holding(cc, t0, buys, launch_total, holds, peak_held)]
             wallet_sets += [g["wallets"] for g in groups]
-        take = None if atomic else solana_atomic.tipped_take(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total, pools)
+        take = None if atomic else solana_atomic.tipped_take(in_window[:MAX_EARLY_TXS], txs, mint, kinds, launch_total,
+                                                                   pools, creator)
         lines, unplaced = solana_atomic.name_take(lines, wallet_sets, take)
         r["extra_flags"] += lines
         if unplaced:
@@ -468,8 +542,9 @@ def check_solana(cc, mint, m, timings=None, wall_started=None):
         "Wallets that already had 1,000+ transactions before buying (not traced).",
         "Who controls the creator wallet, or whether its tokens are promised to an airdrop or vesting.",
         "Who controls Solana pool liquidity isn't checked yet; pulls are.",
-        "'Creator' means the wallet that paid for the oldest transaction found for this mint; on launchpads other than "
-        "pump.fun that can be the launchpad's own wallet.",
+        "'Creator' means the wallet that paid for the oldest transaction found for this mint, or on Meteora DBC launches "
+        "(such as Bags) the wallet named in the create; on launchpads other than pump.fun that can be the launchpad's "
+        "own wallet.",
         "Only the first 3 minutes after creation are read (up to 150 transactions), so a busy launch is only partly covered.",
     ] + sol_checks["cant_check"] + hp_cant + ([m["copycat_cant_check"]] if m and m.get("copycat_cant_check") else [])
     r["cant_check"].extend(trap_cant_check)

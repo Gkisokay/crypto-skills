@@ -3,8 +3,8 @@ right after it in the creation slot, when that run pays a Jito tip.
 
 Jito bundles aren't marked on-chain. A run of the coin's transactions at consecutive transaction indices from the create
 on, in the creation slot, with a SOL transfer to a Jito tip account in its first 5 transactions (a bundle's most), is
-read as likely one bundle with the create; only those 5 count. The creator (the create's fee payer) isn't one of the
-wallets: what it buys in the tipped run is reported on its own. The coin's migration (the curve's coin moving into a known pool, or the curve it launched on emptying into another program account) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
+read as likely one bundle with the create; only those 5 count. The creator (the report's creator; by default the create's fee
+payer) isn't one of the wallets: what it buys in the tipped run is reported on its own. The coin's migration (the curve's coin moving into a known pool, or the curve it launched on emptying into another program account) isn't a buy and ends the run. Buys are coin leaving the curve or a pool (program-owned accounts) to a wallet, measured per owner from
 pre/post token balances; coin minted straight to a wallet (an allocation) or sent by another wallet isn't bought. Same
 thresholds as the EVM check (atomic_bundle.py).
 """
@@ -141,9 +141,10 @@ def creation_run(rows, txs, mint, kinds, pools=()):
     return run
 
 
-def detect(rows, txs, mint, kinds, total, pools=()):
+def detect(rows, txs, mint, kinds, total, pools=(), creator=None):
     """The bundle in the first BUNDLE_MAX_TXS transactions of the creation run, up to the last tipped one, or None. The
-    creator never counts toward the wallets; creator_share is what it bought in those transactions."""
+    creator (default: the create's fee payer) never counts toward the wallets; creator_share is what it bought in those
+    transactions."""
     run = creation_run(rows, txs, mint, kinds, pools)[:BUNDLE_MAX_TXS]
     tips = [k for k, tx in enumerate(run) if tipped(tx)]
     if not total or not tips:
@@ -153,7 +154,7 @@ def detect(rows, txs, mint, kinds, total, pools=()):
     # a bundle pays one tip: tips from different signers are separate bundles (snipers), not the create's
     if len({solana_check.fee_payer(run[k]) for k in tips}) > 1:
         return None
-    creator = solana_check.fee_payer(run[0])
+    creator = creator or solana_check.fee_payer(run[0])
     kept = run_buys(run, mint, kinds)
     held = {w: v for w, v in kept.items() if w != creator and v >= atomic_bundle.MIN_SHARE * total}
     share = sum(held.values()) / total
@@ -163,14 +164,14 @@ def detect(rows, txs, mint, kinds, total, pools=()):
             "creator_share": kept.get(creator, 0.0) / total}
 
 
-def tipped_take(rows, txs, mint, kinds, total, pools=()):
+def tipped_take(rows, txs, mint, kinds, total, pools=(), creator=None):
     """When the creation run isn't a bundle: the wallets that bought in its tipped transactions, when they took the EVM
     thresholds' total (each 0.25%+, 5%+ in all), or None. An unreadable run is None; check() says it couldn't check."""
     try:
         run = creation_run(rows, txs, mint, kinds, pools)
         positions = [k for k, tx in enumerate(run) if tipped(tx)]
         kept = run_buys([run[k] for k in positions], mint, kinds)
-        creator = solana_check.fee_payer(run[0]) if run else None
+        creator = creator or (solana_check.fee_payer(run[0]) if run else None)
     except (ValueError, KeyError, IndexError):
         return None
     held = {w: v for w, v in kept.items() if total and v >= atomic_bundle.MIN_SHARE * total}
@@ -207,11 +208,11 @@ def name_take(lines, wallet_sets, take):
     return lines, take_text(take)
 
 
-def check(rows, txs, mint, kinds, total, pools=()):
+def check(rows, txs, mint, kinds, total, pools=(), creator=None):
     """(bundle or None, cant_check lines): rows without transaction indices or a malformed creation run is a
     couldn't-check line, and the rest of the report stands."""
     try:
-        return detect(rows, txs, mint, kinds, total, pools), []
+        return detect(rows, txs, mint, kinds, total, pools, creator), []
     except (ValueError, KeyError, IndexError):
         return None, [CANT_CHECK]
 

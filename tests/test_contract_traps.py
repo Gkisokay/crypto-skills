@@ -49,6 +49,10 @@ def _slot_allowance(order, owner, spender, slot):
     return "0x" + ct.keccak256(bytes.fromhex(sp + inner)).hex()
 
 
+class Reverted(RuntimeError):
+    """Same name as launch_check.Reverted, which Rpc.call raises for a JSON-RPC execution revert."""
+
+
 class FakeRpc:
     def __init__(self, *,
                  code_selectors=(),
@@ -65,7 +69,12 @@ class FakeRpc:
                  preapproved=False,
                  reverting_selectors=(),
                  beacon=None,
-                 pool_reverts=False):
+                 pool_reverts=False,
+                 swap_error=None,
+                 swap_error_from=0):
+        self.swap_error = swap_error
+        self.swap_error_from = swap_error_from
+        self.swap_calls = 0
         self.code_selectors = tuple(code_selectors)
         self.owner_mode = owner_mode
         self.balance_layout = balance_layout
@@ -195,6 +204,9 @@ class FakeRpc:
                 return self._enc_uint_array([amount_in, self.expected_out])
             if sel == "0x791ac947":
                 amount_out_min = self._swap_amount_out_min(data)
+                self.swap_calls += 1
+                if self.swap_error is not None and self.swap_calls > self.swap_error_from:
+                    raise self.swap_error
                 if self.honeypot:
                     raise RuntimeError("execution reverted: TOKEN_TRANSFER_BLOCKED")
                 floor = int(self.expected_out * (100.0 - self.tax_percent) / 100.0)
@@ -341,6 +353,22 @@ class ContractTraps(unittest.TestCase):
             self.assertFalse(any("Selling reverts" in x for x in out["flags"]), out["flags"])
             self.assertTrue(any("sell not simulated" in x for x in out["cant_check"]), out["cant_check"])
             self.assertFalse(any(p[0].get("to") == ROUTER for m, p in rpc.calls if m == "eth_call"))
+
+    def test_rpc_failure_during_sell_is_not_a_failed_sell(self):
+        for err in (RuntimeError("eth_call: HTTP 429 Too Many Requests"), TimeoutError("RPC deadline reached"),
+                    RuntimeError("eth_call: {'code': -32000, 'message': 'header not found'}")):
+            for start in (0, 1):
+                out = self.check(FakeRpc(swap_error=err, swap_error_from=start, tax_percent=1.0))
+                self.assertFalse(any("Selling" in x for x in out["flags"]), (err, start, out["flags"]))
+                self.assertTrue(any("the RPC failed during the sell simulation" in x for x in out["cant_check"]),
+                                (err, start, out["cant_check"]))
+
+    def test_execution_revert_during_sell_is_a_failed_sell(self):
+        for err in (Reverted("eth_call: {'code': 3, 'message': 'execution reverted', 'data': '0x08c379a0'}"),
+                    Reverted("eth_call: {'code': 3, 'message': 'TRANSFER_FAILED'}"),
+                    RuntimeError("execution reverted: TRANSFER_FROM_FAILED")):
+            out = self.check(FakeRpc(swap_error=err))
+            self.assertTrue(any("Selling reverts in simulation" in x for x in out["flags"]), (err, out["flags"]))
 
     def test_live_pool_with_unknown_liquidity_is_still_simulated(self):
         out = self.check(FakeRpc(honeypot=True), market={"pairs": [POOL], "pair_liquidity": {}})

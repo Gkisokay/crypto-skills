@@ -238,6 +238,11 @@ def _rpc_call(rpc, method, params):
         raise RuntimeError(str(e))
 
 
+def _is_execution_revert(e):
+    """launch_check.Rpc.call raises Reverted for JSON-RPC code 3 or a revert message; timeouts, 429s and 5xx are not reverts."""
+    return type(e).__name__ == "Reverted" or "execution reverted" in str(e).lower()
+
+
 def _eth_call(rpc, call_obj, state_override=None):
     params = [call_obj, "latest"]
     if state_override is not None:
@@ -419,9 +424,15 @@ def _simulate_sell(rpc, token, chain, market, total_supply_raw):
             _eth_call(rpc, {"from": PROBE, "to": router, "data": _data_swap_supporting(amount_in, min_out, path, PROBE)}, ov)
             return True, ""
         except RuntimeError as e:
+            if not _is_execution_revert(e):
+                raise
             return False, str(e)
 
-    ok0, err0 = sell_ok(0)
+    rpc_failed = [], ["Sell simulation couldn't run: the RPC failed during the sell simulation; sell not simulated."]
+    try:
+        ok0, err0 = sell_ok(0)
+    except RuntimeError:
+        return rpc_failed
     if not ok0:
         return [f"Selling reverts in simulation: {err0} (simulated sell via router {router}, pool {pool})."], []
 
@@ -429,7 +440,10 @@ def _simulate_sell(rpc, token, chain, market, total_supply_raw):
     for _ in range(7):
         mid = (lo + hi) // 2
         min_out = expected_out * (10000 - mid) // 10000
-        ok, _ = sell_ok(min_out)
+        try:
+            ok, _ = sell_ok(min_out)
+        except RuntimeError:
+            return rpc_failed
         if ok:
             hi = mid
         else:

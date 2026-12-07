@@ -922,6 +922,21 @@ class LiquidityPositions(unittest.TestCase):
         self.assertIn("; they sold 10.0% of supply through liquidity positions (100,000,000 TEST out for 50 USDC)",
                       text)
 
+    def test_a_ramses_mint_reads_liquidity_after_its_index(self):
+        add, rem = "0x" + "e1" * 32, "0x" + "e2" * 32
+        ticks = [topic(self.W), "0x" + u(-600), "0x" + u(600)]
+        mint = self.log(10, 1, add, self.POOL, [cc.MINT_RAMSES] + ticks, [int(self.W, 16), 9, 1000, SUPPLY // 10, 0])
+        burn = self.log(20, 1, rem, self.POOL, [cc.BURN_V3] + ticks, [1000, SUPPLY // 20, 25 * 10 ** 6])
+        trades = cs.TradeStats({self.POOL}, 0)
+        trades.add(10, self.W, self.POOL, SUPPLY // 10, add)
+        trades.add(20, self.POOL, self.W, SUPPLY // 20, rem)
+        found = self.run_lp([mint, burn], [{"transactionHash": add, "logs": [mint]}, {"transactionHash": rem,
+                                                                                     "logs": [burn]}],
+                            self.calls(self.POOL, self.COIN, self.QUOTE), trades)
+        self.assertEqual((found["sells"], found["buys"], found["lp_sold"]), (0, 0, 0.05))
+        self.assertEqual(found["lp_sold_for"], "50,000,000 TEST out for 25 USDC")
+        self.assertEqual(found["lp_removed"]["share"], 1.0)
+
     def test_v2_remove_with_less_coin_is_a_sale_measured_from_the_burn(self):
         add, rem = "0x" + "b1" * 32, "0x" + "b2" * 32
         mint = self.log(10, 2, add, self.POOL, [cc.MINT_V2, topic(self.OTHER)], [10 ** 6, 1000 * E18])

@@ -161,8 +161,8 @@ def _lp_events(cc, logs):
             pool = (pool, t[1].lower())
             delta = cc.signed(ws[2], 256)
             key = (pool, t[2].lower(), cc.signed(ws[0], 256), cc.signed(ws[1], 256), ws[3])
-        elif t[0] in (cc.MINT_V3, cc.BURN_V3) and len(t) > 3 and len(ws) > 2:
-            delta = ws[1] if t[0] == cc.MINT_V3 else -ws[0]
+        elif t[0] in (cc.MINT_V3, cc.MINT_RAMSES, cc.BURN_V3) and len(t) > 3 and len(ws) > 2:
+            delta = {cc.MINT_V3: ws[1], cc.MINT_RAMSES: ws[2]}.get(t[0], -ws[0])  # a Ramses Mint has an index first
             key = (pool, t[1].lower(), t[2], t[3])
         elif t[0] in (cc.MINT_V2, cc.BURN_V2) and len(ws) > 1:
             delta, key = None, (pool,)
@@ -198,7 +198,8 @@ def lp_positions(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids,
     queries = []
     pairs = sorted(p for p in pools if len(p) == 42)
     if pairs:
-        queries.append({"address": pairs, "topics": [[cc.MINT_V2, cc.BURN_V2, cc.MINT_V3, cc.BURN_V3]]})
+        queries.append({"address": pairs, "topics": [[cc.MINT_V2, cc.BURN_V2, cc.MINT_V3, cc.MINT_RAMSES,
+                                                                cc.BURN_V3]]})
     if manager and v4_ids:
         queries.append({"address": manager, "topics": [cc.MODIFY_V4, sorted(v4_ids)]})
     logs = []
@@ -289,9 +290,9 @@ def lp_positions(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids,
                 pool = k[0]
                 ws = cc.words(l["data"])
                 kind = l["topics"][0]
-                a0, a1 = ws[-2:] if kind in (cc.MINT_V3, cc.BURN_V3) else ws[:2]
+                a0, a1 = ws[-2:] if kind in (cc.MINT_V3, cc.MINT_RAMSES, cc.BURN_V3) else ws[:2]
                 t0, t1 = tokens[pool]
-                side = "in" if kind in (cc.MINT_V2, cc.MINT_V3) else "out"
+                side = "in" if kind in (cc.MINT_V2, cc.MINT_V3, cc.MINT_RAMSES) else "out"
                 _key, p = position(k)
                 p[side][t0] += a0
                 p[side][t1] += a1

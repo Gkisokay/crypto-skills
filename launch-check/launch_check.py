@@ -50,6 +50,8 @@ BURN_V3 = "0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c"  
 COLLECT_V3 = "0x70935338e69775456a85ddef226c395fb668b63fa0115f5f20610b388e6ca9c0"
 MINT_V2 = "0x4c209b5fc8ad50758f13e2e1088ba56a560dff690a1c6fef26394f4c03821c4f"
 MINT_V3 = "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde"
+# Ramses-style v3 (Elysium, some Robinhood pools): Mint with a uint256 index after the sender; Burn/Collect are standard
+MINT_RAMSES = "0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3"
 INCREASE_V3 = "0x3067048beee31b25b2f1681f88dac838c8bba36af25bfb2b7cf7473a5847e35f"
 INITIALIZE_V4 = "0xdd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438"
 MODIFY_V4 = "0xf208f4912782fd25c7f114ca3723a2d5dd6f3bcc3ac8db5af63baa85f711d5ec"
@@ -1101,16 +1103,16 @@ def liquidity_pulls(rpc, pools, token, creator, frm, to, start_ts):
     flagged when one wallet's net removal is at least as much as the pool still holds."""
     if not pools:
         return []
-    logs, _ = rpc.logs({"address": sorted(pools), "topics": [[BURN_V2, BURN_V3, MINT_V2, MINT_V3]]}, frm, to)
+    logs, _ = rpc.logs({"address": sorted(pools), "topics": [[BURN_V2, BURN_V3, MINT_V2, MINT_V3, MINT_RAMSES]]}, frm, to)
     moves = []  # (log, +1 added / -1 removed, amount0, amount1), in chain order
     for l in logs:
         ws = words(l["data"])
         if len(ws) < 2:
             continue
         kind = l["topics"][0]
-        a0, a1 = ws[-2:] if kind in (BURN_V3, MINT_V3) else ws[:2]  # v3 data starts with the liquidity amount
+        a0, a1 = ws[-2:] if kind in (BURN_V3, MINT_V3, MINT_RAMSES) else ws[:2]  # v3 data starts with the liquidity amount
         if a0 or a1:  # v3 positions poke fees with zero-amount burns
-            moves.append((l, 1 if kind in (MINT_V2, MINT_V3) else -1, a0, a1))
+            moves.append((l, 1 if kind in (MINT_V2, MINT_V3, MINT_RAMSES) else -1, a0, a1))
     if not any(sign < 0 for _, sign, _, _ in moves):
         return []
     txs = sorted({l["transactionHash"] for l, _, _, _ in moves})
@@ -1227,7 +1229,7 @@ def lp_v2_state(rpc, pool, frm, to):
 
 
 def lp_v3_state(rpc, pool, frm, to):
-    mints, _ = rpc.logs({"address": pool, "topics": [MINT_V3]}, frm, to)
+    mints, _ = rpc.logs({"address": pool, "topics": [[MINT_V3, MINT_RAMSES]]}, frm, to)
     if not mints:
         return None
     burns, _ = rpc.logs({"address": pool, "topics": [BURN_V3]}, frm, to)
@@ -1244,7 +1246,8 @@ def lp_v3_state(rpc, pool, frm, to):
     for l in mints:
         owner = "0x" + l["topics"][1][26:]
         ws = words(l["data"])
-        liq = ws[1] if len(ws) > 1 else 0
+        at = 2 if l["topics"][0] == MINT_RAMSES else 1
+        liq = ws[at] if len(ws) > at else 0
         if liq <= 0:
             continue
         ids = token_ids[(l["transactionHash"], owner)]
@@ -1269,8 +1272,11 @@ def lp_v3_state(rpc, pool, frm, to):
             if x is None:
                 continue
             ws = words(x)
-            if len(ws) > 7 and ws[7] > 0:
-                live.append((mgr, tid, ws[7]))
+            # positions() is 12 words on Uniswap's manager (liquidity at word 7) and 10 on the Ramses-style one (word 5);
+            # any other reply is not read
+            at = {12: 7, 10: 5}.get(len(ws))
+            if at is not None and ws[at] > 0:
+                live.append((mgr, tid, ws[at]))
         if live:
             own = rpc.batch([("eth_call", [{"to": mgr, "data": "0x6352211e" + word_u256(tid)}, "latest"]) for mgr, tid, _ in live])
             for (_, _, liq), who in zip(live, own):

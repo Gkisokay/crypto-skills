@@ -2858,7 +2858,7 @@ class MintMissingRugChecks(unittest.TestCase):
                         {"address": pool, "topics": [cc.TRANSFER, cc.ZERO_TOPIC, cc.ZERO_TOPIC], "data": hex(1000)},
                         {"address": pool, "topics": [cc.TRANSFER, cc.ZERO_TOPIC, "0x" + "0" * 24 + wallet[2:]], "data": hex(10**18)},
                     ], True
-                if addr == [pool] and topics == [[cc.BURN_V2, cc.BURN_V3, cc.MINT_V2, cc.MINT_V3]]:
+                if addr == [pool] and topics == [[cc.BURN_V2, cc.BURN_V3, cc.MINT_V2, cc.MINT_V3, cc.MINT_RAMSES]]:
                     return [{
                         "address": pool,
                         "blockNumber": "0x100",
@@ -3726,7 +3726,8 @@ class LiquidityPulls(unittest.TestCase):
 
         class FakeRpc:
             def logs(self, flt, frm, to, cap=None):
-                return [l for l in logs if l["address"] in flt["address"]], True
+                kinds = flt["topics"][0]
+                return [l for l in logs if l["address"] in flt["address"] and l["topics"][0] in kinds], True
 
             def eth_call(self, to, data):
                 if data == "0x0dfe1681":
@@ -3779,6 +3780,19 @@ class LiquidityPulls(unittest.TestCase):
         out = cc.liquidity_pulls(self.fake(logs, 10 * 10**18), {self.POOL}, self.TOKEN, self.LP_REMOVER, 0, 0x3557c01, 1794375412)
         self.assertEqual(out, [])
 
+    def test_ramses_v3_re_add_by_the_same_wallet_is_not_a_pull(self):
+        # Ramses-style v3 pools (Elysium, a Robinhood side pool) emit Mint with an extra uint256 index after the
+        # sender: data = sender, index, liquidity, amount0, amount1; their Burn is the standard v3 one
+        ticks = ["0x" + "f" * 59 + "e81f8", "0x" + "f" * 59 + "e89c8"]
+        burn = {"address": self.POOL, "blockNumber": "0x3557c00", "transactionHash": self.TX,
+                "topics": [cc.BURN_V3, self.ROUTER] + ticks,
+                "data": "0x" + "".join(hex(x)[2:].zfill(64) for x in (5000, 100 * 10**18, 10**20))}
+        mint = {"address": self.POOL, "blockNumber": "0x3557c01", "transactionHash": "0x" + "78" * 32,
+                "topics": ["0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3", self.ROUTER] + ticks,
+                "data": "0x" + self.ROUTER[2:] + "".join(hex(x)[2:].zfill(64) for x in (10677, 5000, 100 * 10**18, 10**20))}
+        out = cc.liquidity_pulls(self.fake([burn, mint], 10 * 10**18), {self.POOL}, self.TOKEN, self.LP_REMOVER, 0, 0x3557c01, 1794375412)
+        self.assertEqual(out, [])
+
     def test_removal_before_the_listed_pool_opening_never_prints_negative_minutes(self):
         logs = [self.burn_v2(0xf5e94eda6b32af79, 0x12e182dc4e359f685f17f11d)]
         listed_open = 1794375412 + 1754 + 1120 * 60  # DexScreener's opening time is later than the removal
@@ -3810,6 +3824,7 @@ class LpControl(unittest.TestCase):
     LOCKER = "0x1111111111111111111111111111111111111111"
     MANAGER = "0x03a520b32c04bf3beef7beb72e919cf822ed34f1"
     MINT_V3 = "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde"
+    MINT_RAMSES = "0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3"
     INCREASE_V3 = "0x3067048beee31b25b2f1681f88dac838c8bba36af25bfb2b7cf7473a5847e35f"
 
     def topic(self, addr):
@@ -3876,8 +3891,9 @@ class LpControl(unittest.TestCase):
                 topics = flt.get("topics") or []
                 if topics == [cc.TRANSFER]:
                     source = transfer_logs
-                elif topics == [LpControl.MINT_V3]:
-                    source = mint_logs
+                elif topics and LpControl.MINT_V3 in (topics[0] if isinstance(topics[0], list) else [topics[0]]):
+                    kinds = topics[0] if isinstance(topics[0], list) else [topics[0]]
+                    source = [x for x in mint_logs if x["topics"][0] in kinds]
                 elif topics == [cc.BURN_V3]:
                     source = burn_logs
                 else:
@@ -3989,6 +4005,52 @@ class LpControl(unittest.TestCase):
         burns = [self.burn_v3(tx, user, 5000)]
         flags, notes = cc.lp_control(self.fake_rpc(mint_logs=mints, burn_logs=burns), {self.POOL}, self.CREATOR, 0, 1)
         self.assertEqual((flags, notes), ([], []))
+
+    def test_ramses_v3_direct_position_reads_liquidity_after_the_index(self):
+        user = "0x9999999999999999999999999999999999999999"
+        mint = {"address": self.POOL, "transactionHash": "0x" + "e" * 64,
+                "topics": [self.MINT_RAMSES, self.topic(user), "0x" + "0" * 63 + "1", "0x" + "0" * 63 + "2"],
+                "data": "0x" + self.word(1) + self.word(7) + self.word(5000) + self.word(2) + self.word(3)}
+        held, total, burned = cc.lp_v3_state(self.fake_rpc(mint_logs=[mint]), self.POOL, 0, 1)
+        self.assertEqual(dict(held), {user: 5000})
+        self.assertEqual(total, 5000)
+
+    def test_ramses_v3_nft_position_reads_liquidity_from_its_own_positions_layout(self):
+        # the Ramses-style position manager's positions() returns token0, token1, tickSpacing, tickLower, tickUpper,
+        # liquidity, ... (read on Elysium), not Uniswap's nonce, operator, token0, token1, fee, ticks, liquidity
+        tx = "0x" + "f" * 64
+        mint = {"address": self.POOL, "transactionHash": tx,
+                "topics": [self.MINT_RAMSES, self.topic(self.MANAGER), "0x" + "0" * 63 + "1", "0x" + "0" * 63 + "2"],
+                "data": "0x" + self.word(1) + self.word(9) + self.word(4000) + self.word(2) + self.word(3)}
+        rec = {tx: {"logs": [self.increase_log(9)]}}
+        pos = {9: "0x" + self.word(0) * 5 + self.word(4000) + self.word(0) * 4}
+        own = {9: self.owner_resp(self.CREATOR)}
+        held, total, _ = cc.lp_v3_state(self.fake_rpc(mint_logs=[mint], receipts=rec, positions=pos, owners=own), self.POOL, 0, 1)
+        self.assertEqual(dict(held), {self.CREATOR: 4000})
+        self.assertEqual(total, 4000)
+
+    def ramses_nft_mint(self, tx, token_id, liq):
+        return {"address": self.POOL, "transactionHash": tx,
+                "topics": [self.MINT_RAMSES, self.topic(self.MANAGER), "0x" + "0" * 63 + "1", "0x" + "0" * 63 + "2"],
+                "data": "0x" + self.word(1) + self.word(token_id) + self.word(liq) + self.word(2) + self.word(3)}
+
+    def test_ramses_mint_with_a_uniswap_layout_manager_reads_liquidity_at_word_7(self):
+        tx = "0x" + "1f" * 32
+        negative_tick = "f" * 64
+        pos = {9: "0x" + self.word(0) * 5 + negative_tick + self.word(0) + self.word(4000) + self.word(0) * 4}
+        held, total, _ = cc.lp_v3_state(self.fake_rpc(mint_logs=[self.ramses_nft_mint(tx, 9, 4000)],
+                                                      receipts={tx: {"logs": [self.increase_log(9)]}}, positions=pos,
+                                                      owners={9: self.owner_resp(self.CREATOR)}), self.POOL, 0, 1)
+        self.assertEqual(dict(held), {self.CREATOR: 4000})
+        self.assertEqual(total, 4000)
+
+    def test_positions_reply_of_an_unknown_length_is_not_read(self):
+        tx = "0x" + "2f" * 32
+        pos = {9: "0x" + self.word(0) * 7 + self.word(4000) + self.word(0) * 3}
+        held, total, _ = cc.lp_v3_state(self.fake_rpc(mint_logs=[self.mint_v3(tx, self.MANAGER, 4000)],
+                                                      receipts={tx: {"logs": [self.increase_log(9)]}}, positions=pos,
+                                                      owners={9: self.owner_resp(self.CREATOR)}), self.POOL, 0, 1)
+        self.assertEqual((dict(held), total), ({}, 0))
 
     def test_v3_burned_nft_position_is_skipped(self):
         tx = "0x" + "d" * 64

@@ -602,7 +602,7 @@ def _liquidity_add_transactions(cc, budget, pools, start, end, chunk=None):
     if chunk is not None:
         kwargs["chunk"] = chunk
     logs, complete = budget.logs(
-        {"address": sorted(pools), "topics": [[cc.MINT_V2, cc.MINT_V3]]},
+        {"address": sorted(pools), "topics": [[cc.MINT_V2, cc.MINT_V3, cc.MINT_RAMSES]]},
         start, end, **kwargs,
     )
     if not complete:

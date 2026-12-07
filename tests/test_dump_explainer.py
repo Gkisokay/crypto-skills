@@ -477,7 +477,7 @@ class SellerReading(unittest.TestCase):
         budget.logs.return_value = ([log], True)
         self.assertEqual(de._liquidity_add_transactions(cc, budget, {pool}, 1, 2), {tx})
         budget.logs.assert_called_once_with(
-            {"address": [pool], "topics": [[cc.MINT_V2, cc.MINT_V3]]},
+            {"address": [pool], "topics": [[cc.MINT_V2, cc.MINT_V3, "0xd78218c0d304e8893cb3200abe394bbc8d5b7804d9c51f236df9fdcf481d02d3"]]},
             1, 2, cap=de.DUMP_LOG_CAP,
         )
 

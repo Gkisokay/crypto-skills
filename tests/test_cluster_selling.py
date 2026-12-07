@@ -1168,9 +1168,10 @@ class LiquidityPositions(unittest.TestCase):
                             self.calls(self.POOL, self.QUOTE, self.COIN), trades)
         self.assertEqual((found["sells"], found["lp_sold"], found["lp_bought"]), (0, 0, 0))
 
-    def v4_remove_and_sell(self, remove_delta, coin_back):
+    def v4_remove_and_sell(self, remove_delta, coin_back, net=False):
         """An NFT position added with 20% of supply; then, in one transaction the wallet sent, a remove of
-        remove_delta units giving coin_back of the coin, and a sell of 2% of supply for 3 USDC."""
+        remove_delta units giving coin_back of the coin, and a sell of 2% of supply for 3 USDC. net: settled the way
+        v4 flash accounting does it, one coin transfer for the difference."""
         mgr, pid = addr(0x4444), "0x" + "ee" * 32
         add, rem = "0x" + "d4" * 32, "0x" + "d5" * 32
         key = [cc.MODIFY_V4, pid, topic(self.PM)]
@@ -1182,24 +1183,32 @@ class LiquidityPositions(unittest.TestCase):
         receipts = [{"transactionHash": add, "from": self.W,
                      "logs": [plus, self.transfer(10, 0, add, self.COIN, self.W, mgr, SUPPLY // 5)]},
                     {"transactionHash": rem, "from": self.W,
-                     "logs": [minus, self.transfer(20, 3, rem, self.COIN, mgr, self.W, coin_back), swap,
-                              self.transfer(20, 4, rem, self.COIN, self.W, mgr, SUPPLY // 50),
-                              self.transfer(20, 5, rem, self.QUOTE, mgr, self.W, 3 * 10 ** 6)]}]
+                     "logs": [minus, swap, self.transfer(20, 5, rem, self.QUOTE, mgr, self.W, 3 * 10 ** 6)]}]
         trades = cs.TradeStats({mgr}, 0)
         trades.add(10, self.W, mgr, SUPPLY // 5, add)
-        trades.add(20, mgr, self.W, coin_back, rem)
-        trades.add(20, self.W, mgr, SUPPLY // 50, rem)
+        if net:
+            receipts[1]["logs"].append(self.transfer(20, 3, rem, self.COIN, mgr, self.W, coin_back - SUPPLY // 50))
+            trades.add(20, mgr, self.W, coin_back - SUPPLY // 50, rem)
+        else:
+            receipts[1]["logs"] += [self.transfer(20, 3, rem, self.COIN, mgr, self.W, coin_back),
+                                    self.transfer(20, 4, rem, self.COIN, self.W, mgr, SUPPLY // 50)]
+            trades.add(20, mgr, self.W, coin_back, rem)
+            trades.add(20, self.W, mgr, SUPPLY // 50, rem)
         return self.run_lp([plus, minus, init, self.nft(10, add, self.PM, ZERO_ADDR, self.W, 7)], receipts,
                            self.calls(self.POOL, self.COIN, self.QUOTE), trades, pools=set(), manager=mgr, ids={pid})
 
     def test_a_v4_partial_remove_then_a_sell_counts_the_sell(self):
-        found = self.v4_remove_and_sell(2500, SUPPLY // 10)
-        self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.02, 0, 0))
+        for net in (False, True):
+            with self.subTest(net=net):
+                found = self.v4_remove_and_sell(2500, SUPPLY // 10, net)
+                self.assertEqual((found["sells"], found["sold"], found["buys"], found["lp_sold"]), (1, 0.02, 0, 0))
 
     def test_a_v4_full_close_then_a_sell_keeps_the_sell_out_of_the_position(self):
-        found = self.v4_remove_and_sell(5000, SUPPLY // 5)
-        self.assertEqual((found["sells"], found["sold"], found["buys"]), (1, 0.02, 0))
-        self.assertEqual((found["lp_sold"], found["lp_bought"], found["lp_sold_for"]), (0, 0, None))
+        for net in (False, True):
+            with self.subTest(net=net):
+                found = self.v4_remove_and_sell(5000, SUPPLY // 5, net)
+                self.assertEqual((found["sells"], found["sold"], found["buys"]), (1, 0.02, 0))
+                self.assertEqual((found["lp_sold"], found["lp_bought"], found["lp_sold_for"]), (0, 0, None))
 
     def test_without_lp_data_assess_counts_as_before(self):
         trades = cs.TradeStats({self.POOL}, 0)

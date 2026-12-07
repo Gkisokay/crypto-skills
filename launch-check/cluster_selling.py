@@ -323,8 +323,8 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
             currencies[l["topics"][1].lower()] = ("0x" + l["topics"][2][26:], "0x" + l["topics"][3][26:])
 
     def swapped(tx, w):
-        """token -> what w got (+) or paid (-) in this transaction's v4 swaps on the coin's pools: only in a
-        transaction w sent, and a sell no bigger than the coin w sent to the pools there (a buy: than it got)."""
+        """token -> what w got (+) or paid (-) in this transaction's v4 swaps on the coin's pools, only in a
+        transaction w sent. v4 settles a transaction's net, so its transfers can't bound the swap legs."""
         got = collections.Counter()
         if ((receipts.get(tx) or {}).get("from") or "").lower() != w:
             return got
@@ -334,12 +334,7 @@ def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, 
                 ws = cc.words(l["data"])
                 got[pair[0]] += cc.signed(ws[0], 256)
                 got[pair[1]] += cc.signed(ws[1], 256)
-        entry, d = mine[w].get(tx), got.get(coin, 0)
-        cap = min(abs(d), (entry[4] if d < 0 else entry[2]) if entry else 0)
-        if not cap:
-            return collections.Counter()
-        return collections.Counter({t: raw * cap // abs(d) if raw >= 0 else -(-raw * cap // abs(d))
-                                    for t, raw in got.items()})
+        return got
 
     found = {}
     for w, evs in own.items():

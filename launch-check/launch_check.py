@@ -930,6 +930,7 @@ class TransferReplay:
         self._source_pre_recipients = set()
         self._source_creator_pre_receipts = collections.Counter()
         self._source_pre_blocks = []
+        self._source_pre_sends = []
         self._source_creator_pre_rows = []
         self._any_pre_pairs = []
         self._any_pre_recipients = set()
@@ -967,6 +968,13 @@ class TransferReplay:
         if source:
             return self._source_pre_pairs, self._source_pre_recipients, self._source_creator_pre_receipts
         return self._any_pre_pairs, self._any_pre_recipients, self._any_creator_pre_receipts
+
+    def pre_sends(self):
+        """(from, to, tx hash, amount) of each transfer before the first source sale."""
+        end = self.source_sale[0] if self.source_sale else None
+        return [(frm, to, tx, amount) for (frm, to), block, (tx, amount)
+                in zip(self._source_pre_pairs, self._source_pre_blocks, self._source_pre_sends)
+                if end is None or block < end]
 
     @property
     def pre_pairs(self):
@@ -1043,6 +1051,7 @@ class TransferReplay:
             if self.source_sale is None:
                 self._source_pre_pairs.append((frm, to))
                 self._source_pre_blocks.append(block)
+                self._source_pre_sends.append((log.get("transactionHash"), amount / self.unit))
                 self._source_pre_recipients.add(to)
                 if frm == self.creator:
                     self._source_creator_pre_receipts[to] += amount / self.unit
@@ -2066,19 +2075,39 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     else:
         start, log_pool = (first_sale(all_logs, creator, addr, swap_from) or (None, None)) if complete else (None, None)
     buyers_cant = []
+    multisent, multisend_funders = collections.Counter(), set()
     if start is not None:
         # a contract that sent the coin out before the listed pool (a bonding curve, an earlier pool, a distributor):
-        # its buyers aren't counted, so say so; adding liquidity to a pool isn't sending it out
-        pre = (replay_for_launch.pre_state(source=True)[0] if replay_for_launch is not None else
-               [("0x" + l["topics"][1][26:], "0x" + l["topics"][2][26:]) for l in all_logs
-                if int(l["blockNumber"], 16) < start])
-        senders = list(dict.fromkeys(f for f, to in pre if f not in (ZERO, creator, addr) and f not in swap_from
-                                     and to not in (ZERO, DEAD, creator, addr) and to not in swap_from))
+        # its buyers aren't counted, so say so; adding liquidity to a pool isn't sending it out. A multisend isn't
+        # one: a team wallet (the creator, or a wallet that sent the coin only to that contract) paid it in every tx
+        # it sent from, so its sends are airdrops
+        sends = (replay_for_launch.pre_sends() if replay_for_launch is not None else
+                 [("0x" + l["topics"][1][26:], "0x" + l["topics"][2][26:], l.get("transactionHash"),
+                   int(l["data"], 16) / unit) for l in all_logs if int(l["blockNumber"], 16) < start])
+        out = [s for s in sends if s[0] not in (ZERO, creator, addr) and s[0] not in swap_from
+               and s[1] not in (ZERO, DEAD, creator, addr) and s[1] not in swap_from]
+        senders = list(dict.fromkeys(f for f, *_ in out))
         if len(senders) > MAX_PRE_POOL_SENDERS:
             buyers_cant.append(f"Early buyers: {len(senders)} wallets sent the coin before the listed pool opened; only "
                                f"the first {MAX_PRE_POOL_SENDERS} were checked for a contract sending it out.")
         codes = rpc.batch([("eth_getCode", [a, "latest"]) for a in senders[:MAX_PRE_POOL_SENDERS]]) if senders else []
-        if any(wallet_kind(c) == "contract" for c in codes):
+        sent_to = collections.defaultdict(set)
+        for f, to, _tx, _amount in out:
+            sent_to[f].add(to)
+        payers = collections.defaultdict(set)
+        for f, to, tx, _amount in sends:
+            if tx and f not in (ZERO, addr):
+                payers[(to, tx)].add(f)
+        team = lambda f, a: f == creator or sent_to[f] <= {a}
+        contracts = [a for a, c in zip(senders, codes) if wallet_kind(c) == "contract"]
+        multisends = {a for a in contracts
+                      if all(any(team(f, a) for f in payers[(a, tx)]) for f, _to, tx, _amount in out if f == a)}
+        for f, to, tx, amount in out:
+            if f in multisends:
+                multisent[to] += amount
+                multisend_funders |= {p for p in payers[(f, tx)] if team(p, f)}
+        multisend_funders.discard(creator)
+        if set(contracts) - multisends:
             buyers_cant.append("Early buyers: a contract sent the coin out before the listed pool opened (a bonding curve, "
                                "an earlier pool or a distributor); buyers there aren't counted.")
     if complete and start is None:  # DexScreener doesn't list the pool (new, or delisted): the first seller may be it
@@ -2138,6 +2167,9 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         for wallet, amount in replay_pre[2].items()
         if kinds.get(wallet, "").startswith("person")
     })
+    for wallet, amount in multisent.items():
+        if kinds.get(wallet, "").startswith("person"):
+            dropped[wallet] += amount
     for l in pre_logs + early_logs:
         to = "0x" + l["topics"][2][26:]
         if "0x" + l["topics"][1][26:] == creator and kinds.get(to, "").startswith("person"):
@@ -2145,6 +2177,8 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     if dropped:
         r["launch"]["airdropped"] = {"count": len(dropped), "share": sum(dropped.values()) / total,
                                      "wallets": [w for w, _ in dropped.most_common(MAX_AIRDROP_WALLETS)]}
+        if multisend_funders:
+            r["launch"]["airdropped"]["funders_not_creator"] = sorted(multisend_funders)
     saw_swap = (bool(replay_for_launch.senders_seen & swap_from) if replay_for_launch is not None else
                 any("0x" + l["topics"][1][26:] in swap_from for l in (all_logs if complete else early_logs)))
     if not saw_swap:

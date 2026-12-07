@@ -86,7 +86,11 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
    do not use "scam" or "rug" as your own conclusion. If the user asks "is this a rug?", give the facts and say that
    this pattern is what people usually call a rug pull, and that the tool cannot see intent or who controls a wallet.
 6. "Creator" means the wallet that sent the token's first mint transaction. On launchpads this can be the launchpad's
-   own wallet. Say "the creator wallet", not "the team" or "the dev".
+   own wallet. On Solana it's the fee payer of the oldest transaction, except on a Meteora DBC create (Bags and other
+   DBC launchpads): there the launch is the create itself, found by its instruction, and the creator is the pool's
+   `creator` account, or the one other signer besides the mint when that account also paid (Bags' launch wallet pays
+   and the dev co-signs). A create from another program signed by more wallets than its fee payer and the mint gets a
+   note saying so. Say "the creator wallet", not "the team" or "the dev".
 7. This is not financial advice, and the checks can be wrong or incomplete. Say so once, briefly, at the end.
 
 ## Reading the results

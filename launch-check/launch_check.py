@@ -2075,38 +2075,64 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
     else:
         start, log_pool = (first_sale(all_logs, creator, addr, swap_from) or (None, None)) if complete else (None, None)
     buyers_cant = []
-    multisent, multisend_funders = collections.Counter(), set()
+    multisent, forwarded, multisend_funders = collections.Counter(), collections.Counter(), []
     if start is not None:
         # a contract that sent the coin out before the listed pool (a bonding curve, an earlier pool, a distributor):
         # its buyers aren't counted, so say so; adding liquidity to a pool isn't sending it out. A multisend isn't
-        # one: a team wallet (the creator, or a wallet that sent the coin only to that contract) paid it in every tx
-        # it sent from, so its sends are airdrops
+        # one: in every tx it sent from, team wallets (the creator, or a person the creator paid that sent the coin
+        # only to that contract) paid it at least what it sent out, and it never logged a pool trade, so its sends
+        # are airdrops
         sends = (replay_for_launch.pre_sends() if replay_for_launch is not None else
                  [("0x" + l["topics"][1][26:], "0x" + l["topics"][2][26:], l.get("transactionHash"),
-                   int(l["data"], 16) / unit) for l in all_logs if int(l["blockNumber"], 16) < start])
-        out = [s for s in sends if s[0] not in (ZERO, creator, addr) and s[0] not in swap_from
-               and s[1] not in (ZERO, DEAD, creator, addr) and s[1] not in swap_from]
-        senders = list(dict.fromkeys(f for f, *_ in out))
+                   int(l.get("data") or "0x0", 16) / unit) for l in all_logs
+                  if len(l.get("topics") or []) >= 3 and int(l["blockNumber"], 16) < start])
+        out = collections.defaultdict(list)
+        for row in sends:
+            if (row[0] not in (ZERO, creator, addr) and row[0] not in swap_from
+                    and row[1] not in (ZERO, DEAD, creator, addr) and row[1] not in swap_from):
+                out[row[0]].append(row)
+        senders = list(out)
         if len(senders) > MAX_PRE_POOL_SENDERS:
             buyers_cant.append(f"Early buyers: {len(senders)} wallets sent the coin before the listed pool opened; only "
                                f"the first {MAX_PRE_POOL_SENDERS} were checked for a contract sending it out.")
         codes = rpc.batch([("eth_getCode", [a, "latest"]) for a in senders[:MAX_PRE_POOL_SENDERS]]) if senders else []
-        sent_to = collections.defaultdict(set)
-        for f, to, _tx, _amount in out:
-            sent_to[f].add(to)
-        payers = collections.defaultdict(set)
-        for f, to, tx, _amount in sends:
+        sender_kind = {a: wallet_kind(c) for a, c in zip(senders, codes)}
+        creator_paid = {to for f, to, _tx, _amount in sends if f == creator}
+        paid_in = collections.defaultdict(collections.Counter)
+        for f, to, tx, amount in sends:
             if tx and f not in (ZERO, addr):
-                payers[(to, tx)].add(f)
-        team = lambda f, a: f == creator or sent_to[f] <= {a}
-        contracts = [a for a, c in zip(senders, codes) if wallet_kind(c) == "contract"]
-        multisends = {a for a in contracts
-                      if all(any(team(f, a) for f in payers[(a, tx)]) for f, _to, tx, _amount in out if f == a)}
-        for f, to, tx, amount in out:
-            if f in multisends:
+                paid_in[(to, tx)][f] += amount
+
+        sent_to = {f: {to for _f, to, _tx, _amount in rows} for f, rows in out.items()}
+
+        def team(f, a):
+            return f == creator or (sender_kind.get(f, "").startswith("person") and f in creator_paid
+                                    and sent_to[f] <= {a})
+
+        def team_paid(a):
+            sent = collections.Counter()
+            for _f, _to, tx, amount in out[a]:
+                if not tx:
+                    return False
+                sent[tx] += amount
+            return all(sum(v for f, v in paid_in[(a, tx)].items() if team(f, a)) >= amount * (1 - 1e-9)
+                       for tx, amount in sent.items())
+
+        contracts = [a for a in senders if sender_kind.get(a) == "contract"]
+        multisends = {a for a in contracts if team_paid(a)}
+        if multisends:
+            traded = rpc.logs({"address": sorted(multisends), "topics": [POOL_TRADE + [SWAP_V4]]}, t0, start - 1)[0]
+            multisends -= {l["address"].lower() for l in traded}
+        for a in multisends:
+            for _f, to, tx, amount in out[a]:
                 multisent[to] += amount
-                multisend_funders |= {p for p in payers[(f, tx)] if team(p, f)}
-        multisend_funders.discard(creator)
+            funders = set()
+            for tx in {tx for _f, _to, tx, _amount in out[a]}:
+                for f, amount in paid_in[(a, tx)].items():
+                    if f != creator and team(f, a):
+                        forwarded[f] += amount
+                        funders.add(f)
+            multisend_funders.append((funders, {to for _f, to, _tx, _amount in out[a]}))
         if set(contracts) - multisends:
             buyers_cant.append("Early buyers: a contract sent the coin out before the listed pool opened (a bonding curve, "
                                "an earlier pool or a distributor); buyers there aren't counted.")
@@ -2167,18 +2193,24 @@ def _check(addr, chain=None, any_age=False, serial=True, deep=False, early_callb
         for wallet, amount in replay_pre[2].items()
         if kinds.get(wallet, "").startswith("person")
     })
-    for wallet, amount in multisent.items():
-        if kinds.get(wallet, "").startswith("person"):
-            dropped[wallet] += amount
     for l in pre_logs + early_logs:
         to = "0x" + l["topics"][2][26:]
         if "0x" + l["topics"][1][26:] == creator and kinds.get(to, "").startswith("person"):
             dropped[to] += int(l["data"], 16) / unit
+    for wallet, amount in multisent.items():
+        if kinds.get(wallet, "").startswith("person"):
+            dropped[wallet] += amount
+    for wallet, amount in forwarded.items():
+        dropped[wallet] -= amount
+        if dropped[wallet] <= 0:
+            del dropped[wallet]
+    funders = sorted({f for fs, recipients in multisend_funders
+                      if any(kinds.get(to, "").startswith("person") for to in recipients) for f in fs})
     if dropped:
         r["launch"]["airdropped"] = {"count": len(dropped), "share": sum(dropped.values()) / total,
                                      "wallets": [w for w, _ in dropped.most_common(MAX_AIRDROP_WALLETS)]}
-        if multisend_funders:
-            r["launch"]["airdropped"]["funders_not_creator"] = sorted(multisend_funders)
+        if funders:
+            r["launch"]["airdropped"]["funders_not_creator"] = funders
     saw_swap = (bool(replay_for_launch.senders_seen & swap_from) if replay_for_launch is not None else
                 any("0x" + l["topics"][1][26:] in swap_from for l in (all_logs if complete else early_logs)))
     if not saw_swap:

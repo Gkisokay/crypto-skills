@@ -156,18 +156,23 @@ DexScreener yet, ask the user which chain it is on and pass `--chain`.
   payments, wages) aren't counted. It fires at 3+ such wallets that bought from a pool or at launch, whose net take
   (bought minus sold, per wallet) is 5%+ of supply between them or who hold 5%+ now; gross buys and sells, one-way
   sellers, any group parked just under 1% each and the last 24 hours of selling are context. A sell routed through an
-  aggregator contract in the same transaction is the wallet's sell. Liquidity adds, removes and fee collects (v2
-  Mint/Burn, v3 and Ramses-style Mint/Burn, v4 ModifyLiquidity) aren't buys or sells; each position is measured coin
-  and quote in against out instead: a closed position that gave back less coin sold it through the pool ("sold X% of supply through
-  liquidity positions (Y coin out for Z quote)"), one that gave back more coin for quote bought it, the same coin back
-  or a still-open position is neither. The largest single removal is shown as a share of the pool's liquidity units
-  just before it (v2: of its coin reserve); on v3/v4 a narrow range holds many units per dollar, so it isn't a dollar
-  share. Say it looks like one operator, with the numbers; it isn't proof. Known limits: payers with more than 500 transactions, contracts and known routers aren't traced;
+  aggregator contract in the same transaction is the wallet's sell. Liquidity adds, removes and fee collects on a
+  linked wallet's own positions (a v3/v4 position NFT while it held it, a v3 position in its name, v2 pair tokens
+  minted to or sent from it) aren't buys or sells; other people's liquidity events in the same transaction (a hook,
+  another LP) don't change its trades, and a swap in the same transaction as its own v2/v3 add or remove (a zap) still
+  counts. Each position is measured coin and quote in against out: a closed position that gave back less coin sold it
+  through the pool ("sold X% of supply through liquidity positions (Y coin out for Z quote)"), one that gave back more
+  coin for quote bought it ("bought X% … (A quote in for B coin)", which counts toward the net take); the same coin
+  back or a still-open position is neither. The largest single removal is shown as a share of the pool's liquidity
+  units just before it (v2: of its coin reserve, and the line says so); on v3/v4 a narrow range holds many units per
+  dollar, so it isn't a dollar share. Say it looks like one operator, with the numbers; it isn't proof. Known limits:
+  payers with more than 500 transactions, contracts and known routers aren't traced;
   wallets paid earlier than 48 hours before the mint, paid in tokens or through a multisend contract, or one
-  hop further out are missed; v4 removes include the fees they collect; a v3 range added with quote only isn't seen as a
-  buy; over 20,000 liquidity events in the coin's pools, or an unreadable
-  liquidity history, says so and leaves the linked wallets' liquidity moves counted as trades; a team that
-  only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
+  hop further out are missed; v4 removes include the fees they collect (slightly raising "out for" and "bought"), a
+  native-ETH quote on v4 isn't measured, and another token moved through the v4 PoolManager in the same transaction
+  counts toward that position; over 20,000 liquidity events in the coin's pools, an unreadable liquidity history or
+  its own budget (60 s, 2,000 calls) running out says so and leaves the linked wallets' liquidity moves counted as
+  trades; a team that only got the coin directly and holds it doesn't fire, but a creator paying a team or market maker that trades looks
   the same; a dust transfer sent before the payment makes a wallet look paid after it had the coin (zero-amount
   transfers are ignored); a pool missing from the pair list isn't counted; a buy that reaches a wallet through an
   intermediary contract isn't credited to it. A cut-short trace, an RPC without archive nonce history, an unreadable

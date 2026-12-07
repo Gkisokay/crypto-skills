@@ -44,6 +44,8 @@ PARK_MIN_WALLETS = 10
 TRACE_SECONDS = 120
 TRACE_CALL_CAP = 5_000
 LP_LOG_CAP = 20_000
+LP_SECONDS = 60
+LP_CALL_CAP = 2_000
 LP_SAME_COIN = 10_000  # a position giving back within 0.01% of the coin that went in gave back the same coin
 BLOCK_MARGIN = 1.5  # block-time drift allowance when turning the time window into blocks; rows are filtered by time
 LABEL = "Creator-linked wallets"
@@ -53,6 +55,8 @@ NO_LAUNCH = f"{LABEL}: couldn't check: no launch block."
 QUICK = f"{LABEL}: couldn't check: skipped by --quick."
 NO_LP = (f"{LABEL}: couldn't read every liquidity add and remove in the coin's pools, so linked wallets' liquidity "
          "moves may count as buys and sells.")
+NO_LP_BUDGET = (f"{LABEL}: the liquidity events in the coin's pools weren't all read (time or call budget ran out), so "
+                "linked wallets' liquidity moves may count as buys and sells.")
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{8,}")  # copied RPC errors are cut at 160 chars, which can cut an address
 
 
@@ -78,10 +82,11 @@ class TradeStats:
             entry[col + 1] += raw
 
     def rows_without(self, drop):
-        """rows with each wallet's transactions in drop (wallet -> tx hashes) left out."""
+        """rows with each wallet's transactions in drop (wallet -> {tx: the entry to count instead, or None})."""
         rows = dict(self.rows)
         for wallet, txs in drop.items():
-            kept = [e for tx, e in self.txs.get(wallet, {}).items() if tx not in txs]
+            kept = [txs[tx] if tx in txs else e for tx, e in self.txs.get(wallet, {}).items()]
+            kept = [e for e in kept if e]
             sells = [e for e in kept if e[3]]
             recent = [e for e in sells if e[0] >= self.recent_from_block]
             rows[wallet] = [sum(e[1] for e in kept), sum(e[2] for e in kept), sum(e[3] for e in sells),
@@ -184,75 +189,154 @@ def _flows(cc, rc, pool):
     return net
 
 
+class _TooMany(Exception):
+    pass
+
+
 def lp_positions(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, frm, to, launch_ts):
-    """For each wallet with pool trades: which of its pool transactions were liquidity moves (txs), what its closed
-    positions sold (coin raw, coin units, quote by symbol) or bought, and its largest removal as a share of the
-    pool's liquidity units (v2: of its coin reserve), with the pool and the day since launch. A position's amounts
-    come from the pool's Mint/Burn events (v2, v3: principal, without fees) or the receipt's transfers with the v4
-    manager (fees taken on a remove are in them); a v3 range added with quote only isn't seen, so it isn't a buy."""
+    """For each wallet with pool trades, its own liquidity positions: a v4 or v3 position NFT while it held it, a v3
+    position it owns directly, or v2 pair tokens minted to or sent from it. Returns per wallet: txs (its pool
+    transactions that moved its own liquidity -> what's left of them as a trade, or None), what its closed positions
+    sold and bought (coin raw and units, quote by symbol), and its largest removal (a share of the pool's liquidity
+    units; on v2 of its coin reserve), with the pool and the day since launch. Amounts come from the pool's Mint/Burn
+    events (v2, v3: principal, no fees) or the receipt's transfers with the v4 manager (fees taken on a remove are
+    in them). Other people's liquidity events in the same transaction (a hook, another LP) change nothing."""
     out = {"wallets": {}, "cant_check": [], "symbol": symbol}
-    coin = coin.lower()
-    mine = {w: set(trades.txs[w]) for w in wallets if trades.txs.get(w)}
+    try:
+        out["wallets"] = _lp_measure(cc, rpc, wallets, trades, coin.lower(), symbol, pools, manager, v4_ids, frm, to,
+                                     launch_ts)
+    except _TooMany:
+        out["cant_check"].append(NO_LP)
+    return out
+
+
+def _owners(cc, logs):
+    """(NFT contract, tokenId topic) -> [(wallet, first block, last block or None)] from ERC-721 Transfer logs."""
+    held = collections.defaultdict(list)
+    for l in sorted(logs, key=lambda l: (int(l["blockNumber"], 16), int(l.get("logIndex") or "0x0", 16))):
+        t = l["topics"]
+        if len(t) != 4:
+            continue
+        key, block = (l["address"].lower(), t[3]), int(l["blockNumber"], 16)
+        frm, to = "0x" + t[1][26:], "0x" + t[2][26:]
+        spans = held[key]
+        if spans and spans[-1][0] == frm and spans[-1][2] is None:
+            spans[-1][2] = block
+        spans.append([to, block, None])
+    return held
+
+
+def _owner_at(held, contract, token, block):
+    for wallet, start, end in held.get((contract, token), []):
+        if start <= block and (end is None or block <= end):
+            return wallet
+    return None
+
+
+def _lp_measure(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids, frm, to, launch_ts):
+    mine = {w: trades.txs[w] for w in wallets if trades.txs.get(w)}
     if not mine:
-        return out
-    queries = []
-    pairs = sorted(p for p in pools if len(p) == 42)
-    if pairs:
-        queries.append({"address": pairs, "topics": [[cc.MINT_V2, cc.BURN_V2, cc.MINT_V3, cc.MINT_RAMSES,
-                                                                cc.BURN_V3]]})
-    if manager and v4_ids:
-        queries.append({"address": manager, "topics": [cc.MODIFY_V4, sorted(v4_ids)]})
-    logs = []
-    for flt in queries:
+        return {}
+
+    def read(flt):
         got, complete = rpc.logs(flt, frm, to, cap=LP_LOG_CAP)
         if not complete:
-            out["cant_check"].append(NO_LP)
-            return out
-        logs += got
+            raise _TooMany()
+        return got
+
+    pairs = sorted(p for p in pools if len(p) == 42)
+    logs = []
+    if pairs:
+        logs += read({"address": pairs, "topics": [[cc.MINT_V2, cc.BURN_V2, cc.MINT_V3, cc.MINT_RAMSES, cc.BURN_V3]]})
+    if manager and v4_ids:
+        logs += read({"address": manager, "topics": [cc.MODIFY_V4, sorted(v4_ids)]})
     events = _lp_events(cc, logs)
+    if not events:
+        return {}
     by_tx = collections.defaultdict(list)
     for e in events:
         by_tx[e[0]["transactionHash"]].append(e)
-    plans = {}
-    for w, txs in mine.items():
-        lp_txs = {h for h in txs if h in by_tx}
-        moved = {h for h in lp_txs if any(e[2] is None or e[2] for e in by_tx[h])}  # fee collects move nothing
-        # quote-only v4 adds to the same NFT position (salt 0 is a shared position, not the wallet's own)
-        keys = {e[1] for h in moved for e in by_tx[h] if len(e[1]) == 5 and e[1][4]}
-        if keys:
-            moved |= {e[0]["transactionHash"] for e in events if e[1] in keys and e[2]}
-        if lp_txs:
-            plans[w] = [lp_txs, moved, set()]
-    hashes = sorted({h for _, moved, _ in plans.values() for h in moved})
+    word = {w: "0x" + "0" * 24 + w[2:] for w in mine}
+    v4_senders = {"0x" + e[1][1][26:] for e in events if len(e[1]) == 5}
+    v3_owners = {"0x" + e[1][1][26:] for e in events if len(e[1]) == 4}
+    holders = sorted((set(pairs) | v4_senders | v3_owners) - set(mine))
+    moves = []
+    if holders:
+        moves = (read({"address": holders, "topics": [cc.TRANSFER, None, sorted(word.values())]})
+                 + read({"address": holders, "topics": [cc.TRANSFER, sorted(word.values())]}))
+    held = _owners(cc, moves)
+    v2_txs = collections.defaultdict(lambda: collections.defaultdict(set))  # wallet -> tx -> pairs
+    for l in moves:
+        t = l["topics"]
+        if len(t) == 3 and l["address"].lower() in pairs:
+            for w in {"0x" + t[1][26:], "0x" + t[2][26:]} & set(mine):
+                v2_txs[w][l["transactionHash"]].add(l["address"].lower())
+    v3_txs = collections.defaultdict(lambda: collections.defaultdict(set))  # wallet -> tx -> position managers
+    nft_v3 = sorted({k for k in held if k[0] in v3_owners})
+    if nft_v3:
+        for l in read({"address": sorted({m for m, _ in nft_v3}),
+                       "topics": [[cc.INCREASE_V3, cc.DECREASE_V3, cc.COLLECT_NFT], sorted({i for _, i in nft_v3})]}):
+            w = _owner_at(held, l["address"].lower(), l["topics"][1], int(l["blockNumber"], 16))
+            if w in mine:
+                v3_txs[w][l["transactionHash"]].add("0x" + "0" * 24 + l["address"].lower()[2:])
+
+    def owns(w, e):
+        l, k = e[0], e[1]
+        block, tx = int(l["blockNumber"], 16), l["transactionHash"]
+        if len(k) == 5:
+            return k[1] == word[w] or _owner_at(held, "0x" + k[1][26:], "0x" + format(k[4], "064x"), block) == w
+        if len(k) == 4:
+            return k[1] == word[w] or k[1] in v3_txs[w].get(tx, ())
+        return k[0] in v2_txs[w].get(tx, ())
+
+    own = {}
+    for w in mine:
+        evs = [e for e in events if owns(w, e)]
+        if evs or v3_txs[w]:
+            own[w] = evs
+    need = set()
+    for w, evs in own.items():
+        for l, k, delta, _before in evs:
+            tx = l["transactionHash"]
+            if (len(k) == 5 and delta) or len(k) == 1 or (len(k) == 4 and tx in mine[w]):
+                need.add(tx)
+        need |= set(v3_txs[w]) & set(mine[w])
+    hashes = sorted(need)
     receipts = dict(zip(hashes, rpc.batch([("eth_getTransactionReceipt", [h]) for h in hashes]))) if hashes else {}
-    nfts = {}  # v3 NFT positions: (position manager, tokenId topic) -> wallet
-    for w, (_lp_txs, moved, _extra) in plans.items():
-        for h in moved:
-            owners = {"0x" + e[1][1][26:] for e in by_tx[h] if len(e[1]) == 4}
-            for l in (receipts.get(h) or {}).get("logs") or []:
-                t = l.get("topics") or []
-                if len(t) > 1 and t[0] in (cc.INCREASE_V3, cc.DECREASE_V3) and l["address"].lower() in owners:
-                    nfts[(l["address"].lower(), t[1])] = w
-    if nfts:  # a range removed for quote only moves none of the wallet's coin: find it by its NFT
-        got, complete = rpc.logs({"address": sorted({m for m, _ in nfts}),
-                                  "topics": [[cc.INCREASE_V3, cc.DECREASE_V3], sorted({i for _, i in nfts})]},
-                                 frm, to, cap=LP_LOG_CAP)
-        if not complete:
-            out["cant_check"].append(NO_LP)
-            return out
-        for l in got:
-            w = nfts.get((l["address"].lower(), l["topics"][1]))
-            if w is not None and l["transactionHash"] in by_tx and l["transactionHash"] not in plans[w][1]:
-                plans[w][2].add(l["transactionHash"])
-    pair_pools = sorted({e[1][0] for _, moved, extra in plans.values() for h in moved | extra for e in by_tx[h]
-                         if isinstance(e[1][0], str)})
+    pair_pools = sorted({e[1][0] for evs in own.values() for e in evs if len(e[1]) != 5})
     got = rpc.batch([("eth_call", [{"to": p, "data": sel}, "latest"]) for p in pair_pools
                      for sel in ("0x0dfe1681", "0xd21220a7")]) if pair_pools else []
     tokens = {p: ("0x" + got[2 * i][-40:], "0x" + got[2 * i + 1][-40:]) for i, p in enumerate(pair_pools)}
+
+    def coin_of(pool, a0, a1):
+        return a0 if tokens[pool][0] == coin else a1
+
     found = {}
-    for w, (lp_txs, moved, extra) in plans.items():
+    for w, evs in own.items():
+        txs = {}
+        per_tx = collections.defaultdict(list)
+        for e in evs:
+            per_tx[e[0]["transactionHash"]].append(e)
+        for tx in (set(per_tx) | set(v3_txs[w])) & set(mine[w]):
+            if any(len(e[1]) == 5 for e in per_tx.get(tx, ())):
+                txs[tx] = None  # v4: the receipt's transfers with the manager are the position's, swap legs and all
+                continue
+            lp_in = lp_out = 0
+            for l, k, _delta, _before in per_tx.get(tx, ()):
+                ws, kind = cc.words(l["data"]), l["topics"][0]
+                if kind in (cc.MINT_V2, cc.MINT_V3, cc.MINT_RAMSES):
+                    lp_in += coin_of(k[0], *(ws[-2:] if kind != cc.MINT_V2 else ws[:2]))
+                elif kind == cc.BURN_V2:
+                    lp_out += coin_of(k[0], *ws[:2])
+            v3_mine = {e[1][1] for e in per_tx.get(tx, ()) if len(e[1]) == 4} | v3_txs[w].get(tx, set())
+            for l in (receipts.get(tx) or {}).get("logs") or []:
+                t = l.get("topics") or []
+                if len(t) > 1 and t[0] == cc.COLLECT_V3 and t[1] in v3_mine and l["address"].lower() in tokens:
+                    lp_out += coin_of(l["address"].lower(), *cc.words(l["data"])[1:3])
+            block, _buys, bought, _sells, sold = mine[w][tx]
+            rest = (sold - lp_in) - (bought - lp_out)  # what the wallet swapped in the same transaction
+            txs[tx] = [block, 0, 0, 1, rest] if rest > 0 else [block, 1, -rest, 0, 0] if rest < 0 else None
         pos, alias, removals = {}, {}, []
-        v3_keys = {e[1] for h in moved for e in by_tx[h] if len(e[1]) == 4}
 
         def position(key):
             while key in alias:
@@ -260,10 +344,9 @@ def lp_positions(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids,
             return key, pos.setdefault(key, {"liq": 0, "add": False, "in": collections.Counter(),
                                              "out": collections.Counter()})
 
-        for h in sorted(moved | extra, key=lambda h: int(by_tx[h][0][0]["blockNumber"], 16)):
-            rc, evs = receipts.get(h), [e for e in by_tx[h] if (e[2] is None or e[2])
-                                        and (h in moved or e[1] in v3_keys)]
-            v4 = [e for e in evs if len(e[1]) == 5]
+        for tx in sorted(per_tx, key=lambda h: int(per_tx[h][0][0]["blockNumber"], 16)):
+            rc, moved = receipts.get(tx), [e for e in per_tx[tx] if e[2] is None or e[2]]
+            v4 = [e for e in moved if len(e[1]) == 5]
             if v4:
                 key, p = position(v4[0][1])
                 for e in v4[1:]:  # one transaction moving several positions: they are measured as one
@@ -283,8 +366,8 @@ def lp_positions(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids,
                     p["liq"] += delta
                     p["add"] = p["add"] or delta > 0
                     if delta < 0 and before > 0:
-                        removals.append((-delta / before, int(l["blockNumber"], 16), quote))
-            for l, k, delta, before in evs:
+                        removals.append((-delta / before, int(l["blockNumber"], 16), quote, "units"))
+            for l, k, delta, before in moved:
                 if len(k) == 5:
                     continue
                 pool = k[0]
@@ -302,7 +385,7 @@ def lp_positions(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids,
                     p["liq"] += delta
                     p["add"] = p["add"] or delta > 0
                     if delta < 0 and before > 0:
-                        removals.append((-delta / before, int(l["blockNumber"], 16), quote))
+                        removals.append((-delta / before, int(l["blockNumber"], 16), quote, "units"))
                     continue
                 p["liq"] -= _flows(cc, rc, "0x" + "0" * 40).get(pool, 0)  # pair tokens minted, less those burned
                 p["add"] = p["add"] or side == "in"
@@ -310,43 +393,53 @@ def lp_positions(cc, rpc, wallets, trades, coin, symbol, pools, manager, v4_ids,
                         if x.get("address", "").lower() == pool and (x.get("topics") or [None])[0] == cc.POOL_TRADE[0]]
                 if side == "out" and sync and coin_moved:
                     left = sync[-1][0 if t0 == coin else 1]
-                    removals.append((coin_moved / (left + coin_moved), int(l["blockNumber"], 16), quote))
+                    removals.append((coin_moved / (left + coin_moved), int(l["blockNumber"], 16), quote, "reserve"))
         sold = bought = count = 0
-        sold_quote = collections.Counter()
+        sold_quote, bought_quote = collections.Counter(), collections.Counter()
         for p in pos.values():
             if not p["add"] or p["liq"] > 0:
                 continue
             coin_in, coin_out = p["in"].pop(coin, 0), p["out"].pop(coin, 0)
+            quotes = set(p["out"]) | set(p["in"])
             if coin_in - coin_out > coin_in // LP_SAME_COIN:  # removes round down by a few raw units
                 sold += coin_in - coin_out
                 count += 1
-                for token in set(p["out"]) | set(p["in"]):
+                for token in quotes:
                     if p["out"][token] > p["in"][token]:
                         sold_quote[token] += p["out"][token] - p["in"][token]
-            elif coin_out > coin_in and any(p["in"][t] > p["out"][t] for t in p["in"]):
+            elif (coin_out - coin_in > coin_in // LP_SAME_COIN
+                  and any(p["in"][t] > p["out"][t] for t in quotes)):
                 bought += coin_out - coin_in
-        found[w] = {"txs": lp_txs, "sold": sold, "bought": bought, "positions_sold": count,
-                    "sold_quote": sold_quote, "removed": max(removals) if removals else None}
-    names = sorted({coin} | {t for x in found.values() for t in x["sold_quote"]}
+                for token in quotes:
+                    if p["in"][token] > p["out"][token]:
+                        bought_quote[token] += p["in"][token] - p["out"][token]
+        found[w] = {"txs": txs, "sold": sold, "bought": bought, "positions_sold": count, "sold_quote": sold_quote,
+                    "bought_quote": bought_quote, "removed": max(removals) if removals else None}
+    if not found:
+        return {}
+    names = sorted({coin} | {t for x in found.values() for t in set(x["sold_quote"]) | set(x["bought_quote"])}
                    | {x["removed"][2] for x in found.values() if x["removed"] and x["removed"][2]})
     meta = rpc.batch([("eth_call", [{"to": t, "data": sel}, "latest"]) for t in names
-                      for sel in ("0x313ce567", "0x95d89b41")]) if found else []
+                      for sel in ("0x313ce567", "0x95d89b41")])
     unit = {t: 10 ** int(meta[2 * i], 16) for i, t in enumerate(names)}
     sym = {t: cc.decode_string(meta[2 * i + 1]) for i, t in enumerate(names)}
     sym[coin] = symbol
     best = [x["removed"] for x in found.values() if x["removed"]]
-    stamps = rpc.batch([("eth_getBlockByNumber", [hex(b), False]) for _s, b, _q in best]) if best else []
-    ts = {b: _block_ts(row) for (_s, b, _q), row in zip(best, stamps)}
-    for w, x in found.items():
+    stamps = rpc.batch([("eth_getBlockByNumber", [hex(b), False]) for _s, b, _q, _o in best]) if best else []
+    ts = {b: _block_ts(row) for (_s, b, _q, _o), row in zip(best, stamps)}
+    for x in found.values():
         x["sold_coin"] = x["sold"] / unit[coin]
+        x["bought_coin"] = x["bought"] / unit[coin]
         x["sold_quote"] = {sym[t]: raw / unit[t] for t, raw in x["sold_quote"].items()}
+        x["bought_quote"] = {sym[t]: raw / unit[t] for t, raw in x["bought_quote"].items()}
         if x["removed"]:
-            share, block, quote = x["removed"]
+            share, block, quote, of = x["removed"]
             day = None if ts.get(block) is None else round((ts[block] - launch_ts) / 86400, 1)
             x["removed"] = {"share": round(share, 6), "pool": f"{symbol}/{sym[quote]}" if quote else f"a {symbol} pool",
                             "day": day}
-        out["wallets"][w] = x
-    return out
+            if of == "reserve":
+                x["removed"]["of"] = "coin reserve"
+    return found
 
 
 def _parked(shares):
@@ -388,17 +481,24 @@ def assess(funded, trades, balances, supply, early_buyers, lp=None):
     held = {w: max(balances.get(w, 0), 0) for w in linked}
     market = {w for w in linked if w in early_buyers or stats[w][0] or lps[w]["bought"]}
     recent = [w for w in linked if stats[w][4]]
-    sold_coin, sold_for = 0.0, collections.Counter()
+    coin = (lp or {}).get("symbol") or "coin"
+    sold_coin = bought_coin = 0.0
+    sold_for, bought_with = collections.Counter(), collections.Counter()
     for x in lps.values():
         sold_coin += x.get("sold_coin", 0)
+        bought_coin += x.get("bought_coin", 0)
         sold_for.update(x.get("sold_quote") or {})
+        bought_with.update(x.get("bought_quote") or {})
     removals = [x["removed"] for x in lps.values() if x.get("removed")]
     lp_sold = sum(x["sold"] for x in lps.values())
-    label = None
-    if lp_sold:
-        quote = (" and ".join(f"{_amount(v)} {sym}" for sym, v in sorted(sold_for.items()) if v > 0)
-                 or "the pool's other coin, not measured")
-        label = f"{_amount(sold_coin)} {(lp or {}).get('symbol') or 'coin'} out for {quote}"
+    lp_bought = sum(x["bought"] for x in lps.values())
+
+    def quotes(amounts):
+        return (" and ".join(f"{_amount(v)} {sym}" for sym, v in sorted(amounts.items()) if v > 0)
+                or "the pool's other coin, not measured")
+
+    label = f"{_amount(sold_coin)} {coin} out for {quotes(sold_for)}" if lp_sold else None
+    bought_label = f"{quotes(bought_with)} in for {_amount(bought_coin)} {coin}" if lp_bought else None
     found = {
         "wallets": len(linked),
         "market_wallets": len(market),
@@ -421,7 +521,8 @@ def assess(funded, trades, balances, supply, early_buyers, lp=None):
         "lp_sold": lp_sold / supply,
         "lp_sold_for": label,
         "lp_positions_sold": sum(x.get("positions_sold", 0) for x in lps.values()),
-        "lp_bought": sum(x["bought"] for x in lps.values()) / supply,
+        "lp_bought": lp_bought / supply,
+        "lp_bought_for": bought_label,
         "lp_removed": max(removals, key=lambda x: x["share"]) if removals else None,
         "linked_wallets": sorted(linked),
     }
@@ -467,11 +568,16 @@ def flag_text(found, last_sell_age_s=None, sell_span_s=None, paid_by="the creato
     if found.get("lp_sold", 0) > 0:
         parts.append(f"; they sold {_pct(found['lp_sold'], 1)} of supply through liquidity positions "
                      f"({found['lp_sold_for']})")
+    if found.get("lp_bought", 0) > 0:
+        parts.append(f"; they bought {_pct(found['lp_bought'], 1)} of supply through liquidity positions "
+                     f"({found['lp_bought_for']})")
     if found.get("lp_removed"):
         x = found["lp_removed"]
         day = f" on day {x['day']:.1f}" if x["day"] is not None else ""
+        of = ("as a share of the pool's coin reserve" if x.get("of") == "coin reserve"
+              else "in liquidity units, not dollars")
         parts.append(f"; they removed {x['share']:.1%} of pool liquidity in one withdrawal ({x['pool']}{day}, counted "
-                     "in liquidity units, not dollars)")
+                     f"{of})")
     if found.get("parked"):
         p = found["parked"]
         parts.append(f"; {p['count']} of them are parked at {p['low']:.2%}-{p['high']:.2%} each, just under 1%")
@@ -587,15 +693,24 @@ def add_evm_cluster_selling(cc, rpc, r, head, supply_raw, balances, trades, cloc
                                         f"{'it was' if len(unknown) == 1 else 'they were'} skipped.")
         result["funded"] = len(people)
         market = r.get("market") or {}
+        early = set(launch.get("early_buyer_wallets") or [])
+        # only wallets that are linked counting LP adds as sells can be linked once they aren't; on its own budget, so
+        # running out never reads as a cut-short send history
+        linked = assess(people, trades, balances, supply_raw, early)["linked_wallets"]
+        lp_state = {"calls": 0, "capped": False}
+        lp_budget = creator_network.BudgetRpc(rpc, clock() + LP_SECONDS, LP_CALL_CAP, lp_state, clock)
         try:
-            lp = lp_positions(cc, budget, people, trades, r.get("address") or "", r.get("symbol") or "coin",
+            lp = lp_positions(cc, lp_budget, linked, trades, r.get("address") or "", r.get("symbol") or "coin",
                               set(market.get("pairs") or []), cc.V4_POOL_MANAGERS.get(chain),
                               {p.lower() for p in market.get("pairs_any") or [] if len(p) == 66}, t0, head, t0_ts)
         # the cluster is still measured without them; its liquidity moves then count as trades, and the line says so
-        except (RuntimeError, TimeoutError, OSError, ValueError, KeyError, TypeError, IndexError):
+        except TimeoutError:
+            lp = {"cant_check": [NO_LP_BUDGET]}
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError):
             lp = {"cant_check": [NO_LP]}
+        result["lp_calls"] = lp_state["calls"]
         result["cant_check"] += lp["cant_check"]
-        found = assess(people, trades, balances, supply_raw, set(launch.get("early_buyer_wallets") or []), lp)
+        found = assess(people, trades, balances, supply_raw, early, lp)
         result.update(found)
         if found["paid_after"]:
             result["notes"].append(f"{LABEL}: {_count(found['paid_after'], 'more wallet')} got the coin before the "

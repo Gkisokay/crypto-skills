@@ -2858,7 +2858,7 @@ class MintMissingRugChecks(unittest.TestCase):
                         {"address": pool, "topics": [cc.TRANSFER, cc.ZERO_TOPIC, cc.ZERO_TOPIC], "data": hex(1000)},
                         {"address": pool, "topics": [cc.TRANSFER, cc.ZERO_TOPIC, "0x" + "0" * 24 + wallet[2:]], "data": hex(10**18)},
                     ], True
-                if addr == [pool] and topics == [[cc.BURN_V2, cc.BURN_V3, cc.MINT_V2, cc.MINT_V3]]:
+                if addr == [pool] and topics == [[cc.BURN_V2, cc.BURN_V3, cc.MINT_V2, cc.MINT_V3, cc.MINT_RAMSES]]:
                     return [{
                         "address": pool,
                         "blockNumber": "0x100",

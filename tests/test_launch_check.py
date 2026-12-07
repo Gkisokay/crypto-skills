@@ -4015,6 +4015,20 @@ class LpControl(unittest.TestCase):
         self.assertEqual(dict(held), {user: 5000})
         self.assertEqual(total, 5000)
 
+    def test_ramses_v3_nft_position_reads_liquidity_from_its_own_positions_layout(self):
+        # the Ramses-style position manager's positions() returns token0, token1, tickSpacing, tickLower, tickUpper,
+        # liquidity, ... (read on Elysium), not Uniswap's nonce, operator, token0, token1, fee, ticks, liquidity
+        tx = "0x" + "f" * 64
+        mint = {"address": self.POOL, "transactionHash": tx,
+                "topics": [self.MINT_RAMSES, self.topic(self.MANAGER), "0x" + "0" * 63 + "1", "0x" + "0" * 63 + "2"],
+                "data": "0x" + self.word(1) + self.word(9) + self.word(4000) + self.word(2) + self.word(3)}
+        rec = {tx: {"logs": [self.increase_log(9)]}}
+        pos = {9: "0x" + self.word(0) * 5 + self.word(4000) + self.word(0) * 4}
+        own = {9: self.owner_resp(self.CREATOR)}
+        held, total, _ = cc.lp_v3_state(self.fake_rpc(mint_logs=[mint], receipts=rec, positions=pos, owners=own), self.POOL, 0, 1)
+        self.assertEqual(dict(held), {self.CREATOR: 4000})
+        self.assertEqual(total, 4000)
+
     def test_v3_burned_nft_position_is_skipped(self):
         tx = "0x" + "d" * 64
         mints = [self.mint_v3(tx, self.MANAGER, 1000), self.mint_v3(tx, self.MANAGER, 2000, tick_lo="0x" + "0" * 63 + "3", tick_hi="0x" + "0" * 63 + "4")]
